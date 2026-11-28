@@ -30,29 +30,34 @@ runs:
       run: |
         IFS=';' read -r kind api tag abi <<< "${{ inputs.image }}"
         echo "path=$ANDROID_HOME/$kind/$api/$tag/$abi" >> "$GITHUB_OUTPUT"
+        echo "emulator=$ANDROID_HOME/emulator" >> "$GITHUB_OUTPUT"
         echo "key=${api}-${tag}-${abi}" >> "$GITHUB_OUTPUT"
 
-    - name: Restore Android TV system image
+    - name: Restore Android TV emulator and system image
       id: image-cache
       uses: actions/cache/restore@v6
       with:
-        path: ${{ steps.image.outputs.path }}
-        key: android-tv-image-v1-${{ runner.os }}-${{ steps.image.outputs.key }}
+        path: |
+          ${{ steps.image.outputs.path }}
+          ${{ steps.image.outputs.emulator }}
+        key: android-tv-image-v2-${{ runner.os }}-${{ steps.image.outputs.key }}
 
-    - name: Install Android TV system image
+    - name: Install Android TV emulator and system image
       if: steps.image-cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
         sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
         yes | "$sdkmanager" --licenses > /dev/null || true
-        "$sdkmanager" "${{ inputs.image }}"
+        "$sdkmanager" emulator "${{ inputs.image }}"
 
-    - name: Save Android TV system image
+    - name: Save Android TV emulator and system image
       if: steps.image-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@v6
       with:
-        path: ${{ steps.image.outputs.path }}
-        key: android-tv-image-v1-${{ runner.os }}-${{ steps.image.outputs.key }}
+        path: |
+          ${{ steps.image.outputs.path }}
+          ${{ steps.image.outputs.emulator }}
+        key: android-tv-image-v2-${{ runner.os }}-${{ steps.image.outputs.key }}
 
     - name: Compute AVD cache key
       id: avd-key

@@ -159,6 +159,7 @@ jobs:
       - name: Run Android TV E2E
         env:
           TOETS_WORKERS: 2
+          TOETS_DEBUG: 1
         run: pnpm e2e ${{ matrix.args }}
       - name: Check for clean AVD snapshot
         id: avd-ready
@@ -251,6 +252,7 @@ jobs:
       - name: Run tvOS E2E
         env:
           TOETS_WORKERS: 2
+          TOETS_DEBUG: 1
         run: pnpm e2e --project=tvos
       - name: Check for built WebDriverAgent
         id: wda-ready
