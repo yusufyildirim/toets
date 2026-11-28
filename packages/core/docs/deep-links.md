@@ -35,7 +35,7 @@ interface AndroidDeepLink {
   action?: string; // -a, default android.intent.action.VIEW
   categories?: string[]; // -c
   mimeType?: string; // -t
-  extras?: Record<string, string | number | boolean>; // --es, --ez, --ei (--el beyond 32 bits), --ef
+  extras?: Record<string, string | number | boolean>; // --es, --ez, --ei (--el beyond 32 bits, up to 2^53), --ef
 }
 ```
 
