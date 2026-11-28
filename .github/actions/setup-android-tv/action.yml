@@ -1,28 +1,21 @@
 name: Setup Android TV
-description: Enable KVM, install and cache the Android TV system image, and restore the cached AVD snapshot.
+description: Enable KVM and install/cache the Android TV emulator and system image.
 inputs:
   image:
     description: Android SDK system image package ID.
     required: false
     default: system-images;android-33;android-tv;x86
-outputs:
-  avd-cache-key:
-    description: Cache key for ~/.android/avd (save after the E2E run if missed).
-    value: ${{ steps.avd-key.outputs.value }}
-  avd-cache-hit:
-    description: Whether ~/.android/avd was restored from cache.
-    value: ${{ steps.avd-cache.outputs.cache-hit }}
 runs:
   using: composite
   steps:
-    - name: Enable KVM
+    - name: Enable KVM and set AVD home
       shell: bash
       run: |
         echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
           | sudo tee /etc/udev/rules.d/99-kvm4all.rules > /dev/null
         sudo udevadm control --reload-rules
         sudo udevadm trigger --name-match=kvm
-        ls -la /dev/kvm
+        echo "ANDROID_AVD_HOME=$HOME/.android/avd" >> "$GITHUB_ENV"
 
     - name: Resolve Android TV image path
       id: image
@@ -58,18 +51,3 @@ runs:
           ${{ steps.image.outputs.path }}
           ${{ steps.image.outputs.emulator }}
         key: android-tv-image-v2-${{ runner.os }}-${{ steps.image.outputs.key }}
-
-    - name: Compute AVD cache key
-      id: avd-key
-      shell: bash
-      run: |
-        echo "ANDROID_AVD_HOME=$HOME/.android/avd" >> "$GITHUB_ENV"
-        rev=$(grep -E '^Pkg\.Revision=' "$ANDROID_HOME/emulator/source.properties" | cut -d= -f2)
-        echo "value=android-tv-avd-v2-${{ runner.os }}-${{ steps.image.outputs.key }}-emu-${rev:-unknown}" >> "$GITHUB_OUTPUT"
-
-    - name: Restore AVD and clean snapshot
-      id: avd-cache
-      uses: actions/cache/restore@v6
-      with:
-        path: ~/.android/avd
-        key: ${{ steps.avd-key.outputs.value }}
