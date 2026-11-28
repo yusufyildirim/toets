@@ -8,7 +8,7 @@
  * app.config.ts), the tvOS app a Release build (Debug simulator builds always load JS from Metro).
  * Both are e2e builds with the toets SDK (`TOETS_E2E=1`); `TOETS_E2E=0` builds without it, as a
  * production build would (see metro.config.ts).
- * Env: ANDROID_ABIS (default arm64-v8a,x86_64), TOETS_E2E (default 1).
+ * Env: ANDROID_ABIS (default arm64-v8a,x86_64), TVOS_ARCHS (default all simulator archs), TOETS_E2E (default 1).
  */
 import { spawnSync } from 'node:child_process';
 import { cpSync, mkdirSync, rmSync } from 'node:fs';
@@ -56,6 +56,7 @@ if (target === 'android') {
   publish('android/app/build/outputs/apk/debug/app-debug.apk', 'dist/android/toets-tv-debug.apk');
 } else if (target === 'tvos') {
   run('npx', ['expo', 'prebuild', '--platform', 'ios', '--clean'], { env: { CI: '1' } });
+  const archs = process.env.TVOS_ARCHS;
   run('xcodebuild', [
     '-workspace',
     'ios/toetsTV.xcworkspace',
@@ -69,6 +70,7 @@ if (target === 'android') {
     'generic/platform=tvOS Simulator',
     '-derivedDataPath',
     'build/tvos',
+    ...(archs ? [`ARCHS=${archs}`, 'ONLY_ACTIVE_ARCH=NO'] : []),
     '-quiet',
   ]);
   publish(

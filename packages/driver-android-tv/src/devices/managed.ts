@@ -14,7 +14,7 @@ import { withFileLock } from './lock.js';
 export interface ManagedDeviceOptions {
   /** System image tag. Default `android-tv` (`google-tv` images work too). */
   readonly imageTag?: 'android-tv' | 'google-tv';
-  /** Image ABI. Default: `arm64-v8a` on arm64 hosts, `x86_64` otherwise. */
+  /** Image ABI. Default: `arm64-v8a` on arm64 hosts; `x86_64`, then `x86` otherwise. */
   readonly abi?: string;
   /** Run emulators without a window. Default `true`. */
   readonly headless?: boolean;
@@ -164,28 +164,38 @@ export class ManagedDeviceProvider implements DeviceProvider {
     pkg: string;
   } {
     const tag = this.options.imageTag ?? 'android-tv';
-    const abi = this.options.abi ?? (arch() === 'arm64' ? 'arm64-v8a' : 'x86_64');
+    const abis = this.options.abi
+      ? [this.options.abi]
+      : arch() === 'arm64'
+        ? ['arm64-v8a']
+        : ['x86_64', 'x86'];
     const model = spec.model ?? DEFAULT_MODEL;
     const imagesDir = join(this.sdk.root, 'system-images');
-    const installed = existsSync(imagesDir)
-      ? readdirSync(imagesDir)
-          .filter((d) => existsSync(join(imagesDir, d, tag, abi)))
-          .map((d) => d.replace(/^android-/, ''))
-      : [];
-    const api =
-      spec.osVersion ?? installed.sort((a, b) => Number.parseFloat(b) - Number.parseFloat(a))[0];
-    const pkg = `system-images;android-${api ?? '<api>'};${tag};${abi}`;
-    if (!api || !installed.includes(api)) {
-      throw androidError(
-        'ANDROID_SYSTEM_IMAGE_MISSING',
-        `No ${tag} system image for API ${api ?? '(any)'} (${abi}) is installed.`,
-        {
-          hint: `Install it with \`sdkmanager "${pkg}"\`. Installed ${tag} images: ${installed.join(', ') || 'none'}.`,
-          docs: DOCS.devices,
-        },
-      );
+    const findInstalled = (abi: string) =>
+      existsSync(imagesDir)
+        ? readdirSync(imagesDir)
+            .filter((d) => existsSync(join(imagesDir, d, tag, abi)))
+            .map((d) => d.replace(/^android-/, ''))
+        : [];
+    for (const abi of abis) {
+      const installed = findInstalled(abi);
+      const api =
+        spec.osVersion ?? installed.sort((a, b) => Number.parseFloat(b) - Number.parseFloat(a))[0];
+      if (api && installed.includes(api)) {
+        return { api, tag, abi, model, pkg: `system-images;android-${api};${tag};${abi}` };
+      }
     }
-    return { api, tag, abi, model, pkg };
+    const abi = abis[0]!;
+    const installed = [...new Set(abis.flatMap(findInstalled))];
+    const pkg = `system-images;android-${spec.osVersion ?? '<api>'};${tag};${abi}`;
+    throw androidError(
+      'ANDROID_SYSTEM_IMAGE_MISSING',
+      `No ${tag} system image for API ${spec.osVersion ?? '(any)'} (${abis.join(' / ')}) is installed.`,
+      {
+        hint: `Install it with \`sdkmanager "${pkg}"\`. Installed ${tag} images: ${installed.join(', ') || 'none'}.`,
+        docs: DOCS.devices,
+      },
+    );
   }
 
   private async ensureCleanSnapshot(

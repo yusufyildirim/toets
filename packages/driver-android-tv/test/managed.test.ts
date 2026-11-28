@@ -178,6 +178,19 @@ describe('ManagedDeviceProvider', () => {
     });
   });
 
+  it('resolves an explicit x86 image', () => {
+    const sdkRoot = mkdtempSync(join(tmpdir(), 'toets-sdk-x86-'));
+    mkdirSync(join(sdkRoot, 'system-images', 'android-33', 'android-tv', 'x86'), {
+      recursive: true,
+    });
+    const provider = new ManagedDeviceProvider({ abi: 'x86' }, sdkRoot, { env: {} });
+    expect(provider.resolveImage(spec)).toMatchObject({
+      api: '33',
+      abi: 'x86',
+      pkg: 'system-images;android-33;android-tv;x86',
+    });
+  });
+
   it('fails clearly when the emulator dies while booting', async () => {
     const t = setup();
     mkdirSync(join(t.avdHome, `${AVD}.avd`, 'snapshots', CLEAN_SNAPSHOT), { recursive: true });

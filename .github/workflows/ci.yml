@@ -12,6 +12,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  ANDROID_TV_IMAGE: system-images;android-33;android-tv;x86
+
 jobs:
   check:
     name: Check
@@ -61,6 +64,196 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           name: e2e-web-report
+          path: |
+            examples/tv-app/playwright-report/
+            examples/tv-app/test-results/
+            examples/tv-app/toets-report/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  build-android:
+    name: Build Android TV app
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      cache-key: ${{ steps.key.outputs.value }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compute APK cache key
+        id: key
+        run: echo "value=android-apk-v1-x86-${{ hashFiles('pnpm-lock.yaml', 'packages/protocol/src/**', 'packages/sdk/src/**', 'packages/sdk-react-native/src/**', 'examples/tv-app/app.config.ts', 'examples/tv-app/metro.config.ts', 'examples/tv-app/index.ts', 'examples/tv-app/package.json', 'examples/tv-app/src/**', 'examples/tv-app/modules/**', 'examples/tv-app/scripts/build-native.ts') }}" >> "$GITHUB_OUTPUT"
+      - name: Restore cached APK
+        id: apk-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: examples/tv-app/dist/android/toets-tv-debug.apk
+          key: ${{ steps.key.outputs.value }}
+      - uses: actions/setup-java@v4
+        if: steps.apk-cache.outputs.cache-hit != 'true'
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: pnpm/action-setup@v6
+        if: steps.apk-cache.outputs.cache-hit != 'true'
+      - uses: actions/setup-node@v7
+        if: steps.apk-cache.outputs.cache-hit != 'true'
+        with:
+          node-version-file: .tool-versions
+          cache: pnpm
+      - uses: gradle/actions/setup-gradle@v4
+        if: steps.apk-cache.outputs.cache-hit != 'true'
+      - name: Install dependencies
+        if: steps.apk-cache.outputs.cache-hit != 'true'
+        run: pnpm install --frozen-lockfile
+      - name: Build Android APK (x86)
+        if: steps.apk-cache.outputs.cache-hit != 'true'
+        working-directory: examples/tv-app
+        env:
+          ANDROID_ABIS: x86
+        run: pnpm build:android
+      - name: Save built APK
+        if: steps.apk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: examples/tv-app/dist/android/toets-tv-debug.apk
+          key: ${{ steps.key.outputs.value }}
+
+  e2e-android-tv:
+    name: E2E (${{ matrix.name }})
+    needs: [build-android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: android-tv-1
+            args: --project=android-tv --shard=1/2
+          - name: android-tv-2
+            args: --project=android-tv --shard=2/2
+          - name: android-tv-blackbox-fire-tv
+            args: --project=android-tv-blackbox --project=fire-tv
+    defaults:
+      run:
+        working-directory: examples/tv-app
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .tool-versions
+          cache: pnpm
+      - name: Restore APK
+        uses: actions/cache/restore@v6
+        with:
+          path: examples/tv-app/dist/android/toets-tv-debug.apk
+          key: ${{ needs.build-android.outputs.cache-key }}
+          fail-on-cache-miss: true
+      - name: Setup Android TV emulator
+        id: android-tv
+        uses: ./.github/actions/setup-android-tv
+        with:
+          image: ${{ env.ANDROID_TV_IMAGE }}
+      - run: pnpm install --frozen-lockfile
+        working-directory: .
+      - name: Run Android TV E2E
+        env:
+          TOETS_WORKERS: 2
+        run: pnpm e2e ${{ matrix.args }}
+      - name: Save AVD and clean snapshot
+        if: ${{ !cancelled() && steps.android-tv.outputs.avd-cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.android/avd
+          key: ${{ steps.android-tv.outputs.avd-cache-key }}
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: e2e-${{ matrix.name }}-report
+          path: |
+            examples/tv-app/playwright-report/
+            examples/tv-app/test-results/
+            examples/tv-app/toets-report/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  e2e-tvos:
+    name: E2E (tvOS)
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: examples/tv-app
+    steps:
+      - uses: actions/checkout@v7
+      - name: Ensure tvOS simulator runtime and read Xcode build
+        id: xcode
+        run: |
+          xcodebuild -version
+          build=$(xcodebuild -version | awk '/Build version/ {print $3}')
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          xcrun simctl list runtimes | grep -q tvOS || xcodebuild -downloadPlatform tvOS
+      - name: Compute tvOS app cache key
+        id: app-key
+        run: echo "value=tvos-app-v1-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('pnpm-lock.yaml', 'packages/protocol/src/**', 'packages/sdk/src/**', 'packages/sdk-react-native/src/**', 'examples/tv-app/app.config.ts', 'examples/tv-app/metro.config.ts', 'examples/tv-app/index.ts', 'examples/tv-app/package.json', 'examples/tv-app/src/**', 'examples/tv-app/modules/**', 'examples/tv-app/scripts/build-native.ts') }}" >> "$GITHUB_OUTPUT"
+      - name: Restore cached tvOS simulator app
+        id: app-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: examples/tv-app/dist/tvos/toetsTV.app
+          key: ${{ steps.app-key.outputs.value }}
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .tool-versions
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+        working-directory: .
+      - name: Cache CocoaPods
+        if: steps.app-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: cocoapods-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'examples/tv-app/package.json') }}
+          restore-keys: |
+            cocoapods-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Build tvOS simulator app (arm64)
+        if: steps.app-cache.outputs.cache-hit != 'true'
+        env:
+          TVOS_ARCHS: arm64
+        run: pnpm build:tvos
+      - name: Save built tvOS simulator app
+        if: steps.app-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: examples/tv-app/dist/tvos/toetsTV.app
+          key: ${{ steps.app-key.outputs.value }}
+      - name: Read WebDriverAgent version
+        id: wda
+        working-directory: .
+        run: |
+          version=$(node -e "const { createRequire } = require('node:module'); const r = createRequire(process.cwd() + '/packages/driver-tvos/package.json'); const d = createRequire(r.resolve('appium-xcuitest-driver/package.json')); console.log(d('appium-webdriveragent/package.json').version);")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Restore prebuilt WebDriverAgent
+        id: wda-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/Library/Caches/toets/tvos-wda
+          key: tvos-wda-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ steps.wda.outputs.version }}
+      - name: Run tvOS E2E
+        env:
+          TOETS_WORKERS: 2
+        run: pnpm e2e --project=tvos
+      - name: Save prebuilt WebDriverAgent
+        if: ${{ !cancelled() && steps.wda-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ~/Library/Caches/toets/tvos-wda
+          key: tvos-wda-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ steps.wda.outputs.version }}
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: e2e-tvos-report
           path: |
             examples/tv-app/playwright-report/
             examples/tv-app/test-results/

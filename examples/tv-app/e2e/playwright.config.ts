@@ -16,7 +16,14 @@ import { keyboards } from './keyboards.js';
  * manages emulators/simulators itself.
  */
 const devices: DeviceSelection = process.env.TOETS_DEVICES ? { mode: 'external' } : 'managed';
-const android = { model: 'tv_1080p', osVersion: '33', devices } as const;
+const android = {
+  model: 'tv_1080p',
+  osVersion: '33',
+  devices,
+  ...(process.env.CI && process.platform === 'linux'
+    ? { managed: { emulatorArgs: ['-gpu', 'swiftshader_indirect'] } }
+    : {}),
+} as const;
 // Fire TV opens content with an intent (custom action + extras, no URI), not a link: the
 // project translates the app's canonical links into it. Runs only the deep link tests.
 const fireTv = platforms.androidTV({
