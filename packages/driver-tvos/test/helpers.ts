@@ -52,6 +52,12 @@ export class FakeRunner implements CommandRunner {
     return this;
   }
 
+  /** Like {@link on}, ahead of every responder registered so far. */
+  first(key: string, respond: Responder | Partial<CommandResult>): this {
+    this.responders.unshift([key, typeof respond === 'function' ? respond : () => respond]);
+    return this;
+  }
+
   async run(command: string, args: readonly string[], opts?: RunOptions): Promise<CommandResult> {
     this.calls.push({ command, args, opts });
     const line = [command, ...args].join(' ');
