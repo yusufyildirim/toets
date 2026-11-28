@@ -326,7 +326,21 @@ export class FocusImpl implements Focus {
       await this.remote.press(DIRECTION_KEY[direction]);
       path.push(direction);
       await settleFocus(this.ctx.target, focused.ref, this.ctx.timeouts.navigationSettleMs);
-      const after = await this.ctx.target.focused();
+      let after = await this.ctx.target.focused();
+      // On single-line text fields (Android EditText), the first UP/DOWN can move the caret to the
+      // start/end of the line without leaving the field; a second press in the same direction exits.
+      if (
+        focused.editable &&
+        (direction === 'up' || direction === 'down') &&
+        after &&
+        focusKey(after) === here &&
+        path.length < maxPresses
+      ) {
+        await this.remote.press(DIRECTION_KEY[direction]);
+        path.push(direction);
+        await settleFocus(this.ctx.target, focused.ref, this.ctx.timeouts.navigationSettleMs);
+        after = await this.ctx.target.focused();
+      }
       visit.moves.set(direction, after ? focusKey(after) : here);
     }
   }

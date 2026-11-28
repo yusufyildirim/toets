@@ -306,6 +306,32 @@ describe('focus.pressUntilFocused', () => {
     });
   });
 
+  it('presses UP/DOWN a second time when an editable field consumes the first press on its caret', async () => {
+    const { app, driver } = setup({
+      screen: {
+        initialFocus: 'password',
+        root: {
+          children: [
+            box('email', 0, 0, { editable: true }),
+            box('password', 0, 100, { editable: true }),
+          ],
+        },
+      },
+    });
+    let caretAtEnd = true;
+    const origPress = driver.press.bind(driver);
+    driver.press = async (key, opts) => {
+      if (key === Key.UP && caretAtEnd) {
+        caretAtEnd = false;
+        return;
+      }
+      await origPress(key, opts);
+    };
+    const path = await app.focus.navigateTo(app.getByTestId('email'));
+    expect(path).toEqual(['up', 'up']);
+    expect(await (await app.focus.current())?.testId()).toBe('email');
+  });
+
   it('rejects ambiguous targets, non-direction keys and bad maxPresses', async () => {
     const { app } = setup();
     await expect(
