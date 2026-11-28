@@ -68,6 +68,7 @@ jobs:
             examples/tv-app/playwright-report/
             examples/tv-app/test-results/
             examples/tv-app/toets-report/
+          include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 14
 
@@ -133,8 +134,12 @@ jobs:
             args: --project=android-tv --shard=2/3
           - name: android-tv-3
             args: --project=android-tv --shard=3/3
-          - name: android-tv-blackbox-fire-tv
-            args: --project=android-tv-blackbox --project=fire-tv
+          - name: android-tv-blackbox-1
+            args: --project=android-tv-blackbox --shard=1/2
+          - name: android-tv-blackbox-2
+            args: --project=android-tv-blackbox --shard=2/2
+          - name: fire-tv
+            args: --project=fire-tv
     defaults:
       run:
         working-directory: examples/tv-app
@@ -170,6 +175,7 @@ jobs:
             examples/tv-app/playwright-report/
             examples/tv-app/test-results/
             examples/tv-app/toets-report/
+          include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 14
 
@@ -298,5 +304,6 @@ jobs:
             examples/tv-app/playwright-report/
             examples/tv-app/test-results/
             examples/tv-app/toets-report/
+          include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 14
