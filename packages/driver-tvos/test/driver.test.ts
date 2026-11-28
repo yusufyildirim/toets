@@ -501,6 +501,7 @@ describe('TvosDriver', () => {
     expect(session.executed.map((e) => [e.script, e.args])).toEqual([
       keyboard,
       ['mobile: pressButton', { name: 'menu' }],
+      keyboard,
     ]);
     session.executed.length = 0;
     await driver.text.close(); // no keyboard open: nothing to dismiss

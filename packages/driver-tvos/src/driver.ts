@@ -405,7 +405,12 @@ export class TvosDriver implements Driver {
       await this.call('submit', () => this.require().session.elementSendKeys(id, '\n'));
     },
     close: async () => {
-      if (await this.text.isOpen()) await this.mobile('pressButton', { name: 'menu' });
+      if (!(await this.text.isOpen())) return;
+      await this.mobile('pressButton', { name: 'menu' });
+      const deadline = performance.now() + 2000;
+      while (performance.now() < deadline && (await this.text.isOpen())) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
     },
   };
 
@@ -448,8 +453,15 @@ export class TvosDriver implements Driver {
     const before = field?.editable && !field.secure ? (field.value ?? '') : '';
     const picked = await this.openKeyboard();
     const id = await this.textFieldId(field);
-    if (picked && before) {
-      await this.call('type', () => this.require().session.elementSendKeys(id, before));
+    if (before) {
+      const current = picked
+        ? null
+        : await this.require()
+            .session.getElementAttribute(id, 'value')
+            .catch(() => null);
+      if (picked || (current !== null && current !== before)) {
+        await this.call('type', () => this.require().session.elementSendKeys(id, before));
+      }
     }
     return id;
   }
