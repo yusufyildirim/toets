@@ -21,7 +21,7 @@ export interface AndroidDeepLink {
   readonly categories?: readonly string[];
   /** MIME type (`-t`). */
   readonly mimeType?: string;
-  /** Typed extras: strings `--es`, booleans `--ez`, integers `--ei` (`--el` beyond 32 bits), other numbers `--ef`. */
+  /** Typed extras: strings `--es`, booleans `--ez`, integers `--ei` (`--el` beyond 32 bits, up to 2^53), other numbers `--ef`. */
   readonly extras?: Readonly<Record<string, string | number | boolean>>;
 }
 
@@ -48,7 +48,7 @@ function invalid(link: URL, problem: string): ToetsError {
   );
 }
 
-const nonEmpty = (v: unknown): v is string => typeof v === 'string' && v !== '';
+const nonEmpty = (v: unknown): v is string => typeof v === 'string' && v.trim() !== '';
 
 /**
  * Translates a canonical link into the intent to start: the mapper's result, or the link
@@ -65,7 +65,9 @@ export function translateAndroidDeepLink(
 
 function toIntent(link: URL, mapped: unknown): AndroidIntent {
   if (typeof mapped === 'string') {
-    if (mapped === '') throw invalid(link, 'an empty string');
+    if (!nonEmpty(mapped)) {
+      throw invalid(link, mapped === '' ? 'an empty string' : describeValue(mapped));
+    }
     return { action: VIEW_ACTION, uri: mapped, categories: [], extras: [] };
   }
   if (typeof mapped !== 'object' || mapped === null || Array.isArray(mapped)) {
@@ -95,6 +97,10 @@ function toIntent(link: URL, mapped: unknown): AndroidIntent {
         typeof value === 'boolean' ||
         (typeof value === 'number' && Number.isFinite(value));
       if (!ok) throw invalid(link, `extra ${key} = ${describeValue(value)}`);
+      // `am` parses `--el` with Long.decode: integers JS can not hold exactly do not survive.
+      if (typeof value === 'number' && Number.isInteger(value) && !Number.isSafeInteger(value)) {
+        throw invalid(link, `extra ${key} = ${String(value)}, beyond 2^53 (pass it as a string)`);
+      }
       extraEntries.push([key, value]);
     }
   }

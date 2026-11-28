@@ -522,6 +522,29 @@ describe('AndroidTvDriver deep links', () => {
     ).rejects.toMatchObject({ code: 'ANDROID_LAUNCH_FAILED' });
   });
 
+  it('reads am errors from stderr and non-zero exits too', async () => {
+    const t = setup();
+    t.runner.on('nosuch://x', {
+      stdout: 'Starting: Intent { act=android.intent.action.VIEW dat=nosuch://x/... }\n',
+      stderr:
+        'Error: Activity not started, unable to resolve Intent { act=android.intent.action.VIEW }\n',
+      exitCode: 1,
+    });
+    t.runner.on('locked://x', {
+      stderr:
+        'java.lang.SecurityException: Permission Denial: starting Intent { act=android.intent.action.VIEW }\n',
+      exitCode: 255,
+    });
+    await t.driver.start();
+    const open = (url: string) =>
+      t.driver.deepLinks.open(t.driver.deepLinks.translate(new URL(url)));
+    await expect(open('nosuch://x')).rejects.toMatchObject({ code: 'DEEPLINK_UNHANDLED' });
+    await expect(open('locked://x')).rejects.toMatchObject({
+      code: 'ANDROID_LAUNCH_FAILED',
+      message: expect.stringContaining('java.lang.SecurityException: Permission Denial'),
+    });
+  });
+
   it('rejects a deepLink that is not a function', () => {
     expect(() => setup({}, { deepLink: 'https://example.com' })).toThrow(
       /app.deepLink must be a function/,

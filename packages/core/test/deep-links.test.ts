@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   formatFailureDump,
   ToetsError,
@@ -214,6 +214,38 @@ describe('openDeepLink', () => {
       code: 'APP_NOT_LAUNCHED',
     });
     expect(driver.openedLinks).toEqual([]);
+  });
+
+  it('needs a launch again after reset or a failed relaunch', async () => {
+    const { app, driver } = setup({ capabilities: LINKS });
+    await app.launch();
+    await app.reset();
+    await expect(app.openDeepLink('myapp://x')).rejects.toMatchObject({
+      code: 'APP_NOT_LAUNCHED',
+    });
+
+    await app.launch();
+    driver.onDeepLink = () => {
+      throw new ToetsError('DEEPLINK_UNHANDLED', 'No activity handles it.');
+    };
+    await expect(app.launch({ deepLink: 'nope://x' })).rejects.toMatchObject({
+      code: 'DEEPLINK_UNHANDLED',
+    });
+    await expect(app.openDeepLink('myapp://x')).rejects.toMatchObject({
+      code: 'APP_NOT_LAUNCHED',
+    });
+    expect(driver.openedLinks).toEqual([]);
+  });
+
+  it('isolation still stops the app after a failed launch', async () => {
+    const { app, driver, runtime } = setup({ capabilities: LINKS });
+    const terminate = vi.spyOn(driver, 'terminate');
+    driver.onDeepLink = () => {
+      throw new ToetsError('DEEPLINK_UNHANDLED', 'No activity handles it.');
+    };
+    await expect(app.launch({ deepLink: 'nope://x' })).rejects.toThrow();
+    await runtime.isolate();
+    expect(terminate).toHaveBeenCalledTimes(1);
   });
 
   it('validates the link like launch', async () => {

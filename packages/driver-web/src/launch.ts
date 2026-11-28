@@ -25,7 +25,19 @@ export function defaultWebDeepLink(link: URL): string {
   const route = /^https?:$/.test(link.protocol)
     ? `${link.pathname}${link.search}${link.hash}`
     : `${link.host}${link.pathname}${link.search}${link.hash}`;
-  return route.replace(/^\/+/, '');
+  const relative = route.replace(/^\/+/, '');
+  // `item:42/play` would read as a URL with the scheme `item:`.
+  return /^[a-z][a-z0-9+.-]*:/i.test(relative) ? `./${relative}` : relative;
+}
+
+/** A mapper's result for an error message; never throws (BigInt, cycles). */
+function describeValue(value: unknown): string {
+  if (typeof value === 'function') return 'a function';
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return String(value);
+  }
 }
 
 /**
@@ -49,7 +61,7 @@ export function translateWebDeepLink(
   if (!url || !/^(https?|file):$/.test(url.protocol)) {
     throw new ToetsError(
       'DEEPLINK_INVALID',
-      `The web deepLink mapper returned ${JSON.stringify(mapped) ?? 'undefined'} for ${link.href}, which is no page URL.`,
+      `The web deepLink mapper returned ${describeValue(mapped)} for ${link.href}, which is no page URL.`,
       {
         hint: "Return a path relative to the app `url` (`details/42`, `/details/42`) or an http(s) URL from `app.web.deepLink`. Browsers have no OS deep links: the link becomes the page's URL.",
         docs: packageDocsLink('core', 'deep-links'),

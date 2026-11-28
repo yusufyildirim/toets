@@ -28,7 +28,7 @@ export function translateTvosDeepLink(
   if (!absolute) {
     throw new ToetsError(
       'DEEPLINK_INVALID',
-      `The tvos deepLink mapper returned ${JSON.stringify(mapped) ?? 'undefined'} for ${link.href}, which is not an absolute URL.`,
+      `The tvos deepLink mapper returned ${describeValue(mapped)} for ${link.href}, which is not an absolute URL.`,
       {
         hint: 'Return the full URL the app opens, with its scheme (`myapp://details/42`), from `app.tvOS.deepLink`.',
         docs: DOCS,
@@ -70,4 +70,14 @@ export function unregisteredScheme(
       docs: DOCS,
     },
   );
+}
+
+/** A mapper's result for an error message; never throws (BigInt, cycles). */
+function describeValue(value: unknown): string {
+  if (typeof value === 'function') return 'a function';
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return String(value);
+  }
 }

@@ -12,6 +12,9 @@ describe('defaultWebDeepLink', () => {
     ['myapp:///details/42', 'details/42'],
     ['https://example.com/watch/42?t=1', 'watch/42?t=1'],
     ['http://example.com/', ''],
+    // A first segment that reads as a scheme stays a relative path.
+    ['myapp://item:42/play', './item:42/play'],
+    ['https://example.com/a:b', './a:b'],
   ])('%s -> %s', (link, route) => {
     expect(defaultWebDeepLink(new URL(link))).toBe(route);
   });
@@ -23,6 +26,18 @@ describe('translateWebDeepLink', () => {
       description: 'http://localhost:8091/app/details/42',
       data: 'http://localhost:8091/app/details/42',
     });
+  });
+
+  it('resolves a route whose first segment has a colon', () => {
+    expect(translateWebDeepLink(appUrl, new URL('myapp://item:42/play'), undefined).data).toBe(
+      'http://localhost:8091/app/item:42/play',
+    );
+  });
+
+  it('describes results JSON can not show', () => {
+    expect(() => translateWebDeepLink(appUrl, new URL('myapp://x'), () => 1n as never)).toThrow(
+      'The web deepLink mapper returned 1 for myapp://x, which is no page URL.',
+    );
   });
 
   it('takes absolute paths and URLs from the mapper', () => {

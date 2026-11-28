@@ -297,6 +297,7 @@ export class AndroidTvDriver implements Driver {
       const intent = opts.deepLink.data as AndroidIntent;
       await this.adb.startIntent(
         [...intentArgs(intent, this.app.package), '--es', LAUNCH_PARAM, payload],
+        this.app.package,
         opts.deepLink.description,
       );
       return;
@@ -316,6 +317,7 @@ export class AndroidTvDriver implements Driver {
       this.requireTarget();
       await this.adb.startIntent(
         intentArgs(link.data as AndroidIntent, this.app.package),
+        this.app.package,
         link.description,
       );
     },

@@ -80,5 +80,6 @@ describe('deepLinkActions', () => {
     expect(deepLinkActions('toetstv://settings/x')).toBeNull();
     expect(deepLinkActions('otherapp://details/new-2')).toBeNull();
     expect(deepLinkActions('not a url')).toBeNull();
+    expect(deepLinkActions('toetstv://details/%zz')).toBeNull();
   });
 });

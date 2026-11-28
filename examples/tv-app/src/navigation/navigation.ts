@@ -113,5 +113,15 @@ export function deepLinkActions(url: string): NavigationAction[] | null {
         : null;
   const [name, itemId, ...rest] = (route ?? '').split('/').filter(Boolean);
   if (!itemId || rest.length > 0 || (name !== 'details' && name !== 'player')) return null;
-  return launchStateActions(`${name}:${decodeURIComponent(itemId)}`);
+  const id = decodeSegment(itemId);
+  return id === null ? null : launchStateActions(`${name}:${id}`);
+}
+
+/** A percent-encoded path segment, `null` when malformed (`%zz`). */
+function decodeSegment(segment: string): string | null {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return null;
+  }
 }

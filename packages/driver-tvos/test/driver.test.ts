@@ -299,7 +299,7 @@ describe('TvosDriver', () => {
         },
       ]);
       expect(runner.lines()).toContain(
-        `xcrun simctl --set /simlock/set spawn UDID-1 defaults write tv.toets.fixture __toets ${encodeLaunchPayloadParam(payload)}`,
+        `xcrun simctl --set /simlock/set spawn UDID-1 defaults write tv.toets.fixture __toets -string ${encodeLaunchPayloadParam(payload)}`,
       );
       expect(runner.lines()).not.toContain(deleteKey);
       await driver.terminate();
@@ -345,7 +345,49 @@ describe('TvosDriver', () => {
             'tv.toets.fixture does not handle the deep link nosuch://x: it registers no "nosuch" URL scheme (registered: myapp, other).',
         });
       }
-      expect(session.scripts()).not.toContain('mobile: deepLink');
+      // Fails before the app is touched: not terminated, no payload written.
+      expect(session.scripts()).toEqual([]);
+      expect(runner.lines().some((l) => l.includes('defaults write'))).toBe(false);
+    });
+
+    it('removes the payload again when a deep link launch fails to open', async () => {
+      const driver = await started();
+      const execute = session.execute.bind(session);
+      session.execute = async (script: string, ...args: unknown[]) => {
+        if (script === 'mobile: deepLink') throw new Error('WDA down');
+        return execute(script, ...args);
+      };
+      await expect(
+        driver.launch({ payload, deepLink: driver.deepLinks.translate(new URL('myapp://x')) }),
+      ).rejects.toMatchObject({ code: 'TVOS_COMMAND_FAILED' });
+      expect(runner.lines()).toContain(deleteKey);
+    });
+
+    it('fails with TVOS_APP_NOT_INSTALLED when the app is not installed', async () => {
+      const driver = await started({ logs: { enabled: false } });
+      runner.first('get_app_container', { exitCode: 2, stderr: 'No such app' });
+      await expect(
+        driver.deepLinks.open(driver.deepLinks.translate(new URL('myapp://x'))),
+      ).rejects.toMatchObject({ code: 'TVOS_APP_NOT_INSTALLED' });
+    });
+
+    it('reads the URL schemes again after a failed read and after a restart', async () => {
+      const driver = await started();
+      const link = driver.deepLinks.translate(new URL('myapp://x'));
+      let fail = true;
+      runner.first('get_app_container', () => (fail ? { exitCode: 2 } : undefined));
+      await expect(driver.deepLinks.open(link)).rejects.toMatchObject({
+        code: 'TVOS_APP_NOT_INSTALLED',
+      });
+      fail = false;
+      await driver.deepLinks.open(link);
+      await driver.deepLinks.open(link);
+      const reads = () => runner.lines().filter((l) => l.includes('CFBundleURLTypes')).length;
+      expect(reads()).toBe(1);
+      await driver.stop();
+      await driver.start();
+      await driver.deepLinks.open(link);
+      expect(reads()).toBe(2);
     });
 
     it('treats an app without CFBundleURLTypes as registering no scheme', async () => {

@@ -87,7 +87,10 @@ export class AppRuntime implements RuntimeContext {
   private readonly sink: ((message: string) => void) | undefined;
   private keys: KeyLogEntry[] = [];
   private logBuffer: LogEntry[] = [];
+  /** The app was launched and not stopped since: `openDeepLink` can reach it. */
   private launched = false;
+  /** A launch was attempted since the app was last terminated: `isolate` and `dispose` stop it. */
+  private mayBeRunning = false;
   /** Title of the last launch, for failure dumps. */
   private lastLaunch: string | null = null;
   /** Title of the last `openDeepLink` since that launch, for failure dumps. */
@@ -288,6 +291,9 @@ export class AppRuntime implements RuntimeContext {
       };
       this.lastLaunch = title;
       this.lastDeepLink = null;
+      // Drivers stop the running app before launching: a launch that fails leaves none.
+      this.launched = false;
+      this.mayBeRunning = true;
       await this.driver.launch({
         payload,
         ...(opts.clearData ? { clearData: true } : {}),
@@ -403,12 +409,15 @@ export class AppRuntime implements RuntimeContext {
       await this.closeSession();
       await this.driver.terminate();
       this.launched = false;
+      this.mayBeRunning = false;
     });
   }
 
   async reset(): Promise<void> {
     await this.step({ kind: 'reset', title: 'reset' }, async () => {
       await this.closeSession();
+      // Every driver stops the app to reset it.
+      this.launched = false;
       await this.driver.reset();
     });
   }
@@ -453,13 +462,14 @@ export class AppRuntime implements RuntimeContext {
    */
   async isolate(): Promise<void> {
     await this.closeSession();
-    if (this.launched) {
+    if (this.mayBeRunning) {
+      this.launched = false;
+      this.mayBeRunning = false;
       try {
         await this.driver.terminate();
       } catch (e) {
         this.log(`terminating the app between tests failed: ${String(e)}`);
       }
-      this.launched = false;
     }
     if (this.networkLost) {
       this.networkLost = false;
@@ -526,8 +536,9 @@ export class AppRuntime implements RuntimeContext {
   /** Terminates the app and closes the SDK session. The driver itself is the runner's to stop. */
   async dispose(): Promise<void> {
     await this.closeSession();
-    if (this.launched) {
+    if (this.mayBeRunning) {
       this.launched = false;
+      this.mayBeRunning = false;
       await this.driver
         .terminate()
         .catch((e: unknown) => this.log(`terminate failed: ${String(e)}`));

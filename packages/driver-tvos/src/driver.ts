@@ -165,6 +165,8 @@ export class TvosDriver implements Driver {
    */
   async launch(opts: DriverLaunchOptions): Promise<void> {
     const { bundleId, launchArguments = [], launchEnvironment = {} } = this.app;
+    // An unhandled link fails before the app is touched.
+    if (opts.deepLink) await this.requireScheme(opts.deepLink);
     await this.mobile('terminateApp', { bundleId });
     if (opts.clearData) {
       await this.mobile('clearApp', { bundleId });
@@ -172,9 +174,14 @@ export class TvosDriver implements Driver {
     }
     const payload = encodeLaunchPayloadParam(opts.payload);
     if (opts.deepLink) {
-      await this.defaults(['write', bundleId, LAUNCH_PARAM, payload]);
+      await this.defaults(['write', bundleId, LAUNCH_PARAM, '-string', payload]);
       this.payloadInDefaults = true;
-      await this.openUrl(opts.deepLink);
+      try {
+        await this.openUrl(opts.deepLink);
+      } catch (err) {
+        await this.removePayloadDefaults().catch(() => {});
+        throw err;
+      }
       return;
     }
     await this.removePayloadDefaults();
@@ -204,15 +211,30 @@ export class TvosDriver implements Driver {
    */
   readonly deepLinks: Required<DriverDeepLinks> = {
     translate: (link) => translateTvosDeepLink(link, this.app.deepLink),
-    open: (link) => this.openUrl(link),
+    open: async (link) => {
+      await this.requireScheme(link);
+      await this.openUrl(link);
+    },
   };
+
+  /** Throws `DEEPLINK_UNHANDLED` when the app registers no URL scheme for the link. */
+  private async requireScheme(link: TranslatedDeepLink): Promise<void> {
+    this.urlSchemes ??= this.readUrlSchemes().catch((err: unknown) => {
+      // A failed read is retried on the next link instead of failing every one after it.
+      this.urlSchemes = undefined;
+      throw err;
+    });
+    const unhandled = unregisteredScheme(
+      link.data as string,
+      this.app.bundleId,
+      await this.urlSchemes,
+    );
+    if (unhandled) throw unhandled;
+  }
 
   private async openUrl(link: TranslatedDeepLink): Promise<void> {
     const { session } = this.require();
     const url = link.data as string;
-    this.urlSchemes ??= this.readUrlSchemes();
-    const unhandled = unregisteredScheme(url, this.app.bundleId, await this.urlSchemes);
-    if (unhandled) throw unhandled;
     try {
       await session.execute('mobile: deepLink', { url, bundleId: this.app.bundleId });
     } catch (cause) {
@@ -228,11 +250,10 @@ export class TvosDriver implements Driver {
     }
   }
 
-  /** URL schemes the installed app registers, read once per run. */
+  /** URL schemes the installed app registers, read once per driver start. */
   private async readUrlSchemes(): Promise<ReadonlySet<string>> {
     const { simctl, simulator } = this.require();
-    const bundle = await simctl.appBundlePath(simulator.udid, this.app.bundleId);
-    if (!bundle) return new Set();
+    const bundle = await this.installedBundle(simctl, simulator.udid);
     const res = await this.deps.runner.run('plutil', [
       '-extract',
       'CFBundleURLTypes',
@@ -495,6 +516,7 @@ export class TvosDriver implements Driver {
   private async doStop(): Promise<void> {
     const started = this.started;
     this.started = undefined;
+    this.urlSchemes = undefined;
     if (!started) return;
     if (started.recorder.recording) await started.recorder.stop().catch(() => {});
     started.logs?.stop();
@@ -606,8 +628,8 @@ export class TvosDriver implements Driver {
     return stream;
   }
 
-  /** `CFBundleExecutable` of the installed app (the process name its logs carry). */
-  private async executableName(simctl: Simctl, udid: string): Promise<string> {
+  /** Path of the installed app bundle; `TVOS_APP_NOT_INSTALLED` when it is not installed. */
+  private async installedBundle(simctl: Simctl, udid: string): Promise<string> {
     const bundle = await simctl.appBundlePath(udid, this.app.bundleId);
     if (!bundle) {
       throw tvosError(
@@ -619,6 +641,12 @@ export class TvosDriver implements Driver {
         },
       );
     }
+    return bundle;
+  }
+
+  /** `CFBundleExecutable` of the installed app (the process name its logs carry). */
+  private async executableName(simctl: Simctl, udid: string): Promise<string> {
+    const bundle = await this.installedBundle(simctl, udid);
     const res = await this.deps.runner.run('plutil', [
       '-extract',
       'CFBundleExecutable',

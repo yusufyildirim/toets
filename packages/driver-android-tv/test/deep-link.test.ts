@@ -49,16 +49,22 @@ describe('translateAndroidDeepLink', () => {
 
   it.each([
     ['', 'an empty string'],
+    ['  ', '"  "'],
     [42, '42'],
     [null, 'null'],
     [{}, 'an intent without uri or action'],
     [{ uri: '' }, 'uri ""'],
     [{ action: 3 }, 'action 3'],
+    [{ action: ' ' }, 'action " "'],
     [{ action: 'a', categories: 'x' }, 'categories "x"'],
     [{ action: 'a', mimeType: '' }, 'mimeType ""'],
     [{ action: 'a', extras: [] }, 'extras []'],
     [{ action: 'a', extras: { n: Number.NaN } }, 'extra n = null'],
     [{ action: 'a', extras: { o: {} } }, 'extra o = {}'],
+    [
+      { action: 'a', extras: { id: 2 ** 60 } },
+      'extra id = 1152921504606847000, beyond 2^53 (pass it as a string)',
+    ],
     [{ action: 'a', extras: { __toets: 'x' } }, 'the reserved extra "__toets"'],
   ])('refuses %j', (mapped, problem) => {
     let err: ToetsError | undefined;
