@@ -233,7 +233,7 @@ export class ManagedDeviceProvider implements DeviceProvider {
       this.sdk.avdmanager,
       ['create', 'avd', '--name', avd, '--package', image.pkg, '--device', image.model, '--force'],
       // avdmanager asks whether to create a custom hardware profile.
-      { input: 'no\n', env: this.env, timeoutMs: 120_000 },
+      { input: 'no\n', env: { ...this.env, ANDROID_AVD_HOME: this.avdHome }, timeoutMs: 120_000 },
     );
     if (res.exitCode !== 0) {
       throw androidError(
@@ -326,7 +326,7 @@ export class ManagedDeviceProvider implements DeviceProvider {
     ];
     this.deps.log?.(`android-tv: starting emulator ${avd} on port ${port}`);
     return this.runner.spawn(this.sdk.emulator, args, {
-      env: this.env,
+      env: { ...this.env, ANDROID_AVD_HOME: this.avdHome },
       detached: this.options.reuse ?? false,
       logFile: join(this.avdHome, `${avd}.avd`, `toets-emulator-${port}.log`),
     });

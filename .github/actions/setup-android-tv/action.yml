@@ -58,8 +58,9 @@ runs:
       id: avd-key
       shell: bash
       run: |
+        echo "ANDROID_AVD_HOME=$HOME/.android/avd" >> "$GITHUB_ENV"
         rev=$(grep -E '^Pkg\.Revision=' "$ANDROID_HOME/emulator/source.properties" | cut -d= -f2)
-        echo "value=android-tv-avd-v1-${{ runner.os }}-${{ steps.image.outputs.key }}-emu-${rev:-unknown}" >> "$GITHUB_OUTPUT"
+        echo "value=android-tv-avd-v2-${{ runner.os }}-${{ steps.image.outputs.key }}-emu-${rev:-unknown}" >> "$GITHUB_OUTPUT"
 
     - name: Restore AVD and clean snapshot
       id: avd-cache

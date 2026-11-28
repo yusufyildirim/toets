@@ -160,8 +160,15 @@ jobs:
         env:
           TOETS_WORKERS: 2
         run: pnpm e2e ${{ matrix.args }}
-      - name: Save AVD and clean snapshot
+      - name: Check for clean AVD snapshot
+        id: avd-ready
         if: ${{ !cancelled() && steps.android-tv.outputs.avd-cache-hit != 'true' }}
+        run: |
+          if ls -d ~/.android/avd/*.avd/snapshots/toets_clean >/dev/null 2>&1; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save AVD and clean snapshot
+        if: ${{ !cancelled() && steps.avd-ready.outputs.ready == 'true' }}
         uses: actions/cache/save@v6
         with:
           path: ~/.android/avd
@@ -179,7 +186,7 @@ jobs:
 
   e2e-tvos:
     name: E2E (tvOS)
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 45
     defaults:
       run:
@@ -190,6 +197,7 @@ jobs:
         id: xcode
         run: |
           xcodebuild -version
+          xcrun simctl list runtimes
           build=$(xcodebuild -version | awk '/Build version/ {print $3}')
           echo "build=$build" >> "$GITHUB_OUTPUT"
           xcrun simctl list runtimes | grep -q tvOS || xcodebuild -downloadPlatform tvOS
@@ -244,8 +252,15 @@ jobs:
         env:
           TOETS_WORKERS: 2
         run: pnpm e2e --project=tvos
-      - name: Save prebuilt WebDriverAgent
+      - name: Check for built WebDriverAgent
+        id: wda-ready
         if: ${{ !cancelled() && steps.wda-cache.outputs.cache-hit != 'true' }}
+        run: |
+          if ls ~/Library/Caches/toets/tvos-wda/*/.toets-complete-2 >/dev/null 2>&1; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save prebuilt WebDriverAgent
+        if: ${{ !cancelled() && steps.wda-ready.outputs.ready == 'true' }}
         uses: actions/cache/save@v6
         with:
           path: ~/Library/Caches/toets/tvos-wda
