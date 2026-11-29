@@ -15,7 +15,7 @@ test('opens details', async ({ app }) => {
 
 ## Lifecycle
 
-- **Per worker:** the device lease, driver session, mock server and SDK host start on the first test that needs them and stop when the worker exits. Booting a device once per worker, not per test, is what keeps suites fast.
+- **Per worker:** the device lease, driver session, mock server and SDK host start on the first test that needs them and stop when the worker exits. Booting a device once per worker, not per test, is what keeps suites fast. While a worker starts cold, its first test's timeout is temporarily extended so emulator/simulator boot or WebDriverAgent builds do not eat into the test's own timeout budget; once the worker is ready, the test still gets its full configured timeout.
 - **Per test:** the app is isolated: the SDK session is closed, the app is terminated if it was launched, mock handlers and recorded requests are reset, key and log buffers are cleared. Each test calls `app.launch()` itself.
 - **Serial blocks share one app.** Tests in a `test.describe.serial` block run in order on the same app: no isolation between them, so step 2 continues where step 1 left off. The next test outside the block is isolated again.
 

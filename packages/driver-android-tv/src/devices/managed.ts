@@ -47,6 +47,8 @@ export interface ManagedDeviceDeps {
   readonly log?: (message: string) => void;
   /** Pause between boot and saving the clean snapshot. Default 10 000 ms. */
   readonly settleMs?: number;
+  /** Host CPU architecture override for ABI selection. Defaults to `os.arch()`. */
+  readonly hostArch?: string;
 }
 
 interface ManagedDevice {
@@ -166,7 +168,7 @@ export class ManagedDeviceProvider implements DeviceProvider {
     const tag = this.options.imageTag ?? 'android-tv';
     const abis = this.options.abi
       ? [this.options.abi]
-      : arch() === 'arm64'
+      : (this.deps.hostArch ?? arch()) === 'arm64'
         ? ['arm64-v8a']
         : ['x86_64', 'x86'];
     const model = spec.model ?? DEFAULT_MODEL;
@@ -185,7 +187,7 @@ export class ManagedDeviceProvider implements DeviceProvider {
         return { api, tag, abi, model, pkg: `system-images;android-${api};${tag};${abi}` };
       }
     }
-    const abi = abis[0]!;
+    const abi = abis.at(-1)!;
     const installed = [...new Set(abis.flatMap(findInstalled))];
     const pkg = `system-images;android-${spec.osVersion ?? '<api>'};${tag};${abi}`;
     throw androidError(

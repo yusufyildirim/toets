@@ -13,7 +13,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  ANDROID_TV_IMAGE: system-images;android-33;android-tv;x86
+  # Keep ANDROID_TV_API in sync with osVersion in examples/tv-app/e2e/playwright.config.ts.
+  ANDROID_TV_API: '33'
+  ANDROID_TV_ABI: x86
 
 jobs:
   check:
@@ -76,13 +78,11 @@ jobs:
     name: Build Android TV app
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    outputs:
-      cache-key: ${{ steps.key.outputs.value }}
     steps:
       - uses: actions/checkout@v7
       - name: Compute APK cache key
         id: key
-        run: echo "value=android-apk-v1-x86-${{ hashFiles('pnpm-lock.yaml', 'packages/protocol/src/**', 'packages/sdk/src/**', 'packages/sdk-react-native/src/**', 'examples/tv-app/app.config.ts', 'examples/tv-app/metro.config.ts', 'examples/tv-app/index.ts', 'examples/tv-app/package.json', 'examples/tv-app/src/**', 'examples/tv-app/modules/**', 'examples/tv-app/scripts/build-native.ts') }}" >> "$GITHUB_OUTPUT"
+        run: echo "value=android-apk-v2-ubuntu-24.04-jdk17-${{ env.ANDROID_TV_ABI }}-${{ hashFiles('pnpm-lock.yaml', '.tool-versions', 'tsconfig.base.json', 'tsdown.shared.ts', 'packages/protocol/package.json', 'packages/protocol/tsdown.config.ts', 'packages/protocol/tsconfig.json', 'packages/protocol/src/**', 'packages/sdk/package.json', 'packages/sdk/tsdown.config.ts', 'packages/sdk/tsconfig.json', 'packages/sdk/src/**', 'packages/sdk-react-native/package.json', 'packages/sdk-react-native/tsdown.config.ts', 'packages/sdk-react-native/tsconfig.json', 'packages/sdk-react-native/src/**', 'examples/tv-app/app.config.ts', 'examples/tv-app/metro.config.ts', 'examples/tv-app/index.ts', 'examples/tv-app/package.json', 'examples/tv-app/src/**', 'examples/tv-app/modules/**', 'examples/tv-app/scripts/build-native.ts') }}" >> "$GITHUB_OUTPUT"
       - name: Restore cached APK
         id: apk-cache
         uses: actions/cache/restore@v6
@@ -106,11 +106,11 @@ jobs:
       - name: Install dependencies
         if: steps.apk-cache.outputs.cache-hit != 'true'
         run: pnpm install --frozen-lockfile
-      - name: Build Android APK (x86)
+      - name: Build Android APK
         if: steps.apk-cache.outputs.cache-hit != 'true'
         working-directory: examples/tv-app
         env:
-          ANDROID_ABIS: x86
+          ANDROID_ABIS: ${{ env.ANDROID_TV_ABI }}
         run: pnpm build:android
       - name: Save built APK
         if: steps.apk-cache.outputs.cache-hit != 'true'
@@ -118,6 +118,12 @@ jobs:
         with:
           path: examples/tv-app/dist/android/toets-tv-debug.apk
           key: ${{ steps.key.outputs.value }}
+      - name: Upload APK for E2E jobs
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-tv-apk
+          path: examples/tv-app/dist/android/toets-tv-debug.apk
+          retention-days: 1
 
   e2e-android-tv:
     name: E2E (${{ matrix.name }})
@@ -150,21 +156,19 @@ jobs:
         with:
           node-version-file: .tool-versions
           cache: pnpm
-      - name: Restore APK
-        uses: actions/cache/restore@v6
+      - name: Download APK
+        uses: actions/download-artifact@v7
         with:
-          path: examples/tv-app/dist/android/toets-tv-debug.apk
-          key: ${{ needs.build-android.outputs.cache-key }}
-          fail-on-cache-miss: true
+          name: android-tv-apk
+          path: examples/tv-app/dist/android
       - name: Setup Android TV emulator
         uses: ./.github/actions/setup-android-tv
         with:
-          image: ${{ env.ANDROID_TV_IMAGE }}
+          image: system-images;android-${{ env.ANDROID_TV_API }};android-tv;${{ env.ANDROID_TV_ABI }}
       - run: pnpm install --frozen-lockfile
         working-directory: .
       - name: Run Android TV E2E
         env:
-          TOETS_WORKERS: 1
           TOETS_DEBUG: 1
         run: pnpm e2e ${{ matrix.args }}
       - uses: actions/upload-artifact@v7
@@ -183,8 +187,6 @@ jobs:
     name: Build tvOS app
     runs-on: macos-26
     timeout-minutes: 30
-    outputs:
-      cache-key: ${{ steps.app-key.outputs.value }}
     steps:
       - uses: actions/checkout@v7
       - name: Read Xcode build
@@ -195,7 +197,7 @@ jobs:
           echo "build=$build" >> "$GITHUB_OUTPUT"
       - name: Compute tvOS app cache key
         id: app-key
-        run: echo "value=tvos-app-v1-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('pnpm-lock.yaml', 'packages/protocol/src/**', 'packages/sdk/src/**', 'packages/sdk-react-native/src/**', 'examples/tv-app/app.config.ts', 'examples/tv-app/metro.config.ts', 'examples/tv-app/index.ts', 'examples/tv-app/package.json', 'examples/tv-app/src/**', 'examples/tv-app/modules/**', 'examples/tv-app/scripts/build-native.ts') }}" >> "$GITHUB_OUTPUT"
+        run: echo "value=tvos-app-v2-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('pnpm-lock.yaml', '.tool-versions', 'tsconfig.base.json', 'tsdown.shared.ts', 'packages/protocol/package.json', 'packages/protocol/tsdown.config.ts', 'packages/protocol/tsconfig.json', 'packages/protocol/src/**', 'packages/sdk/package.json', 'packages/sdk/tsdown.config.ts', 'packages/sdk/tsconfig.json', 'packages/sdk/src/**', 'packages/sdk-react-native/package.json', 'packages/sdk-react-native/tsdown.config.ts', 'packages/sdk-react-native/tsconfig.json', 'packages/sdk-react-native/src/**', 'examples/tv-app/app.config.ts', 'examples/tv-app/metro.config.ts', 'examples/tv-app/index.ts', 'examples/tv-app/package.json', 'examples/tv-app/src/**', 'examples/tv-app/modules/**', 'examples/tv-app/scripts/build-native.ts') }}" >> "$GITHUB_OUTPUT"
       - name: Restore cached tvOS simulator app
         id: app-cache
         uses: actions/cache/restore@v6
@@ -232,6 +234,14 @@ jobs:
         with:
           path: examples/tv-app/dist/tvos/toetsTV.app
           key: ${{ steps.app-key.outputs.value }}
+      - name: Archive tvOS simulator app for E2E jobs
+        run: tar -cf examples/tv-app/dist/tvos/toetsTV.app.tar -C examples/tv-app/dist/tvos toetsTV.app
+      - name: Upload tvOS simulator app for E2E jobs
+        uses: actions/upload-artifact@v7
+        with:
+          name: tvos-app
+          path: examples/tv-app/dist/tvos/toetsTV.app.tar
+          retention-days: 1
 
   e2e-tvos:
     name: E2E (tvOS ${{ matrix.shard }})
@@ -253,12 +263,14 @@ jobs:
           build=$(xcodebuild -version | awk '/Build version/ {print $3}')
           echo "build=$build" >> "$GITHUB_OUTPUT"
           xcrun simctl list runtimes | grep -q tvOS || xcodebuild -downloadPlatform tvOS
-      - name: Restore tvOS simulator app
-        uses: actions/cache/restore@v6
+      - name: Download tvOS simulator app
+        uses: actions/download-artifact@v7
         with:
-          path: examples/tv-app/dist/tvos/toetsTV.app
-          key: ${{ needs.build-tvos.outputs.cache-key }}
-          fail-on-cache-miss: true
+          name: tvos-app
+          path: examples/tv-app/dist/tvos
+      - name: Extract tvOS simulator app
+        working-directory: .
+        run: tar -xf examples/tv-app/dist/tvos/toetsTV.app.tar -C examples/tv-app/dist/tvos && rm examples/tv-app/dist/tvos/toetsTV.app.tar
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:
@@ -277,17 +289,16 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ~/Library/Caches/toets/tvos-wda
-          key: tvos-wda-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ steps.wda.outputs.version }}
+          key: tvos-wda-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ steps.wda.outputs.version }}-${{ hashFiles('packages/driver-tvos/src/wda.ts') }}
       - name: Run tvOS E2E
         env:
-          TOETS_WORKERS: 1
           TOETS_DEBUG: 1
         run: pnpm e2e --project=tvos --shard=${{ matrix.shard }}
       - name: Check for built WebDriverAgent
         id: wda-ready
         if: ${{ !cancelled() && steps.wda-cache.outputs.cache-hit != 'true' }}
         run: |
-          if ls ~/Library/Caches/toets/tvos-wda/*/.toets-complete-2 >/dev/null 2>&1; then
+          if ls ~/Library/Caches/toets/tvos-wda/*/.toets-complete-* >/dev/null 2>&1; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
       - name: Save prebuilt WebDriverAgent
@@ -295,7 +306,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: ~/Library/Caches/toets/tvos-wda
-          key: tvos-wda-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ steps.wda.outputs.version }}
+          key: tvos-wda-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ steps.wda.outputs.version }}-${{ hashFiles('packages/driver-tvos/src/wda.ts') }}
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:

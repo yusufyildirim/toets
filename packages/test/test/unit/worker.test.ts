@@ -4,12 +4,13 @@ import { dirname, join } from 'node:path';
 import { ToetsError } from '@toets/core';
 import { FakeMockServer, FakeSdkHost } from '@toets/core/testing';
 import { http, HttpResponse } from '@toets/mock';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   platforms,
   type ToetsProjectConfig,
   type PlatformProjectOptions,
 } from '../../src/config.js';
+import { acquireWorker } from '../../src/fixtures.js';
 import { ToetsWorker } from '../../src/worker.js';
 import { registry } from '../e2e/fake-app.js';
 
@@ -140,5 +141,43 @@ describe('ToetsWorker', () => {
     await expect(ToetsWorker.start(config, ctx())).rejects.toThrow('port in use');
     expect(registry.driver?.stopped).toBe(true);
     expect(registry.mock?.closed).toBe(true);
+  });
+});
+
+describe('acquireWorker', () => {
+  it('extends the test timeout during cold start and restores elapsed + originalTimeout', async () => {
+    vi.useFakeTimers();
+    try {
+      const timeouts: number[] = [];
+      const worker = {} as ToetsWorker;
+      const handle = {
+        ready: false,
+        get: async () => {
+          await new Promise((r) => setTimeout(r, 45_000));
+          handle.ready = true;
+          return worker;
+        },
+      };
+      const pending = acquireWorker(handle, {
+        timeout: 90_000,
+        setTimeout: (ms) => timeouts.push(ms),
+      });
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(await pending).toBe(worker);
+      expect(timeouts).toEqual([20 * 60_000, 45_000 + 90_000]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not touch the timeout once the worker is ready', async () => {
+    const setTimeoutSpy = vi.fn();
+    const worker = {} as ToetsWorker;
+    const result = await acquireWorker(
+      { ready: true, get: async () => worker },
+      { timeout: 90_000, setTimeout: setTimeoutSpy },
+    );
+    expect(result).toBe(worker);
+    expect(setTimeoutSpy).not.toHaveBeenCalled();
   });
 });

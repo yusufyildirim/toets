@@ -27,10 +27,15 @@ export interface ToetsWorkerHandle {
 /**
  * Cold worker startup (booting an emulator/simulator, taking the clean snapshot, building
  * WebDriverAgent) can take minutes on CI and must not be cut short by a single test's timeout.
+ * Set above WDA's 15-minute build timeout so driver-specific errors surface first.
  */
-const COLD_START_TIMEOUT_MS = 15 * 60_000;
+const COLD_START_TIMEOUT_MS = 20 * 60_000;
 
-async function acquireWorker(handle: ToetsWorkerHandle, testInfo: TestInfo): Promise<ToetsWorker> {
+/** @internal */
+export async function acquireWorker(
+  handle: ToetsWorkerHandle,
+  testInfo: Pick<TestInfo, 'timeout' | 'setTimeout'>,
+): Promise<ToetsWorker> {
   if (handle.ready) return handle.get();
   const originalTimeout = testInfo.timeout;
   const startedAt = Date.now();

@@ -20,11 +20,17 @@ runs:
     - name: Resolve Android TV image path
       id: image
       shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
       run: |
-        IFS=';' read -r kind api tag abi <<< "${{ inputs.image }}"
+        IFS=';' read -r kind api tag abi <<< "$IMAGE"
         echo "path=$ANDROID_HOME/$kind/$api/$tag/$abi" >> "$GITHUB_OUTPUT"
         echo "emulator=$ANDROID_HOME/emulator" >> "$GITHUB_OUTPUT"
         echo "key=${api}-${tag}-${abi}" >> "$GITHUB_OUTPUT"
+
+    - name: Clear existing emulator directory before cache restore
+      shell: bash
+      run: rm -rf "$ANDROID_HOME/emulator"
 
     - name: Restore Android TV emulator and system image
       id: image-cache
@@ -33,15 +39,17 @@ runs:
         path: |
           ${{ steps.image.outputs.path }}
           ${{ steps.image.outputs.emulator }}
-        key: android-tv-image-v2-${{ runner.os }}-${{ steps.image.outputs.key }}
+        key: android-tv-image-v3-${{ runner.os }}-${{ steps.image.outputs.key }}
 
     - name: Install Android TV emulator and system image
       if: steps.image-cache.outputs.cache-hit != 'true'
       shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
       run: |
         sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
         yes | "$sdkmanager" --licenses > /dev/null || true
-        "$sdkmanager" emulator "${{ inputs.image }}"
+        "$sdkmanager" emulator "$IMAGE"
 
     - name: Save Android TV emulator and system image
       if: steps.image-cache.outputs.cache-hit != 'true'
@@ -50,4 +58,4 @@ runs:
         path: |
           ${{ steps.image.outputs.path }}
           ${{ steps.image.outputs.emulator }}
-        key: android-tv-image-v2-${{ runner.os }}-${{ steps.image.outputs.key }}
+        key: android-tv-image-v3-${{ runner.os }}-${{ steps.image.outputs.key }}

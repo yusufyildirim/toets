@@ -407,10 +407,20 @@ export class TvosDriver implements Driver {
     close: async () => {
       if (!(await this.text.isOpen())) return;
       await this.mobile('pressButton', { name: 'menu' });
-      const deadline = performance.now() + 2000;
-      while (performance.now() < deadline && (await this.text.isOpen())) {
+      const deadline = performance.now() + KEYBOARD_OPEN_MS;
+      while (performance.now() < deadline) {
+        if (!(await this.text.isOpen())) return;
         await new Promise((r) => setTimeout(r, 100));
       }
+      if (!(await this.text.isOpen())) return;
+      throw tvosError(
+        TvosErrorCode.COMMAND_FAILED,
+        `Menu did not dismiss the fullscreen keyboard within ${KEYBOARD_OPEN_MS}ms.`,
+        {
+          hint: 'Check that the tvOS fullscreen keyboard accepts Menu to dismiss.',
+          docs: DOCS.capabilities,
+        },
+      );
     },
   };
 
@@ -419,13 +429,13 @@ export class TvosDriver implements Driver {
    * may first show tvOS's list of previously used emails, whose last entry is "Enter New...":
    * that is picked the way a user does, DOWN to the end of the list, then SELECT.
    */
-  private async openKeyboard(): Promise<boolean> {
-    if (await this.text.isOpen()) return false;
+  private async openKeyboard(): Promise<{ opened: boolean; picked: boolean }> {
+    if (await this.text.isOpen()) return { opened: false, picked: false };
     await this.press('SELECT');
     let picked = false;
     const deadline = performance.now() + KEYBOARD_OPEN_MS;
     while (performance.now() < deadline) {
-      if (await this.text.isOpen()) return picked;
+      if (await this.text.isOpen()) return { opened: true, picked };
       if (!picked && (await this.activeElement()).type === 'XCUIElementTypeCell') {
         await this.pickLastCell();
         picked = true;
@@ -445,21 +455,25 @@ export class TvosDriver implements Driver {
 
   /**
    * Opens the keyboard on the focused field, keeping its text: "Enter New..." in the
-   * previously-used-emails list opens the keyboard empty, so the text is typed back first.
-   * `field` is the core's view of the field (XCUITest reports a React Native field's placeholder
-   * as its value). Returns the id of the field to type into.
+   * previously-used-emails list (and email keyboards on newer tvOS) can open the keyboard empty
+   * or with a placeholder value, so the text is restored before typing. `field` is the core's
+   * view of the field (XCUITest reports a React Native field's placeholder as its value).
+   * Returns the id of the field to type into.
    */
   private async keepText(field: ElementSnapshot | null): Promise<string> {
     const before = field?.editable && !field.secure ? (field.value ?? '') : '';
-    const picked = await this.openKeyboard();
+    const { opened, picked } = await this.openKeyboard();
     const id = await this.textFieldId(field);
-    if (before) {
+    if (opened && before) {
       const current = picked
-        ? null
+        ? ''
         : await this.require()
             .session.getElementAttribute(id, 'value')
             .catch(() => null);
-      if (picked || (current !== null && current !== before)) {
+      if (current !== null && current !== before) {
+        if (current !== '') {
+          await this.call('clear', () => this.require().session.elementClear(id));
+        }
         await this.call('type', () => this.require().session.elementSendKeys(id, before));
       }
     }

@@ -208,7 +208,21 @@ export class FocusImpl implements Focus {
           await this.remote.press(key);
           presses++;
           const settleMs = this.ctx.timeouts.navigationSettleMs;
-          const after = await focusAfterPress(this.ctx.target, focused, settleMs);
+          let after = await focusAfterPress(this.ctx.target, focused, settleMs);
+          // On single-line text fields (Android EditText), the first UP/DOWN can move the caret to
+          // the start/end of the line without leaving the field; a second press exits. Intentionally
+          // UP/DOWN only (LEFT/RIGHT moves character-by-character inside the text).
+          if (
+            focused.editable &&
+            (key === 'UP' || key === 'DOWN') &&
+            after &&
+            sameFocus(after, focused) &&
+            presses < maxPresses
+          ) {
+            await this.remote.press(key);
+            presses++;
+            after = await focusAfterPress(this.ctx.target, focused, settleMs);
+          }
           if (!after) {
             throw new ToetsError(
               'NO_FOCUS',
@@ -329,6 +343,7 @@ export class FocusImpl implements Focus {
       let after = await this.ctx.target.focused();
       // On single-line text fields (Android EditText), the first UP/DOWN can move the caret to the
       // start/end of the line without leaving the field; a second press in the same direction exits.
+      // Intentionally UP/DOWN only (LEFT/RIGHT moves character-by-character inside the text).
       if (
         focused.editable &&
         (direction === 'up' || direction === 'down') &&
