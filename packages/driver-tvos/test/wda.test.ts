@@ -212,6 +212,21 @@ describe('ensurePrebuiltWda', () => {
     expect(path.endsWith(PRODUCT)).toBe(true);
   });
 
+  it('breaks a lock whose owner process is gone', async () => {
+    const builds = { count: 0 };
+    const lock = join(cacheDir, 'wda-custom-xcode-27B52.lock');
+    await mkdir(lock, { recursive: true });
+    await writeFile(join(lock, 'owner'), '999999');
+    const path = await ensurePrebuiltWda({
+      cacheDir,
+      runner: buildingRunner(builds),
+      projectDir: '/wda',
+      buildTimeoutMs: 60_000,
+    });
+    expect(builds.count).toBe(1);
+    expect(path.endsWith(PRODUCT)).toBe(true);
+  });
+
   it('requires a readable Xcode version', async () => {
     const runner = new FakeRunner().on('xcodebuild -version', {
       exitCode: 1,

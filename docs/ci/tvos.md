@@ -46,8 +46,8 @@ jobs:
 ## Adapting it
 
 - **Pin Xcode** and the tvOS runtime together; match `osVersion` in your config. Runner images change their default Xcode over time.
-- **Managed mode** creates and boots Apple TV simulators and resets them between tests. Simulators are lighter than emulators; two workers fit on a standard macOS runner.
-- **Build once.** If several jobs need the `.app`, build it in one job and pass it as an artifact.
+- **Managed mode** creates and boots Apple TV simulators and resets them between tests. On 3-4 vCPU Apple Silicon runners, 1 worker per job sharded across jobs (`--shard=1/3`) avoids CPU contention.
+- **Build once, for the runner's architecture.** Compile only `arm64` on Apple Silicon runners (`ARCHS=arm64 ONLY_ACTIVE_ARCH=YES`) to cut build time, and pass the `.app` bundle (as a tar archive to preserve symlinks and permissions) as an artifact to E2E jobs.
 - **Cache** WebDriverAgent and Appium drivers; see [Caching](./caching.md).
 
 ## Traps

@@ -115,7 +115,7 @@ describe('ManagedDeviceProvider', () => {
     const again = await t.provider.acquire(spec, { workerIndex: 3, parallelIndex: 3 });
     expect(again.address).toBe(lease.address);
     expect(t.emulatorSpawns()).toHaveLength(2);
-    expect(t.runner.lines('run').at(-3)).toBe(
+    expect(t.runner.lines('run').at(-4)).toBe(
       `adb -s emulator-5554 emu avd snapshot load ${CLEAN_SNAPSHOT}`,
     );
   });
@@ -176,6 +176,57 @@ describe('ManagedDeviceProvider', () => {
       api: '33',
       model: 'tv_1080p',
     });
+  });
+
+  it('resolves an explicit x86 image', () => {
+    const sdkRoot = mkdtempSync(join(tmpdir(), 'toets-sdk-x86-'));
+    mkdirSync(join(sdkRoot, 'system-images', 'android-33', 'android-tv', 'x86'), {
+      recursive: true,
+    });
+    const provider = new ManagedDeviceProvider({ abi: 'x86' }, sdkRoot, { env: {} });
+    expect(provider.resolveImage(spec)).toMatchObject({
+      api: '33',
+      abi: 'x86',
+      pkg: 'system-images;android-33;android-tv;x86',
+    });
+  });
+
+  it('falls back from x86_64 to x86 on x64 hosts and suggests x86 when missing', () => {
+    const sdkRoot = mkdtempSync(join(tmpdir(), 'toets-sdk-x64-'));
+    mkdirSync(join(sdkRoot, 'system-images', 'android-33', 'android-tv', 'x86'), {
+      recursive: true,
+    });
+    const provider = new ManagedDeviceProvider({}, sdkRoot, { env: {}, hostArch: 'x64' });
+    expect(provider.resolveImage(spec)).toMatchObject({
+      api: '33',
+      abi: 'x86',
+      pkg: 'system-images;android-33;android-tv;x86',
+    });
+    expect(() => provider.resolveImage({ ...spec, osVersion: '34' })).toThrow(
+      /No android-tv system image for API 34 \(x86_64 \/ x86\)/,
+    );
+    try {
+      provider.resolveImage({ ...spec, osVersion: '34' });
+    } catch (err) {
+      expect((err as Error & { hint: string }).hint).toContain(
+        'sdkmanager "system-images;android-34;android-tv;x86"',
+      );
+    }
+  });
+
+  it('passes ANDROID_AVD_HOME to both avdmanager and emulator', async () => {
+    const t = setup();
+    await t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
+    const create = t.runner.calls.find(
+      (c) => c.kind === 'run' && c.file.endsWith('avdmanager') && c.args[0] === 'create',
+    );
+    const emulator = t.runner.calls.find((c) => c.kind === 'spawn' && c.file.endsWith('emulator'));
+    expect((create?.opts as { env?: NodeJS.ProcessEnv } | undefined)?.env?.ANDROID_AVD_HOME).toBe(
+      t.avdHome,
+    );
+    expect((emulator?.opts as { env?: NodeJS.ProcessEnv } | undefined)?.env?.ANDROID_AVD_HOME).toBe(
+      t.avdHome,
+    );
   });
 
   it('fails clearly when the emulator dies while booting', async () => {

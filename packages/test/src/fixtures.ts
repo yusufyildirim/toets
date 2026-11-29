@@ -20,7 +20,32 @@ import { ToetsWorker, workerArtifactsDir } from './worker.js';
 
 /** Lazily started worker state; nothing boots until a test needs it. */
 export interface ToetsWorkerHandle {
+  readonly ready: boolean;
   get(): Promise<ToetsWorker>;
+}
+
+/**
+ * Cold worker startup (booting an emulator/simulator, taking the clean snapshot, building
+ * WebDriverAgent) can take minutes on CI and must not be cut short by a single test's timeout.
+ * Set above WDA's 15-minute build timeout so driver-specific errors surface first.
+ */
+const COLD_START_TIMEOUT_MS = 20 * 60_000;
+
+/** @internal */
+export async function acquireWorker(
+  handle: ToetsWorkerHandle,
+  testInfo: Pick<TestInfo, 'timeout' | 'setTimeout'>,
+): Promise<ToetsWorker> {
+  if (handle.ready) return handle.get();
+  const originalTimeout = testInfo.timeout;
+  const startedAt = Date.now();
+  const extend = originalTimeout > 0 && originalTimeout < COLD_START_TIMEOUT_MS;
+  if (extend) testInfo.setTimeout(COLD_START_TIMEOUT_MS);
+  try {
+    return await handle.get();
+  } finally {
+    if (extend) testInfo.setTimeout(Date.now() - startedAt + originalTimeout);
+  }
 }
 
 export interface ToetsTestFixtures {
@@ -143,8 +168,14 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
   _toetsWorker: [
     async ({ toets }, use, workerInfo) => {
       const log = debug(workerInfo.workerIndex);
-      const state: { started: Promise<ToetsWorker> | null } = { started: null };
+      const state: { started: Promise<ToetsWorker> | null; ready: boolean } = {
+        started: null,
+        ready: false,
+      };
       await use({
+        get ready() {
+          return state.ready;
+        },
         get: () => {
           if (!toets)
             return Promise.reject(explainForRunner(notAToetsProject(workerInfo.project.name)));
@@ -161,7 +192,10 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
               ),
               log,
             }),
-          );
+          ).then((worker) => {
+            state.ready = true;
+            return worker;
+          });
           return state.started;
         },
       });
@@ -175,7 +209,7 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
     async ({ _toetsWorker }, use, testInfo) => {
       const required = requiredCapabilities(testInfo.annotations);
       if (required.length) {
-        const worker = await _toetsWorker.get();
+        const worker = await acquireWorker(_toetsWorker, testInfo);
         const have = worker.runtime.declaredCapabilities;
         const missing = required.filter((c) => !have.has(c));
         const { sdk, mock } = worker.config.options;
@@ -191,7 +225,7 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
 
   app: [
     async ({ _toetsWorker, keyboards }, use, testInfo) => {
-      const worker = await _toetsWorker.get();
+      const worker = await acquireWorker(_toetsWorker, testInfo);
       const runtime = worker.runtime;
       const options = worker.config.options;
 

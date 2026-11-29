@@ -5,7 +5,7 @@ import type { DeviceLease, DriverCreateContext, ElementRef, ElementSnapshot } fr
 import { KEY_CAPABILITY, Key } from '@toets/core';
 import { encodeLaunchPayloadParam } from '@toets/protocol';
 import { PNG } from 'pngjs';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import tvosDriverModule, { TvosDriver, type TvosDriverDeps } from '../src/index.js';
 import { REMOTE_BUTTONS, TVOS_CAPABILITIES } from '../src/keys.js';
 import type { TvosDriverOptions } from '../src/options.js';
@@ -45,8 +45,11 @@ class FakeSession implements TvosSession {
   deleted = 0;
   screenshotPng = solidPng(3840, 2160);
   failNext: Error | undefined;
-  /** The fullscreen keyboard: SELECT opens it, Menu closes it. */
+  /** The fullscreen keyboard: SELECT opens it, Menu closes it unless `keyboardStuck` is set. */
   keyboardOpen = false;
+  keyboardStuck = false;
+  /** Value reported by `getElementAttribute(id, 'value')` on the text field. */
+  fieldValue: string | null = null;
   /** tvOS's previously-used-emails list SELECT shows first, ending in "Enter New...". */
   picker: string[] | null = null;
   private pickerAt: number | null = null;
@@ -65,7 +68,7 @@ class FakeSession implements TvosSession {
       if (name === 'down' && picker && this.pickerAt !== null) {
         this.pickerAt = Math.min(this.pickerAt + 1, picker.length - 1);
       }
-      if (name === 'menu') this.keyboardOpen = false;
+      if (name === 'menu' && !this.keyboardStuck) this.keyboardOpen = false;
     }
     if (this.failNext) {
       const err = this.failNext;
@@ -98,6 +101,7 @@ class FakeSession implements TvosSession {
     return { 'element-6066-11e4-a52e-4f735466cecf': id };
   }
   async getElementAttribute(id: string, name: string): Promise<string | null> {
+    if (name === 'value') return this.fieldValue;
     if (name !== 'type') return null;
     return id.startsWith('cell-') ? 'XCUIElementTypeCell' : 'XCUIElementTypeTextField';
   }
@@ -501,6 +505,7 @@ describe('TvosDriver', () => {
     expect(session.executed.map((e) => [e.script, e.args])).toEqual([
       keyboard,
       ['mobile: pressButton', { name: 'menu' }],
+      keyboard,
     ]);
     session.executed.length = 0;
     await driver.text.close(); // no keyboard open: nothing to dismiss
@@ -539,6 +544,65 @@ describe('TvosDriver', () => {
     expect(
       session.executed.filter((e) => e.script === 'elementSendKeys').map((e) => e.args),
     ).toEqual([['field-1', '!']]);
+  });
+
+  it('restores text when the keyboard opens empty or with a placeholder, and skips when kept', async () => {
+    const driver = await started();
+    const field = { editable: true, secure: false, value: 'ada@example.co' } as ElementSnapshot;
+
+    // Keyboard opened empty without a picker: retype without clearing.
+    session.fieldValue = '';
+    session.executed.length = 0;
+    await driver.text.insert('m', field);
+    expect(
+      session.executed
+        .filter((e) => e.script === 'elementClear' || e.script === 'elementSendKeys')
+        .map((e) => [e.script, e.args]),
+    ).toEqual([
+      ['elementSendKeys', ['field-1', 'ada@example.co']],
+      ['elementSendKeys', ['field-1', 'm']],
+    ]);
+
+    // Keyboard opened with a placeholder or stale text: clear before retyping so it never doubles.
+    await driver.text.close();
+    session.fieldValue = 'you@example.com';
+    session.executed.length = 0;
+    await driver.text.insert('m', field);
+    expect(
+      session.executed
+        .filter((e) => e.script === 'elementClear' || e.script === 'elementSendKeys')
+        .map((e) => [e.script, e.args]),
+    ).toEqual([
+      ['elementClear', 'field-1'],
+      ['elementSendKeys', ['field-1', 'ada@example.co']],
+      ['elementSendKeys', ['field-1', 'm']],
+    ]);
+
+    // Keyboard already kept the field's text: type only the new text.
+    await driver.text.close();
+    session.fieldValue = 'ada@example.co';
+    session.executed.length = 0;
+    await driver.text.insert('m', field);
+    expect(
+      session.executed
+        .filter((e) => e.script === 'elementClear' || e.script === 'elementSendKeys')
+        .map((e) => [e.script, e.args]),
+    ).toEqual([['elementSendKeys', ['field-1', 'm']]]);
+  });
+
+  it('fails text.close() when Menu does not dismiss the keyboard before the deadline', async () => {
+    const driver = await started();
+    session.keyboardOpen = true;
+    session.keyboardStuck = true;
+    vi.useFakeTimers();
+    try {
+      const closing = driver.text.close();
+      const settled = expect(closing).rejects.toMatchObject({ code: 'TVOS_COMMAND_FAILED' });
+      await vi.advanceTimersByTimeAsync(6000);
+      await settled;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("presses immediately: waiting for focus after a transition is the test's job", async () => {

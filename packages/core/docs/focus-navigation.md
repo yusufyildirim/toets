@@ -31,6 +31,8 @@ Every message lists the elements focus passed through. The target does not need 
 
 An element counts as the same when its ref, test ID and text match. Some drivers derive refs from tree positions, so a list that scrolls under a fixed focus position keeps the ref while the focused item changes.
 
+When an editable text field holds focus and the first `UP` or `DOWN` press does not move focus (for example, Android `EditText` moving the caret to the start or end of the line), both `pressUntilFocused` and `navigateTo` press the same direction once more before treating focus as stuck. `LEFT` and `RIGHT` are not retried because they move the caret character-by-character.
+
 ## `navigateTo(target, { maxPresses })`
 
 For targets that are not one direction away. Returns the directions pressed.

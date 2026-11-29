@@ -1,0 +1,61 @@
+name: Setup Android TV
+description: Enable KVM and install/cache the Android TV emulator and system image.
+inputs:
+  image:
+    description: Android SDK system image package ID.
+    required: false
+    default: system-images;android-33;android-tv;x86
+runs:
+  using: composite
+  steps:
+    - name: Enable KVM and set AVD home
+      shell: bash
+      run: |
+        echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+          | sudo tee /etc/udev/rules.d/99-kvm4all.rules > /dev/null
+        sudo udevadm control --reload-rules
+        sudo udevadm trigger --name-match=kvm
+        echo "ANDROID_AVD_HOME=$HOME/.android/avd" >> "$GITHUB_ENV"
+
+    - name: Resolve Android TV image path
+      id: image
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+      run: |
+        IFS=';' read -r kind api tag abi <<< "$IMAGE"
+        echo "path=$ANDROID_HOME/$kind/$api/$tag/$abi" >> "$GITHUB_OUTPUT"
+        echo "emulator=$ANDROID_HOME/emulator" >> "$GITHUB_OUTPUT"
+        echo "key=${api}-${tag}-${abi}" >> "$GITHUB_OUTPUT"
+
+    - name: Clear existing emulator directory before cache restore
+      shell: bash
+      run: rm -rf "$ANDROID_HOME/emulator"
+
+    - name: Restore Android TV emulator and system image
+      id: image-cache
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ${{ steps.image.outputs.path }}
+          ${{ steps.image.outputs.emulator }}
+        key: android-tv-image-v3-${{ runner.os }}-${{ steps.image.outputs.key }}
+
+    - name: Install Android TV emulator and system image
+      if: steps.image-cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+      run: |
+        sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+        yes | "$sdkmanager" --licenses > /dev/null || true
+        "$sdkmanager" emulator "$IMAGE"
+
+    - name: Save Android TV emulator and system image
+      if: steps.image-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: |
+          ${{ steps.image.outputs.path }}
+          ${{ steps.image.outputs.emulator }}
+        key: android-tv-image-v3-${{ runner.os }}-${{ steps.image.outputs.key }}

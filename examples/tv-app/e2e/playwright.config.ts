@@ -16,7 +16,14 @@ import { keyboards } from './keyboards.js';
  * manages emulators/simulators itself.
  */
 const devices: DeviceSelection = process.env.TOETS_DEVICES ? { mode: 'external' } : 'managed';
-const android = { model: 'tv_1080p', osVersion: '33', devices } as const;
+const android = {
+  model: 'tv_1080p',
+  osVersion: '33',
+  devices,
+  ...(process.env.CI && process.platform === 'linux'
+    ? { managed: { emulatorArgs: ['-gpu', 'swiftshader_indirect'] } }
+    : {}),
+} as const;
 // Fire TV opens content with an intent (custom action + extras, no URI), not a link: the
 // project translates the app's canonical links into it. Runs only the deep link tests.
 const fireTv = platforms.androidTV({
@@ -43,6 +50,9 @@ export default defineConfig({
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 1 : 0,
+  // Abort a CI shard early if the emulator/simulator hits a systemic crash instead of burning
+  // the full job timeout retrying every remaining test.
+  maxFailures: process.env.CI ? 5 : 0,
   // One device per worker: device projects run one worker unless more devices are listed.
   workers: process.env.TOETS_WORKERS ? Number(process.env.TOETS_WORKERS) : 1,
   // Emulators are slower than browsers; assertions still pass as soon as the app is ready.

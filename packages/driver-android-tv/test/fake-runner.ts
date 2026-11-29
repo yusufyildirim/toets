@@ -100,6 +100,7 @@ export function bootedDevice(runner: FakeRunner): FakeRunner {
   return runner
     .on('get-state', 'device\n')
     .on('getprop sys.boot_completed', '1\n')
+    .on('service check activity', 'Service activity: found\n')
     .on('getprop ro.build.version.sdk', '33\n')
     .on('pm has-feature android.software.leanback', 'true\n');
 }

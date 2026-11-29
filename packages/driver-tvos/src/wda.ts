@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { cp, mkdir, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -196,18 +196,34 @@ export async function xcodeBuildVersion(runner: CommandRunner): Promise<string> 
   return build;
 }
 
-/** Takes the lock directory; breaks a lock older than the build timeout (crashed builder). */
+/** Takes the lock directory; breaks a lock whose owner process died or is older than `staleAfterMs`. */
 async function tryLock(lock: string, staleAfterMs: number): Promise<boolean> {
   try {
     await mkdir(lock);
+    await writeFile(join(lock, 'owner'), String(process.pid));
     return true;
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-    const age = await stat(lock).then(
-      (s) => Date.now() - s.mtimeMs,
-      () => 0,
-    );
-    if (age > staleAfterMs) await rm(lock, { recursive: true, force: true });
+    if (await isStaleLock(lock, staleAfterMs)) {
+      await rm(lock, { recursive: true, force: true });
+    }
+    return false;
+  }
+}
+
+async function isStaleLock(lock: string, staleAfterMs: number): Promise<boolean> {
+  try {
+    const info = await stat(lock);
+    if (Date.now() - info.mtimeMs > staleAfterMs) return true;
+    const pid = Number(await readFile(join(lock, 'owner'), 'utf8').catch(() => ''));
+    if (!pid) return false;
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code === 'ESRCH';
+    }
+  } catch {
     return false;
   }
 }

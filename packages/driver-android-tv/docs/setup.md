@@ -4,7 +4,7 @@ The Android TV driver runs toets tests on Android TV, Google TV and Fire TV (And
 
 ## Requirements
 
-- Android SDK with `platform-tools`, `emulator`, `cmdline-tools` and an Android TV system image, e.g. `sdkmanager "system-images;android-34;android-tv;arm64-v8a"` (`x86_64` on Intel/AMD hosts).
+- Android SDK with `platform-tools`, `emulator`, `cmdline-tools` and an Android TV system image, e.g. `sdkmanager "system-images;android-34;android-tv;arm64-v8a"` (`x86` on Intel/AMD hosts).
 - `ANDROID_HOME` set (otherwise the Android Studio default location is used).
 - A JDK for `avdmanager` when toets creates emulators itself.
 
