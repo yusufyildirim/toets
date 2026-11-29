@@ -270,6 +270,29 @@ describe('focus.pressUntilFocused', () => {
     expect(host!.session!.requests.some((r) => r.method === 'sync.waitForIdle')).toBe(true);
   });
 
+  it('accepts a text target inside the focused element (a system alert button label)', async () => {
+    // tvOS alerts: the button holds focus, its StaticText holds the text getByText resolves to.
+    const button = (id: string, y: number, text: string): FakeNodeSpec => ({
+      id,
+      focusable: true,
+      bounds: { x: 0, y, width: 100, height: 100 },
+      children: [{ id: `${id}_label`, text, bounds: { x: 10, y: y + 10, width: 80, height: 20 } }],
+    });
+    const { app, driver } = setup({
+      screen: {
+        initialFocus: 'ask',
+        root: {
+          id: 'alert',
+          children: [button('allow', 0, 'Allow'), button('ask', 120, 'Ask App Not to Track')],
+        },
+      },
+    });
+    expect(await app.focus.pressUntilFocused(Key.UP, app.getByText('Allow'))).toBe(1);
+    expect(await app.focus.navigateTo(app.getByText('Allow'))).toEqual([]);
+    expect(await app.focus.pressUntilFocused(Key.UP, app.getByText('Allow'))).toBe(0);
+    expect(driver.presses.map((p) => p.key)).toEqual(['UP']);
+  });
+
   it('fails fast when a press does not move focus', async () => {
     const { app } = setup();
     const err = (await app.focus

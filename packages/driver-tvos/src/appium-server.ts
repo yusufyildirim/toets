@@ -1,9 +1,18 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { createWriteStream } from 'node:fs';
+import { createHash } from 'node:crypto';
+import {
+  createWriteStream,
+  mkdirSync,
+  readlinkSync,
+  realpathSync,
+  symlinkSync,
+  unlinkSync,
+} from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
-import { dirname } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { tail } from './command.js';
 import { DOCS, TvosErrorCode, tvosError } from './errors.js';
 
@@ -18,7 +27,10 @@ export interface AppiumServer {
 export interface StartAppiumOptions {
   /** Port to listen on. Default: a free port. */
   readonly port?: number;
-  /** `APPIUM_HOME` holding the XCUITest driver. Default: this package (pinned dependency). */
+  /**
+   * `APPIUM_HOME` holding the XCUITest driver. Default: a private home in the OS temp folder
+   * that links the pinned dependency.
+   */
   readonly home?: string;
   /** Extra Appium CLI arguments. */
   readonly args?: readonly string[];
@@ -106,9 +118,38 @@ export async function startAppiumServer(opts: StartAppiumOptions): Promise<Appiu
   };
 }
 
-/** The directory of this package: its `package.json` lists Appium and the XCUITest driver. */
+/**
+ * A private Appium home: `<tmp>/toets-appium/<hash>/node_modules/appium-xcuitest-driver`
+ * linking to the XCUITest driver resolved from this package, wherever the package manager put
+ * it (npm and yarn hoist it out of this package's folder). Keyed by the driver's real path, so
+ * different installs never share (or fight over) one manifest.
+ */
 export function defaultAppiumHome(): string {
-  return dirname(require.resolve('@toets/driver-tvos/package.json'));
+  const driverDir = realpathSync(dirname(require.resolve('appium-xcuitest-driver/package.json')));
+  const hash = createHash('sha256').update(driverDir).digest('hex').slice(0, 12);
+  const home = join(tmpdir(), 'toets-appium', hash);
+  const modules = join(home, 'node_modules');
+  const link = join(modules, 'appium-xcuitest-driver');
+  mkdirSync(modules, { recursive: true });
+  const current = readLink(link);
+  if (current !== driverDir) {
+    if (current !== null) unlinkSync(link);
+    try {
+      symlinkSync(driverDir, link, 'junction');
+    } catch (e) {
+      // Another worker created it at the same moment.
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+    }
+  }
+  return home;
+}
+
+function readLink(path: string): string | null {
+  try {
+    return readlinkSync(path);
+  } catch {
+    return null;
+  }
 }
 
 /** A TCP port that is free right now on localhost. */

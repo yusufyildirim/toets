@@ -14,7 +14,7 @@ await app.focus.waitForChange(() => app.remote.press(Key.BACK));
 
 ## `pressUntilFocused(key, target, { maxPresses })`
 
-Presses one direction key (`UP`, `DOWN`, `LEFT`, `RIGHT`) until `target` or an element inside it holds focus, and returns the number of presses (0 when it already does).
+Presses one direction key (`UP`, `DOWN`, `LEFT`, `RIGHT`) until `target` or an element inside it holds focus, and returns the number of presses (0 when it already does). A target that is not focusable itself also counts once the element around it holds focus: `getByText('Allow')` names the label inside a button, because text belongs to the deepest element, and the button is what takes focus. The same goes for `navigateTo`. Matchers stay exact: `toBeFocused()` on the label fails, assert focus on the button.
 
 1. Read focus. Done when the target (at most one match) is focused or has focus within.
 2. Press `key`. Wait until focus lands on another element, up to `navigationSettleMs` (default 1000; SDK idle ends the wait early once the app is done).

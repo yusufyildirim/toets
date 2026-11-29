@@ -6,6 +6,8 @@ The SDK is an optional library inside the app under test. toets works black-box 
 - `@toets/sdk/web`: web adapter ([web.md](./web.md)).
 - `@toets/sdk-react-native`: React Native adapter (its own docs).
 
+The SDK packages, and `@toets/protocol` they depend on, are app dependencies: they install with Node 18 and later (`engines`), so apps whose toolchain is pinned to an older Node than the test runner's can depend on them. `@toets/test` and the drivers need Node 24.
+
 ## Lifecycle
 
 The adapter's `startToets()` looks for the launch payload. Without one (a normal run, production) the SDK is **inert**: no hooks, no connection. With one it instruments the app (network, timers, console), connects to the host at `sdkUrl` and announces its domains. When the session ends every hook is removed.

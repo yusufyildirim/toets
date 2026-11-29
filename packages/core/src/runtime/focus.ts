@@ -1,7 +1,7 @@
 import type { Focus, Locator, NavigateOptions, PressUntilFocusedOptions } from '../api.js';
 import { ToetsError, packageDocsLink } from '../errors.js';
 import { DIRECTION_KEY, type Direction, type DirectionKey } from '../keys.js';
-import type { ElementRef, ElementSnapshot, Rect } from '../snapshot.js';
+import type { ElementRef, ElementSnapshot, Rect, UINode } from '../snapshot.js';
 import type { RuntimeContext } from './context.js';
 import {
   createLocator,
@@ -299,12 +299,27 @@ export class FocusImpl implements Focus {
     return value;
   }
 
-  /** Whether `goal` (strict: at most one match) or an element inside it holds focus. */
+  /**
+   * Whether `goal` (strict: at most one match), an element inside it or, for a goal that is not
+   * focusable itself, the element around it holds focus.
+   */
   private async holdsFocus(goal: LocatorImpl): Promise<boolean> {
     const matches = await goal.resolve();
     if (matches.length > 1) throw strictModeError(goal.chain, matches);
     const el = matches[0];
-    return !!el && (el.focused || el.focusWithin);
+    return !!el && (await this.reached(el));
+  }
+
+  /**
+   * Focus reached `el`: it or a descendant is focused, or `el` is not focusable and lies inside
+   * the focused element. Text belongs to the deepest element, so `getByText('Allow')` can name
+   * the label inside a focused button (tvOS system alerts, Android buttons with a text child).
+   */
+  private async reached(el: ElementSnapshot): Promise<boolean> {
+    if (el.focused || el.focusWithin) return true;
+    if (el.focusable) return false;
+    const focused = focusedNode((await this.ctx.target.tree()).root);
+    return !!focused && containsRef(focused, el.ref);
   }
 
   /**
@@ -319,7 +334,7 @@ export class FocusImpl implements Focus {
 
     for (;;) {
       const el = await this.onScreen(goal);
-      if (el.focused || el.focusWithin) return path;
+      if (await this.reached(el)) return path;
 
       const focused = await this.waitForFocus();
       if (path.length >= maxPresses) {
@@ -439,4 +454,17 @@ export class FocusImpl implements Focus {
       }
     });
   }
+}
+
+/** The deepest focused node of a tree. */
+function focusedNode(node: UINode): UINode | null {
+  for (const child of node.children) {
+    const found = focusedNode(child);
+    if (found) return found;
+  }
+  return node.focused ? node : null;
+}
+
+function containsRef(node: UINode, ref: ElementRef): boolean {
+  return node.ref === ref || node.children.some((c) => containsRef(c, ref));
 }

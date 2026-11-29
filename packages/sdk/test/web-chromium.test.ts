@@ -170,4 +170,32 @@ describe.skipIf(!available)('web adapter in Chromium', () => {
       });
     });
   });
+  it('reconnects with the launch token after a page reload', { timeout: 30_000 }, async () => {
+    // Apps reload on purpose (a language change): the new page reads the same payload.
+    const host = await createSdkHost();
+    const token = host.issueToken();
+    const page = await browser.newPage();
+    try {
+      await page.goto(
+        `${app.url}/?__toets=${encodeLaunchPayloadParam({ v: 1, sdkUrl: host.url, token })}`,
+      );
+      const first = await host.waitForSession(token, { timeoutMs: 10_000 });
+      await page.reload();
+      await first.closed;
+      const second = await host.waitForSession(token, { timeoutMs: 10_000 });
+      expect(second.id).not.toBe(first.id);
+      const { root } = await second.request('tree.get', {});
+      expect(root.children.length).toBeGreaterThan(0);
+      // Revoking ends the launch: the next reload is refused.
+      host.revokeToken(token);
+      await second.closed;
+      await page.reload();
+      await expect(host.waitForSession(token, { timeoutMs: 500 })).rejects.toMatchObject({
+        code: 'sdk.unknown-token',
+      });
+    } finally {
+      await page.close();
+      await host.close();
+    }
+  });
 });

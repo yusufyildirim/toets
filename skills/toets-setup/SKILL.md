@@ -36,7 +36,7 @@ Follow `getting-started` exactly:
 
 One at a time, each green before the next. Prefer `managed` devices: toets boots, snapshots and resets emulators and simulators.
 
-- Android TV / Fire TV: Android SDK, an Android TV system image, hardware acceleration. (`platforms/android-tv`)
+- Android TV / Fire TV: Android SDK, an Android TV system image, hardware acceleration. A React Native debug build that loads JS from Metro needs `reversePorts: [8081]` in the driver options. (`platforms/android-tv`)
 - tvOS: Xcode, a tvOS simulator runtime, an `.app` built with `-sdk appletvsimulator`. (`platforms/tvos`)
 
 Tests that fail only on a new platform are often real differences (focus engine, missing keys). Use `requires` for capability gaps; do not branch on the platform. (`concepts/capabilities`)

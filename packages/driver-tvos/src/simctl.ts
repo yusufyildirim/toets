@@ -130,10 +130,23 @@ export class Simctl {
   }
 
   /** Path of an installed app's bundle, or `null` when the app is not installed. */
-  async appBundlePath(udid: string, bundleId: string): Promise<string | null> {
+  appBundlePath(udid: string, bundleId: string): Promise<string | null> {
+    return this.appContainer(udid, bundleId, 'app');
+  }
+
+  /** Path of an installed app's data container, or `null` when the app is not installed. */
+  appDataPath(udid: string, bundleId: string): Promise<string | null> {
+    return this.appContainer(udid, bundleId, 'data');
+  }
+
+  private async appContainer(
+    udid: string,
+    bundleId: string,
+    kind: 'app' | 'data',
+  ): Promise<string | null> {
     const res = await this.runner.run(
       'xcrun',
-      this.args(['get_app_container', udid, bundleId, 'app']),
+      this.args(['get_app_container', udid, bundleId, kind]),
     );
     return res.exitCode === 0 ? res.stdout.trim() || null : null;
   }

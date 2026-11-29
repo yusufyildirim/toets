@@ -44,6 +44,17 @@ export interface AndroidTvDriverOptions {
   readonly serial?: string;
   /** How long `start()` waits for the device to finish booting. Default 180 000 ms. */
   readonly bootTimeoutMs?: number;
+  /**
+   * Extra host ports to `adb reverse` before the first launch, so the app reaches services on
+   * the host at `localhost:<port>`, like the payload's SDK and mock URLs. Removed on stop.
+   * React Native debug builds need Metro's port (`[8081]`): Android TV emulator images are not
+   * recognized as emulators by React Native, so the app loads its bundle from `localhost:8081`
+   * instead of `10.0.2.2:8081`. Default: none.
+   *
+   * @example
+   * platforms.androidTV({ reversePorts: [8081] })
+   */
+  readonly reversePorts?: readonly number[];
   readonly appium?: AppiumOptions;
   /** Page-source attribute holding test IDs. Default `resource-id` (package prefix stripped). */
   readonly testIdAttribute?: TestIdAttribute;

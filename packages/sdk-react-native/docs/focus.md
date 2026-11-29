@@ -27,6 +27,8 @@ function Card({ testID }) {
 
 `reportFocus` takes a ref, a host instance, a native tag or `null`. The first call switches the session to reported focus; native focus events are ignored from then on. It is the same function as on web: [reporting focus](../../sdk/docs/focus.md) covers the rules and popular engines.
 
+Report the view through a ref, as above, or a tag from `findNodeHandle`. Never resolve it from React internals (`instance._reactInternals`, `fiber.stateNode`): that fiber is the first-render copy, which after updates can be outdated, with a subtree that points at unmounted views. The view found there matches nothing, and tests see `Focused: nothing` although the app reported focus.
+
 ## TV trap
 
 If focus is wrong in reports, check which engine owns it. Mixing a JS engine with native focusable views (both "focused" at once) gives tests two truths; once the app reports focus, toets trusts only the reports.

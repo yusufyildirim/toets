@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DeviceLease, DriverCreateContext, ElementRef, ElementSnapshot } from '@toets/core';
@@ -282,6 +282,29 @@ describe('TvosDriver', () => {
     await driver.terminate();
     await driver.reset();
     expect(session.scripts().slice(-2)).toEqual(['mobile: terminateApp', 'mobile: clearApp']);
+  });
+
+  it('recreates the data container folders that `mobile: clearApp` deletes', async () => {
+    // XCUITest removes `tmp/` too; React Native debug builds write the Metro bundle there.
+    const container = join(dir, 'container');
+    await mkdir(container);
+    runner.first('tv.toets.fixture data', { stdout: `${container}\n` });
+    const driver = await started();
+    const folders = async () => [
+      ...(await readdir(container)).sort(),
+      ...(await readdir(join(container, 'Library'))).map((f) => `Library/${f}`).sort(),
+    ];
+    await driver.launch({ payload: { v: 1 }, clearData: true });
+    expect(await folders()).toEqual([
+      'Documents',
+      'Library',
+      'tmp',
+      'Library/Caches',
+      'Library/Preferences',
+    ]);
+    await rm(join(container, 'tmp'), { recursive: true });
+    await driver.reset();
+    expect(await folders()).toContain('tmp');
   });
 
   describe('deep links', () => {

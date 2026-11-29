@@ -19,7 +19,7 @@ One exception: an app whose focus lives in a **JS focus engine** (Norigin Spatia
 
 ## How it connects
 
-Turn it on with `toets: { sdk: true }` in the config, and start the SDK in the app. On every launch the test host passes a launch payload to the app (SDK host URL, one-time token, mock server URL, state). The SDK reads it, connects to the host over WebSocket, and announces the domains it implements; `launch()` waits for that connection and fails with `SDK_NOT_CONNECTED` if it never comes. Without a valid payload the SDK does nothing: it never opens a connection in normal use. Exclude it from production builds anyway.
+Turn it on with `toets: { sdk: true }` in the config, and start the SDK in the app. On every launch the test host passes a launch payload to the app (SDK host URL, launch token, mock server URL, state). The SDK reads it, connects to the host over WebSocket, and announces the domains it implements; `launch()` waits for that connection and fails with `SDK_NOT_CONNECTED` if it never comes. Without a valid payload the SDK does nothing: it never opens a connection in normal use. Exclude it from production builds anyway.
 
 Packages: [`@toets/sdk`](../reference/sdk.md) (framework-neutral core and web adapter) and [`@toets/sdk-react-native`](../reference/sdk-react-native.md). Any framework can implement the [protocol](../reference/protocol.md); a conformance suite verifies it.
 

@@ -227,6 +227,22 @@ describe('AndroidTvDriver', () => {
     expect(t.runner.lines()).toContain('adb -s emulator-5554 reverse --remove tcp:9323');
   });
 
+  it('reverses extra host ports such as Metro before the first launch', async () => {
+    // React Native does not recognize Android TV emulator images as emulators: debug builds
+    // load their bundle from localhost:8081, which reaches Metro only through adb reverse.
+    const m = setup({ reversePorts: [8081] });
+    await m.driver.start();
+    await m.driver.launch({ payload: { v: 1, sdkUrl: 'ws://localhost:9323', token: 't' } });
+    await m.driver.launch({ payload: { v: 1, sdkUrl: 'ws://localhost:9323', token: 't' } });
+    const reversed = m.runner.lines('run').filter((l) => / reverse tcp:/.test(l));
+    expect(reversed).toEqual([
+      'adb -s emulator-5554 reverse tcp:8081 tcp:8081',
+      'adb -s emulator-5554 reverse tcp:9323 tcp:9323',
+    ]);
+    await m.driver.stop();
+    expect(m.runner.lines()).toContain('adb -s emulator-5554 reverse --remove tcp:8081');
+  });
+
   it('emits network and lifecycle events', async () => {
     t.runner.on(
       'am start',

@@ -48,6 +48,8 @@ export interface TargetOptions {
  */
 export class Target {
   private session: SdkSession | null = null;
+  /** Set while the app reconnects after its session closed (a reload); reads wait for it. */
+  private reconnecting: Promise<unknown> | null = null;
 
   constructor(
     readonly driver: Driver,
@@ -68,6 +70,25 @@ export class Target {
 
   detach(session?: SdkSession): void {
     if (!session || this.session === session) this.session = null;
+  }
+
+  /**
+   * Marks a pending reconnect of the app (after a reload). Until `pending` settles, reads that
+   * the SDK would answer wait for it instead of falling back to the driver.
+   */
+  awaitReconnect(pending: Promise<unknown>): void {
+    this.reconnecting = pending;
+    const clear = (): void => {
+      if (this.reconnecting === pending) this.reconnecting = null;
+    };
+    pending.then(clear, clear);
+  }
+
+  /** The session, after waiting for a pending reconnect. */
+  private async current(): Promise<SdkSession | null> {
+    const pending = this.reconnecting;
+    if (!this.session && pending) await pending.catch(() => undefined);
+    return this.session;
   }
 
   /** Driver capabilities plus what the connected SDK can answer. */
@@ -92,7 +113,7 @@ export class Target {
     method: HostToAppMethod,
     run: (s: SdkSession) => Promise<T>,
   ): Promise<T | undefined> {
-    const session = this.session;
+    const session = await this.current();
     if (!session?.has(method)) return undefined;
     try {
       return await run(session);
@@ -147,7 +168,7 @@ export class Target {
 
   /** Media state from the SDK; `undefined` when the `media` domain is unavailable. */
   async media(): Promise<MediaInfo | null | undefined> {
-    const session = this.session;
+    const session = await this.current();
     if (!session?.has('media.get')) return undefined;
     try {
       return (await session.request('media.get', {})).media;
@@ -157,7 +178,7 @@ export class Target {
   }
 
   async waitForIdle(budgetMs: number): Promise<IdleCheck> {
-    const session = this.session;
+    const session = await this.current();
     if (!session?.has('sync.waitForIdle')) return { supported: false };
     try {
       const result = await session.request(

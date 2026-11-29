@@ -35,7 +35,10 @@ export interface TvosDriverOptions {
   readonly appium?: {
     /** URL of an Appium server you run yourself. Default: toets starts its pinned Appium. */
     readonly url?: string;
-    /** `APPIUM_HOME` for the started server. Default: this package (pinned XCUITest driver). */
+    /**
+     * `APPIUM_HOME` for the started server. Default: a private home in the OS temp folder that
+     * links the pinned XCUITest driver.
+     */
     readonly home?: string;
     /** Port for the started server. Default: a free port. */
     readonly port?: number;
