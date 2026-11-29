@@ -96,17 +96,17 @@ describe('SdkHost', () => {
   });
 
   it('accepts the launch token again after the app reloads, until the launch ends', async () => {
-    const { host } = await start({ tokenTtlMs: 1 });
+    const { host } = await start({ tokenTtlMs: 300 });
     const token = host.issueToken();
     const first = await connectFakeApp(host.url, { token });
     await first.hello();
     const session = await host.waitForSession(token, { timeoutMs: 1000 });
 
     // A reload: the old JS context goes away, a new one connects with the same payload. Used
-    // tokens do not expire (the TTL is for launches that never connected).
+    // tokens do not expire (the TTL is for launches that never connected): reconnect after it.
     first.socket.close();
     await session.closed;
-    await sleep(5);
+    await sleep(400);
     const next = host.waitForSession(token, { timeoutMs: 2000 });
     const reloaded = await connectFakeApp(host.url, { token });
     await reloaded.hello();
