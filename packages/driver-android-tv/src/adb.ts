@@ -71,7 +71,7 @@ export class Adb {
     return Number(await this.getProp('ro.build.version.sdk'));
   }
 
-  /** Waits until the device is online and Android finished booting. */
+  /** Waits until the device is online, Android finished booting, and system_server is live. */
   async waitForBoot(timeoutMs: number, pollMs = 1000, signal?: AbortSignal): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     let last = 'offline';
@@ -82,7 +82,21 @@ export class Adb {
         const booted = await this.run(['shell', 'getprop sys.boot_completed'], {
           timeoutMs: 10_000,
         }).catch(() => null);
-        if (booted?.exitCode === 0 && booted.stdout.trim() === '1') return;
+        if (booted?.exitCode === 0 && booted.stdout.trim() === '1') {
+          last = 'waiting for system_server';
+          // sys.boot_completed stays 1 even if system_server crashes and restarts; confirm the
+          // activity manager service is actually registered before declaring the device ready.
+          const activity = await this.run(['shell', 'service check activity'], {
+            timeoutMs: 10_000,
+          }).catch(() => null);
+          if (
+            activity?.exitCode === 0 &&
+            activity.stdout.includes('found') &&
+            !activity.stdout.includes('not found')
+          ) {
+            return;
+          }
+        }
       }
       await sleep(pollMs);
     }

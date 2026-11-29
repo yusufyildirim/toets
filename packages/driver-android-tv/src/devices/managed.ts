@@ -219,8 +219,10 @@ export class ManagedDeviceProvider implements DeviceProvider {
       const adb = this.adb(`emulator-${port}`);
       try {
         await this.waitForBootOrExit(adb, proc, avd);
-        // Let the launcher and boot-time jobs settle so the snapshot starts quiet.
+        // Let the launcher and boot-time jobs settle so the snapshot starts quiet, then re-verify
+        // system_server is still healthy before persisting the clean snapshot.
         await new Promise((r) => setTimeout(r, this.deps.settleMs ?? 10_000));
+        await this.waitForBootOrExit(adb, proc, avd);
         await adb.emu(['avd', 'snapshot', 'save', CLEAN_SNAPSHOT]);
       } finally {
         await adb.run(['emu', 'kill'], { timeoutMs: 30_000 }).catch(() => null);

@@ -115,7 +115,7 @@ describe('ManagedDeviceProvider', () => {
     const again = await t.provider.acquire(spec, { workerIndex: 3, parallelIndex: 3 });
     expect(again.address).toBe(lease.address);
     expect(t.emulatorSpawns()).toHaveLength(2);
-    expect(t.runner.lines('run').at(-3)).toBe(
+    expect(t.runner.lines('run').at(-4)).toBe(
       `adb -s emulator-5554 emu avd snapshot load ${CLEAN_SNAPSHOT}`,
     );
   });

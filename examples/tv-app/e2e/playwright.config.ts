@@ -50,6 +50,9 @@ export default defineConfig({
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 1 : 0,
+  // Abort a CI shard early if the emulator/simulator hits a systemic crash instead of burning
+  // the full job timeout retrying every remaining test.
+  maxFailures: process.env.CI ? 5 : 0,
   // One device per worker: device projects run one worker unless more devices are listed.
   workers: process.env.TOETS_WORKERS ? Number(process.env.TOETS_WORKERS) : 1,
   // Emulators are slower than browsers; assertions still pass as soon as the app is ready.

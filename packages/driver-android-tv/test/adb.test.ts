@@ -100,12 +100,24 @@ describe('Adb', () => {
     await expect(adb.install('/tmp/app.apk')).rejects.toThrow(/NO_MATCHING_ABIS/);
   });
 
-  it('waits for boot completion and times out with a clear error', async () => {
+  it('waits for boot completion and system_server, and times out with a clear error', async () => {
     const { runner, adb } = make();
-    let polls = 0;
-    runner.on('get-state', 'device\n').on('sys.boot_completed', () => (++polls >= 3 ? '1' : ''));
+    let bootPolls = 0;
+    let servicePolls = 0;
+    runner
+      .on('get-state', 'device\n')
+      .on('sys.boot_completed', () => (++bootPolls >= 2 ? '1' : ''))
+      .on('service check activity', () =>
+        ++servicePolls >= 2 ? 'Service activity: found\n' : 'Service activity: not found\n',
+      );
     await adb.waitForBoot(5_000, 1);
-    expect(polls).toBe(3);
+    expect(bootPolls).toBe(3);
+    expect(servicePolls).toBe(2);
+
+    runner.on('service check activity', 'Service activity: not found\n');
+    const stuck = await adb.waitForBoot(20, 1).catch((e: unknown) => e);
+    expect((stuck as ToetsError).code).toBe('ANDROID_DEVICE_NOT_READY');
+    expect((stuck as ToetsError).message).toContain('waiting for system_server');
 
     runner.on('get-state', { exitCode: 1, stderr: 'device offline' });
     const err = await adb.waitForBoot(20, 1).catch((e: unknown) => e);
