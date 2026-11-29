@@ -46,10 +46,23 @@ export interface SdkHost {
   /** `ws://localhost:port`: valid on the host, the tvOS simulator and (after `adb reverse`) Android. */
   readonly url: string;
   readonly port: number;
-  /** Issues a one-time token for the next launch. */
+  /**
+   * Issues a launch token for the next launch. The app connects with it once; after the app
+   * closes that session (a reload or restart of its JS context), it may connect again with the
+   * same token, one session at a time, until the launch ends: the host closes the session or
+   * calls {@link revokeToken}.
+   */
   issueToken(): string;
-  /** Waits for the app launched with `token` to complete the handshake. */
+  /**
+   * Waits for the app launched with `token` to complete the handshake. Resolves with the open
+   * session of that launch, or the next one when the app reconnects after a reload.
+   */
   waitForSession(token: string, opts: { timeoutMs: number }): Promise<SdkSession>;
+  /**
+   * Ends a launch: refuses further connections with `token`, closes its open session and
+   * rejects pending {@link waitForSession} calls. Unknown tokens are ignored.
+   */
+  revokeToken(token: string): void;
   close(): Promise<void>;
 }
 

@@ -43,5 +43,5 @@ Fire TV apps (Fire OS) are Android apps; test them on Android TV emulators with 
 
 - **Emulators need hardware acceleration.** Without KVM or the macOS hypervisor they are too slow to be useful.
 - **First boot is slow; later boots are not.** Managed mode snapshots a booted emulator and restores it. Keep the AVD and snapshot cached in CI.
-- **`localhost` on the device is the device.** toets forwards the ports in the launch payload; if your app talks to other host services, forward them yourself or use the mock server.
+- **`localhost` on the device is the device.** toets forwards the ports in the launch payload; if your app talks to other host services (Metro for React Native debug builds), list their ports in `reversePorts` or use the mock server. See [traps](../reference/driver-android-tv/docs/traps.md).
 - **Resource IDs need to be set.** Views without an ID are invisible to `getByTestId`; React Native sets it from `testID`.

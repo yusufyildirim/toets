@@ -9,7 +9,7 @@ toets creates, boots, snapshots and resets emulators itself.
 - **AVD**: `toets_<model>_api<level>_<tag>` (e.g. `toets_tv_1080p_api34_android-tv`), created with `avdmanager` from an installed system image. toets never downloads images; a missing one fails with the exact `sdkmanager` command.
 - **Clean snapshot**: on first use the AVD is cold-booted once and saved as the `toets_clean` snapshot. Creation is locked across worker processes.
 - **Workers** boot `-read-only` instances from `toets_clean`: several run at once, none can change the snapshot, and boots take seconds instead of minutes.
-- **Reset**: restoring `toets_clean` (`adb emu avd snapshot load`) returns the whole device to a known state; released emulators are reused this way.
+- **Reset**: restoring `toets_clean` (`adb emu avd snapshot load`) returns the whole device to a known state; released emulators are reused this way. Emulator versions that refuse snapshot loads on `-read-only` instances ("Snapshot load is disabled because "-read-only" was specified") are restarted from `toets_clean` instead, on the same port. An emulator that can not be reset is stopped and replaced by a fresh one.
 - **Reuse across runs**: with `reuse: true`, emulators stay up after the run and the next run adopts them.
 
 ```ts

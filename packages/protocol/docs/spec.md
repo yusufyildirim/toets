@@ -31,7 +31,7 @@ The single channel through which the host configures an app at launch (`LaunchPa
 | --------- | -------------------------------------------------------------------- |
 | `v`       | Payload format version, `1`.                                         |
 | `sdkUrl`  | Host WebSocket URL. Absent = black-box run, the SDK stays inert.     |
-| `token`   | One-time token for the handshake. Required with `sdkUrl`.            |
+| `token`   | Launch token for the handshake. Required with `sdkUrl`.              |
 | `mockUrl` | Base URL of the mock server the app should send API traffic to.      |
 | `state`   | Named app state to launch into (applied through the `state` domain). |
 | `flags`   | Feature flags for this launch: string, number or boolean values.     |
@@ -55,7 +55,7 @@ Security: an SDK MUST stay inert (install no hooks, open no connection) without 
 
 The host validates, in order: message shape (first frame is a `toets.hello` request, else close 4000), params (else InvalidParams + close 4000), token (else Unauthorized + close 4001), protocol (else IncompatibleProtocol with `data.protocol` = host version + close 4002). On rejection the host answers the hello with the error, then closes. The app has 10 s (host default) to send the hello.
 
-Tokens are one-time: a used, unknown or expired token is rejected. A reloaded app (dev reload, crash restart) therefore cannot reconnect; the host relaunches it. SDKs MUST NOT reconnect after a rejection or after the session closes. They MAY retry connecting before the handshake (the host may still be starting); the JS SDKs retry 5 times with backoff.
+Tokens are per launch, with one open session at a time: an unknown, expired or revoked token is rejected, and so is a second connection while the launch's session is open. Once the app closed its session (a page reload, a JS reload or restart), a new JS context of the same launch, which reads the same payload, MAY connect again with the token; the host accepts it until the launch ends (the host closes the session or revokes the token). An unused token expires; a used one does not. Within one JS context, SDKs MUST NOT reconnect after a rejection or after the session closes. They MAY retry connecting before the handshake (the host may still be starting); the JS SDKs retry 5 times with backoff.
 
 ### Versioning
 

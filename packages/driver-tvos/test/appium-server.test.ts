@@ -1,3 +1,4 @@
+import { existsSync, readlinkSync, realpathSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -41,7 +42,13 @@ describe('startAppiumServer', () => {
     }
   }, 60_000);
 
-  it('uses this package as APPIUM_HOME', () => {
-    expect(defaultAppiumHome()).toMatch(/driver-tvos$/);
+  it('links the pinned XCUITest driver into a private APPIUM_HOME', () => {
+    // npm hoists appium-xcuitest-driver out of this package: the home must not depend on where.
+    const home = defaultAppiumHome();
+    const link = join(home, 'node_modules', 'appium-xcuitest-driver');
+    expect(existsSync(join(link, 'package.json'))).toBe(true);
+    expect(realpathSync(readlinkSync(link))).toBe(realpathSync(link));
+    expect(home).not.toMatch(/driver-tvos$/);
+    expect(defaultAppiumHome()).toBe(home);
   });
 });

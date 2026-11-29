@@ -4,7 +4,7 @@ description: Where web or mobile intuition fails with the SDK in React Native TV
 
 # TV traps (React Native)
 
-- **Reload loses the session.** The token is one-time; a full reload (Metro `r`, editing the entry file) starts a new JS context that the host refuses. Tests relaunch the app.
+- **A reload reconnects.** A full reload (Metro `r`, `DevSettings.reload()`, `react-native-restart` after a language change) starts a new JS context, which reads the same launch payload and connects again with its token. toets attaches the new session and reads wait for it; nothing to do in the app.
 - **Cold start only on Android.** The payload is read from the launch intent once. A running activity receiving a new intent (`singleTask`) keeps the old one; drivers force-stop before launching.
 - **Cleartext localhost.** Android release-like builds block `ws://` unless allowed. Add a network security config for `localhost`:
 

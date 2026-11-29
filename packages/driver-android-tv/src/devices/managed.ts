@@ -36,6 +36,9 @@ export interface ManagedDeviceOptions {
 /** Name of the snapshot every managed emulator boots from and is reset to. */
 export const CLEAN_SNAPSHOT = 'toets_clean';
 
+/** `emulator` arguments of a worker instance: boots from the clean snapshot, never writes it. */
+const READ_ONLY_BOOT = ['-read-only', '-snapshot', CLEAN_SNAPSHOT, '-no-snapshot-save'];
+
 const DEFAULT_MODEL = 'tv_1080p';
 const MAX_PORT = 5682;
 
@@ -56,7 +59,7 @@ interface ManagedDevice {
   readonly serial: string;
   readonly port: number;
   /** Set when this provider booted it (vs adopted a running one). */
-  readonly proc: SpawnedProcess | undefined;
+  proc: SpawnedProcess | undefined;
   leased: boolean;
 }
 
@@ -66,13 +69,16 @@ interface ManagedDevice {
  * - The AVD (`toets_<model>_api<level>_<tag>`) is created from an installed system image.
  * - On first use it is cold-booted once and saved as the `toets_clean` snapshot.
  * - Workers boot `-read-only` instances from that snapshot (several can run at once and none
- *   can modify it); a reset is a snapshot load, which takes seconds.
+ *   can modify it); a reset is a snapshot load, which takes seconds. Emulators that refuse
+ *   snapshot loads in `-read-only` mode are restarted from the snapshot instead.
  */
 export class ManagedDeviceProvider implements DeviceProvider {
   private readonly runner: CommandRunner;
   private readonly env: NodeJS.ProcessEnv;
   private readonly devices: ManagedDevice[] = [];
   private sdkCache: AndroidSdk | undefined;
+  /** The emulator refused a console snapshot load (`-read-only`): reset by restarting. */
+  private snapshotLoadRefused = false;
 
   constructor(
     private readonly options: ManagedDeviceOptions = {},
@@ -88,40 +94,73 @@ export class ManagedDeviceProvider implements DeviceProvider {
     const avd = avdName(image.model, image.api, image.tag);
 
     const idle = this.devices.find((d) => d.avd === avd && !d.leased);
-    if (idle) {
-      await this.reset(idle.serial);
-      return this.lease(idle, image.api);
-    }
+    if (idle && (await this.restore(idle))) return this.lease(idle, image.api);
 
     await this.ensureCleanSnapshot(avd, image);
     const device = await this.bootOrAdopt(avd, opts.parallelIndex);
     return this.lease(device, image.api);
   }
 
-  /** Restores a managed emulator to the clean snapshot (fast device reset). */
+  /**
+   * Restores a managed emulator to the clean snapshot (fast device reset). A console snapshot
+   * load takes seconds; emulators started `-read-only` refuse it on many emulator versions
+   * ("Snapshot load is disabled because "-read-only" was specified"), so those are restarted
+   * from the snapshot instead, which also takes seconds.
+   */
   async reset(serial: string): Promise<void> {
+    const device = this.devices.find((d) => d.serial === serial);
     const adb = this.adb(serial);
-    await adb.emu(['avd', 'snapshot', 'load', CLEAN_SNAPSHOT]);
-    await adb.waitForBoot(this.options.bootTimeoutMs ?? 300_000);
+    if (!device || !this.snapshotLoadRefused) {
+      try {
+        await adb.emu(['avd', 'snapshot', 'load', CLEAN_SNAPSHOT]);
+        await adb.waitForBoot(this.options.bootTimeoutMs ?? 300_000);
+        return;
+      } catch (err) {
+        if (!device) throw err;
+        if (/read-only/i.test(String((err as Error).message))) this.snapshotLoadRefused = true;
+        else this.deps.log?.(`android-tv: snapshot load on ${serial} failed, restarting it`);
+      }
+    }
+    await this.restart(device!);
   }
 
   async dispose(): Promise<void> {
     const devices = this.devices.splice(0);
     if (this.options.reuse) return;
-    await Promise.all(
-      devices.map(async (d) => {
-        await this.adb(d.serial)
-          .run(['emu', 'kill'], { timeoutMs: 30_000 })
-          .catch(() => null);
-        if (d.proc) {
-          const exited = await Promise.race([
-            d.proc.exited.then(() => true),
-            new Promise<false>((r) => setTimeout(() => r(false), 30_000)),
-          ]);
-          if (!exited) d.proc.kill('SIGKILL');
-        }
-      }),
-    );
+    await Promise.all(devices.map((d) => this.kill(d)));
+  }
+
+  /**
+   * Resets a device before handing it out again. A device that can not be reset is killed and
+   * dropped, so the next acquisition boots a fresh one instead of failing on it again.
+   */
+  private async restore(device: ManagedDevice): Promise<boolean> {
+    try {
+      await this.reset(device.serial);
+      return true;
+    } catch (err) {
+      this.deps.log?.(
+        `android-tv: dropping ${device.serial}, reset failed: ${(err as Error).message}`,
+      );
+      const i = this.devices.indexOf(device);
+      if (i >= 0) this.devices.splice(i, 1);
+      await this.kill(device);
+      return false;
+    }
+  }
+
+  /** Stops an emulator with `emu kill` and waits for its process (SIGKILL after 30 s). */
+  private async kill(device: ManagedDevice): Promise<void> {
+    await this.adb(device.serial)
+      .run(['emu', 'kill'], { timeoutMs: 30_000 })
+      .catch(() => null);
+    const proc = device.proc;
+    if (!proc) return;
+    const exited = await Promise.race([
+      proc.exited.then(() => true),
+      new Promise<false>((r) => setTimeout(() => r(false), 30_000)),
+    ]);
+    if (!exited) proc.kill('SIGKILL');
   }
 
   private lease(device: ManagedDevice, api: string): DeviceLease {
@@ -257,12 +296,7 @@ export class ManagedDeviceProvider implements DeviceProvider {
       if (adopted) return adopted;
     }
     const port = await this.findPort(slot);
-    const proc = this.spawnEmulator(avd, port, [
-      '-read-only',
-      '-snapshot',
-      CLEAN_SNAPSHOT,
-      '-no-snapshot-save',
-    ]);
+    const proc = this.spawnEmulator(avd, port, READ_ONLY_BOOT);
     const device: ManagedDevice = { avd, serial: `emulator-${port}`, port, proc, leased: false };
     this.devices.push(device);
     await this.waitForBootOrExit(this.adb(device.serial), proc, avd);
@@ -280,8 +314,7 @@ export class ManagedDeviceProvider implements DeviceProvider {
       const port = Number(serial.slice('emulator-'.length));
       const device: ManagedDevice = { avd, serial, port, proc: undefined, leased: false };
       this.devices.push(device);
-      await this.reset(serial);
-      return device;
+      if (await this.restore(device)) return device;
     }
     return null;
   }
@@ -353,6 +386,37 @@ export class ManagedDeviceProvider implements DeviceProvider {
       await Promise.race([adb.waitForBoot(timeoutMs, 1000, abort.signal), exit]);
     } finally {
       abort.abort();
+    }
+  }
+
+  /** Boots the emulator again from the clean snapshot, on the same port (same serial). */
+  private async restart(device: ManagedDevice): Promise<void> {
+    this.deps.log?.(`android-tv: restarting ${device.serial} from the ${CLEAN_SNAPSHOT} snapshot`);
+    await this.kill(device);
+    await this.waitUntilGone(device);
+    const proc = this.spawnEmulator(device.avd, device.port, READ_ONLY_BOOT);
+    device.proc = proc;
+    await this.waitForBootOrExit(this.adb(device.serial), proc, device.avd);
+  }
+
+  /** Waits until adb no longer lists the emulator and its console ports are free. */
+  private async waitUntilGone(device: ManagedDevice, timeoutMs = 30_000): Promise<void> {
+    const isFree = this.deps.isPortFree ?? isPortFree;
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const listed = (await this.runningEmulators()).includes(device.serial);
+      if (!listed && (await isFree(device.port)) && (await isFree(device.port + 1))) return;
+      if (Date.now() > deadline) {
+        throw androidError(
+          'ANDROID_EMULATOR_FAILED',
+          `Emulator ${device.serial} did not stop within ${timeoutMs}ms to restart.`,
+          {
+            hint: `Stop it by hand (\`adb -s ${device.serial} emu kill\`) and run again.`,
+            docs: DOCS.devices,
+          },
+        );
+      }
+      await new Promise((r) => setTimeout(r, 250));
     }
   }
 }

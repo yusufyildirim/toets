@@ -98,6 +98,8 @@ export class AppRuntime implements RuntimeContext {
   /** Set by `platform.emit('network-lost')` until restored; `isolate()` restores it. */
   private networkLost = false;
   private unsubscribeLogs: (() => void) | null = null;
+  /** Token of the current launch while its SDK session may still (re)connect. */
+  private launchToken: string | null = null;
 
   constructor(opts: AppRuntimeOptions) {
     this.sink = opts.log;
@@ -301,7 +303,8 @@ export class AppRuntime implements RuntimeContext {
       });
       this.launched = true;
       if (this.sdkHost && token) {
-        this.attach(await this.connect(this.sdkHost, token, deepLink !== undefined));
+        this.launchToken = token;
+        this.attach(await this.connect(this.sdkHost, token, deepLink !== undefined), token);
         if (wantsState) this.requireCapability('app.state', 'launch({ state, flags })');
       }
     });
@@ -384,15 +387,50 @@ export class AppRuntime implements RuntimeContext {
     }
   }
 
-  private attach(session: SdkSession): void {
+  /**
+   * Attaches a session of the launch with `token`. When the app closes it (a page reload, a
+   * JS reload or restart), the same launch reconnects with its token: reads wait for that
+   * reconnect (up to `timeouts.sdkConnectMs`) and the new session is attached.
+   */
+  private attach(session: SdkSession, token: string): void {
     this.target.attach(session);
     this.unsubscribeLogs = session.on('logs.entry', (entry) =>
       this.pushLog({ ...entry, source: 'app' }),
     );
+    void session.closed.then(() => this.awaitReconnect(session, token));
+  }
+
+  private awaitReconnect(closed: SdkSession, token: string): void {
+    const host = this.sdkHost;
+    // The launch ended (closeSession clears the token first) or a newer session took over.
+    if (!host || this.launchToken !== token || this.target.sdk) return;
+    this.unsubscribeLogs?.();
+    this.unsubscribeLogs = null;
+    const timeoutMs = this.timeouts.sdkConnectMs;
+    this.log(
+      `SDK session ${closed.id} closed by the app; waiting up to ${timeoutMs}ms for it to reconnect`,
+    );
+    const pending = host.waitForSession(token, { timeoutMs }).then(
+      (next) => {
+        if (this.launchToken !== token || this.target.sdk) return;
+        this.log(`SDK reconnected (session ${next.id}) after the app reloaded`);
+        this.attach(next, token);
+      },
+      (e: unknown) => {
+        if (this.launchToken === token) {
+          this.log(`the app did not reconnect to the SDK host: ${String(e)}; using the driver`);
+        }
+      },
+    );
+    this.target.awaitReconnect(pending);
   }
 
   private async closeSession(): Promise<void> {
     const session = this.target.sdk;
+    const token = this.launchToken;
+    this.launchToken = null;
+    // Ends the launch: the app can not reconnect with its token, a pending reconnect stops.
+    if (token) this.sdkHost?.revokeToken(token);
     this.unsubscribeLogs?.();
     this.unsubscribeLogs = null;
     if (!session) return;

@@ -25,7 +25,7 @@ export default defineConfig({
 ## What happens per worker
 
 1. The simulator is prepared (booted, verified to run tvOS). See [simulators](./simulators.md).
-2. toets starts its pinned Appium server on a free localhost port. Its log is `appium-w<worker>.log` in the worker's artifacts dir: the first place to look when a session fails.
+2. toets starts its pinned Appium server on a free localhost port, with a private `APPIUM_HOME` in the OS temp folder (`toets-appium/<hash>`) that links the pinned XCUITest driver wherever the package manager installed it (npm and yarn hoist it to the top-level `node_modules`). Your global Appium setup is never used or changed. Its log is `appium-w<worker>.log` in the worker's artifacts dir: the first place to look when a session fails.
 3. WebDriverAgent (the on-device automation server) is built once per WDA and Xcode version for the generic tvOS Simulator and cached in `~/Library/Caches/toets/tvos-wda`. Sessions install that bundle instead of compiling: the first run takes about a minute longer, later sessions start in seconds. toets copies the XCTest frameworks of Xcode's tvOS Simulator platform into the bundle, because a runner launched without `xcodebuild test` has no other way to load them.
 4. An XCUITest session opens, the app is installed and its unified log is streamed.
 

@@ -287,7 +287,7 @@ export class AndroidTvDriver implements Driver {
     const target = this.requireTarget();
     await this.adb.forceStop(this.app.package);
     if (opts.clearData) await this.adb.clearData(this.app.package);
-    for (const port of payloadPorts(opts.payload)) {
+    for (const port of [...(this.options.reversePorts ?? []), ...payloadPorts(opts.payload)]) {
       if (this.reversedPorts.has(port)) continue;
       await this.adb.reverse(port);
       this.reversedPorts.add(port);

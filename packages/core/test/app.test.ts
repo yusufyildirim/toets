@@ -108,6 +108,48 @@ describe('SDK composition', () => {
     expect((await runtime.takeLogs()).some((l) => l.source === 'driver')).toBe(true);
   });
 
+  it('reattaches the SDK when the app reloads and reconnects with its launch token', async () => {
+    const logs: string[] = [];
+    const { app, host } = setup({ sdk: true, runtime: { log: (m) => logs.push(m) } });
+    await app.launch();
+    const first = host!.session!;
+    let reconnect!: () => void;
+    const reloaded = new Promise<void>((resolve) => (reconnect = resolve));
+    const wait = host!.waitForSession.bind(host);
+    host!.waitForSession = async (token, opts) => {
+      await reloaded;
+      return wait(token, opts);
+    };
+    // The app reloads (location.reload(), a JS restart): its session closes from the app side.
+    await first.close();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // Reads wait for the reconnect instead of answering from the driver meanwhile.
+    const text = app.getByTestId('menu_home').text();
+    reconnect();
+    expect(await text).toBe('Home');
+    const second = host!.session!;
+    expect(second).not.toBe(first);
+    expect(second.hello.token).toBe(first.hello.token);
+    expect(second.requests.some((r) => r.method === 'tree.get')).toBe(true);
+    expect(logs.some((l) => l.includes('SDK reconnected'))).toBe(true);
+
+    // Ending the launch revokes its token.
+    await app.terminate();
+    expect(host!.revoked).toEqual([first.hello.token]);
+    expect(second.isClosed).toBe(true);
+  });
+
+  it('falls back to the driver when a reloaded app does not reconnect', async () => {
+    const logs: string[] = [];
+    const { app, host } = setup({ sdk: true, runtime: { log: (m) => logs.push(m) } });
+    await app.launch();
+    host!.connect = false;
+    await host!.session!.close();
+    expect(await app.getByTestId('menu_home').text()).toBe('Home');
+    expect(logs.some((l) => l.includes('did not reconnect'))).toBe(true);
+    expect(host!.sessions).toHaveLength(1);
+  });
+
   it("takes the driver's focus when the SDK sees none (native views without focus events)", async () => {
     const { app, driver } = setup({ sdk: true });
     await app.launch();

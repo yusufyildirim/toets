@@ -79,7 +79,7 @@ describe('SdkHost', () => {
     expect([...session.domains]).toEqual(['tree']);
   });
 
-  it('rejects unknown and reused tokens with Unauthorized', async () => {
+  it('rejects unknown tokens and a second session of the same launch with Unauthorized', async () => {
     const { host, events } = await start();
     const bad = await connectFakeApp(host.url, { token: 'nope' });
     await expect(bad.hello()).rejects.toMatchObject({ code: RpcErrorCode.Unauthorized });
@@ -93,6 +93,48 @@ describe('SdkHost', () => {
     expect(
       events.filter((e) => e.type === 'rejected').map((e) => e.type === 'rejected' && e.reason),
     ).toEqual(['unauthorized', 'unauthorized']);
+  });
+
+  it('accepts the launch token again after the app reloads, until the launch ends', async () => {
+    const { host } = await start({ tokenTtlMs: 1 });
+    const token = host.issueToken();
+    const first = await connectFakeApp(host.url, { token });
+    await first.hello();
+    const session = await host.waitForSession(token, { timeoutMs: 1000 });
+
+    // A reload: the old JS context goes away, a new one connects with the same payload. Used
+    // tokens do not expire (the TTL is for launches that never connected).
+    first.socket.close();
+    await session.closed;
+    await sleep(5);
+    const next = host.waitForSession(token, { timeoutMs: 2000 });
+    const reloaded = await connectFakeApp(host.url, { token });
+    await reloaded.hello();
+    const resumed = await next;
+    expect(resumed.id).not.toBe(session.id);
+    expect(await host.waitForSession(token, { timeoutMs: 10 })).toBe(resumed);
+
+    // The host closing the session ends the launch: no reconnect.
+    await resumed.close();
+    const late = await connectFakeApp(host.url, { token });
+    await expect(late.hello()).rejects.toMatchObject({ code: RpcErrorCode.Unauthorized });
+  });
+
+  it('revokes launch tokens: closes the session and rejects waiters', async () => {
+    const { host } = await start();
+    const pending = host.issueToken();
+    const waiting = host.waitForSession(pending, { timeoutMs: 5000 }).catch((e: unknown) => e);
+    host.revokeToken(pending);
+    expect(await waiting).toMatchObject({ code: 'sdk.unknown-token' });
+
+    const token = host.issueToken();
+    const app = await connectFakeApp(host.url, { token });
+    await app.hello();
+    host.revokeToken(token);
+    expect((await app.closed).code).toBe(CloseCode.Normal);
+    const again = await connectFakeApp(host.url, { token });
+    await expect(again.hello()).rejects.toMatchObject({ code: RpcErrorCode.Unauthorized });
+    host.revokeToken('unknown');
   });
 
   it('rejects an incompatible protocol major', async () => {

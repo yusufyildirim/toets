@@ -61,7 +61,7 @@
     "typecheck": "tsc --noEmit"
   },
   "engines": {
-    "node": ">=24"
+    "node": ">=18"
   },
   "dependencies": {
     "ws": "^8.23.0"

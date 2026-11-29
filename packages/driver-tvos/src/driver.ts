@@ -1,4 +1,4 @@
-import { mkdir } from 'node:fs/promises';
+import { mkdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   evaluateChain,
@@ -58,6 +58,9 @@ const DEFAULT_DEPS: TvosDriverDeps = {
   prepareSimulator,
   freePort,
 };
+
+/** Folders a fresh app data container has, relative to its root. */
+const CONTAINER_FOLDERS = ['Documents', 'Library/Caches', 'Library/Preferences', 'tmp'];
 
 interface Started {
   readonly session: TvosSession;
@@ -168,10 +171,7 @@ export class TvosDriver implements Driver {
     // An unhandled link fails before the app is touched.
     if (opts.deepLink) await this.requireScheme(opts.deepLink);
     await this.mobile('terminateApp', { bundleId });
-    if (opts.clearData) {
-      await this.mobile('clearApp', { bundleId });
-      this.payloadInDefaults = false;
-    }
+    if (opts.clearData) await this.clearApp();
     const payload = encodeLaunchPayloadParam(opts.payload);
     if (opts.deepLink) {
       await this.defaults(['write', bundleId, LAUNCH_PARAM, '-string', payload]);
@@ -199,8 +199,26 @@ export class TvosDriver implements Driver {
 
   /** Clears the app's data container (terminates the app first). */
   async reset(): Promise<void> {
-    await this.mobile('clearApp', { bundleId: this.app.bundleId });
+    await this.clearApp();
+  }
+
+  /**
+   * `mobile: clearApp`, then recreates the data container's standard folders. XCUITest removes
+   * `tmp/` and `Library/Caches` too, and apps expect them: React Native debug builds write the
+   * Metro bundle to `NSTemporaryDirectory()` and show "The folder 'ReactNativeDevBundle.js'
+   * doesn't exist" without it.
+   */
+  private async clearApp(): Promise<void> {
+    const { bundleId } = this.app;
+    await this.mobile('clearApp', { bundleId });
     this.payloadInDefaults = false;
+    const { simctl, simulator } = this.require();
+    const container = await simctl.appDataPath(simulator.udid, bundleId);
+    // XCUITest keeps the container itself; without one there is nothing to restore.
+    if (!container || !(await isDirectory(container))) return;
+    await Promise.all(
+      CONTAINER_FOLDERS.map((folder) => mkdir(join(container, folder), { recursive: true })),
+    );
   }
 
   /**
@@ -735,4 +753,12 @@ export function buildCapabilities(input: {
 
 function decodeBase64(data: string): Uint8Array {
   return new Uint8Array(Buffer.from(data, 'base64'));
+}
+
+async function isDirectory(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isDirectory();
+  } catch {
+    return false;
+  }
 }

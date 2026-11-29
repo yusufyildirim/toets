@@ -149,6 +149,8 @@ export class FakeSdkHost implements SdkHost {
   readonly port = 9323;
   /** Tokens issued, in order. */
   readonly tokens: string[] = [];
+  /** Tokens revoked (launches ended), in order. */
+  readonly revoked: string[] = [];
   /** Sessions handed out, in order. */
   readonly sessions: FakeSdkSession[] = [];
   connect: boolean;
@@ -172,7 +174,16 @@ export class FakeSdkHost implements SdkHost {
     return token;
   }
 
+  /**
+   * Resolves with the open session of `token`, or a new one: a fresh launch, or the app
+   * reconnecting after a reload (close the session, as the app would, to simulate one).
+   */
   async waitForSession(token: string, opts: { timeoutMs: number }): Promise<SdkSession> {
+    if (this.revoked.includes(token)) {
+      throw new ProtocolError('sdk.unknown-token', `token ${token} was revoked`);
+    }
+    const open = this.sessions.find((s) => s.hello.token === token && !s.isClosed);
+    if (open) return open;
     if (!this.connect) {
       await new Promise((r) => setTimeout(r, Math.min(opts.timeoutMs, 50)));
       throw new Error(`no app connected with ${token} within ${opts.timeoutMs}ms`);
@@ -180,6 +191,11 @@ export class FakeSdkHost implements SdkHost {
     const session = new FakeSdkSession(this.driver, { ...this.opts, token });
     this.sessions.push(session);
     return session;
+  }
+
+  revokeToken(token: string): void {
+    this.revoked.push(token);
+    for (const s of this.sessions) if (s.hello.token === token) void s.close();
   }
 
   async close(): Promise<void> {

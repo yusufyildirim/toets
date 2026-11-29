@@ -21,7 +21,10 @@ interface Waiter {
 
 interface TokenEntry {
   readonly expiresAt: number;
+  /** The open session of this launch, if any. */
   session: Session | null;
+  /** A session was established: the token no longer expires and the app may reconnect. */
+  used: boolean;
   readonly waiters: Set<Waiter>;
 }
 
@@ -113,15 +116,28 @@ class Host implements SdkHost {
     this.tokens.set(token, {
       expiresAt: Date.now() + this.opts.tokenTtlMs,
       session: null,
+      used: false,
       waiters: new Set(),
     });
     return token;
   }
 
+  revokeToken(token: string): void {
+    const entry = this.tokens.get(token);
+    if (!entry) return;
+    this.tokens.delete(token);
+    for (const w of entry.waiters) {
+      clearTimeout(w.timer);
+      w.reject(this.revokedError());
+    }
+    entry.waiters.clear();
+    entry.session?.close().catch(() => {});
+  }
+
   waitForSession(token: string, opts: { timeoutMs: number }): Promise<SdkSession> {
     if (this.closing) return Promise.reject(this.hostClosedError());
     const entry = this.tokens.get(token);
-    if (!entry || (!entry.session && entry.expiresAt < Date.now() && entry.waiters.size === 0)) {
+    if (!entry || (!entry.used && entry.expiresAt < Date.now() && entry.waiters.size === 0)) {
       return Promise.reject(
         new ProtocolError('sdk.unknown-token', 'waitForSession was called with an unknown token.', {
           hint: 'Use a token returned by issueToken() of the same host, and wait before it expires.',
@@ -231,12 +247,14 @@ class Host implements SdkHost {
     }
     const params = msg.params as HelloParams;
     const entry = this.tokens.get(params.token);
-    if (!entry || entry.session || entry.expiresAt < Date.now()) {
+    // One session per launch at a time. Once the app closed its session (a reload, a restart),
+    // a new JS context of the same launch may connect again with the token.
+    if (!entry || entry.session || (!entry.used && entry.expiresAt < Date.now())) {
       this.reject(socket, id, CloseCode.Unauthorized, RpcErrorCode.Unauthorized, {
         reason: 'unauthorized',
         message: entry?.session
-          ? 'Token already used (one-time tokens cannot reconnect; relaunch the app)'
-          : 'Unknown or expired token',
+          ? 'Token in use by an open session (one session per launch)'
+          : 'Unknown, expired or revoked token',
         hello,
       });
       return;
@@ -259,10 +277,16 @@ class Host implements SdkHost {
       requestTimeoutMs: this.opts.requestTimeoutMs,
       onClosed: (code, reason) => {
         this.sessions.delete(session);
+        if (entry.session === session) entry.session = null;
+        // The host ended the session: the launch is over, the token is not accepted again.
+        if (session.closedByHost && this.tokens.get(params.token) === entry) {
+          this.tokens.delete(params.token);
+        }
         this.onEvent({ type: 'session-closed', sessionId, code, reason });
       },
     });
     entry.session = session;
+    entry.used = true;
     this.sessions.add(session);
     socket.send(
       JSON.stringify({ jsonrpc: '2.0', id, result: { protocol: PROTOCOL_VERSION, sessionId } }),
@@ -309,7 +333,7 @@ class Host implements SdkHost {
   private purgeExpiredTokens(): void {
     const now = Date.now();
     for (const [token, entry] of this.tokens) {
-      if (!entry.session && entry.waiters.size === 0 && entry.expiresAt < now)
+      if (!entry.used && entry.waiters.size === 0 && entry.expiresAt < now)
         this.tokens.delete(token);
     }
   }
@@ -328,6 +352,13 @@ class Host implements SdkHost {
         docs: DOCS,
       },
     );
+  }
+
+  private revokedError(): ProtocolError {
+    return new ProtocolError('sdk.unknown-token', 'The launch token was revoked.', {
+      hint: 'The launch ended (relaunch, terminate or reset) before the app connected.',
+      docs: DOCS,
+    });
   }
 
   private hostClosedError(): ProtocolError {

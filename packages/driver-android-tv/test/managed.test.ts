@@ -145,6 +145,65 @@ describe('ManagedDeviceProvider', () => {
     expect(t.runner.lines('run').some((l) => l.endsWith('emu kill'))).toBe(false);
   });
 
+  it('restarts adopted read-only emulators from the snapshot when they refuse a snapshot load', async () => {
+    const t = setup({ reuse: true }, { running: ['emulator-5600'] });
+    mkdirSync(join(t.avdHome, `${AVD}.avd`, 'snapshots', CLEAN_SNAPSHOT), { recursive: true });
+    writeFileSync(join(t.avdHome, `${AVD}.ini`), '');
+    t.runner
+      .on('emu avd name', `${AVD}\nOK\n`)
+      .on(
+        'emu avd snapshot load',
+        'KO: Snapshot load is disabled because "-read-only" was specified\n',
+      )
+      .on('emu kill', (args) => {
+        const serial = args[1]!;
+        t.running.splice(t.running.indexOf(serial), 1);
+        for (const p of t.runner.processes) if (p.call.args.includes(serial.slice(9))) p.exit(0);
+        return 'OK\n';
+      });
+    const lease = await t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
+    expect(lease.address).toBe('emulator-5600');
+    expect(t.emulatorSpawns()).toEqual([
+      `-avd ${AVD} -port 5600 -no-boot-anim -no-audio -no-window -read-only -snapshot ${CLEAN_SNAPSHOT} -no-snapshot-save`,
+    ]);
+    expect(t.runner.calls.find((c) => c.kind === 'spawn')!.opts).toMatchObject({ detached: true });
+
+    // The next worker gets the same emulator, restarted again without retrying the load.
+    await lease.release();
+    const loads = () => t.runner.lines('run').filter((l) => l.includes('snapshot load')).length;
+    expect(loads()).toBe(1);
+    const again = await t.provider.acquire(spec, { workerIndex: 1, parallelIndex: 0 });
+    expect(again.address).toBe('emulator-5600');
+    expect(t.emulatorSpawns()).toHaveLength(2);
+    expect(loads()).toBe(1);
+    await t.provider.dispose();
+  });
+
+  it('drops an emulator it can not reset and boots a fresh one', async () => {
+    const t = setup();
+    const lease = await t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
+    await lease.release();
+    // The snapshot load fails and the restarted emulator crashes while booting.
+    t.runner
+      .on('emu avd snapshot load', 'KO: snapshot is invalid\n')
+      .on('-s emulator-5554 get-state', 'offline\n');
+    const spawn = t.runner.spawn.bind(t.runner);
+    t.runner.spawn = (file, args, opts) => {
+      const proc = spawn(file, args, opts);
+      if (args.includes('5554')) (proc as unknown as { exit(code: number): void }).exit(1);
+      return proc;
+    };
+    const fresh = await t.provider.acquire(spec, { workerIndex: 1, parallelIndex: 1 });
+    expect(fresh.address).toBe('emulator-5556');
+    // Initial boot (2), the failed restart on 5554, the fresh boot on 5556.
+    expect(t.emulatorSpawns().map((a) => a.split(' ')[3])).toEqual([
+      '5554',
+      '5554',
+      '5554',
+      '5556',
+    ]);
+  });
+
   it('boots detached in reuse mode when nothing can be adopted', async () => {
     const t = setup({
       reuse: true,

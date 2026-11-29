@@ -50,6 +50,8 @@ export class Session implements SdkSession {
   private resolveClosed!: () => void;
   private isClosed = false;
   private alive = true;
+  /** Set when the host closed the session with {@link close} (not the app, not a heartbeat). */
+  closedByHost = false;
   /** Why the host closed the socket, when it did (overrides the code seen by `close`). */
   closeOverride: { code: number; reason: string } | null = null;
 
@@ -173,7 +175,10 @@ export class Session implements SdkSession {
   }
 
   close(): Promise<void> {
-    if (!this.isClosed) this.socket.close(CloseCode.Normal, 'session closed by host');
+    if (!this.isClosed) {
+      this.closedByHost = true;
+      this.socket.close(CloseCode.Normal, 'session closed by host');
+    }
     return this.closed;
   }
 
