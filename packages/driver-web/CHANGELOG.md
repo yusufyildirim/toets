@@ -1,5 +1,14 @@
 # @toets/driver-web
 
+## 0.4.0
+
+### Patch Changes
+
+- Updated dependencies [80366a3]
+- Updated dependencies [65a27a1]
+  - @toets/core@0.4.0
+  - @toets/protocol@0.4.0
+
 ## 0.3.0
 
 ### Minor Changes
