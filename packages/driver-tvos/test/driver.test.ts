@@ -52,6 +52,8 @@ class FakeSession implements TvosSession {
   fieldValue: string | null = null;
   /** tvOS's previously-used-emails list SELECT shows first, ending in "Enter New...". */
   picker: string[] | null = null;
+  /** Called on each type lookup of a list entry, to simulate a slow simulator. */
+  onPickerType: (() => void) | undefined;
   private pickerAt: number | null = null;
 
   async execute(script: string, ...args: unknown[]): Promise<unknown> {
@@ -103,6 +105,7 @@ class FakeSession implements TvosSession {
   async getElementAttribute(id: string, name: string): Promise<string | null> {
     if (name === 'value') return this.fieldValue;
     if (name !== 'type') return null;
+    if (id.startsWith('cell-')) this.onPickerType?.();
     return id.startsWith('cell-') ? 'XCUIElementTypeCell' : 'XCUIElementTypeTextField';
   }
   scripts(): string[] {
@@ -544,6 +547,26 @@ describe('TvosDriver', () => {
       .filter((e) => e.script === 'mobile: pressButton')
       .map((e) => (e.args as { name: string }).name);
     expect(buttons).toEqual(['select', 'down', 'down', 'down', 'select']);
+    expect(session.executed.at(-1)).toEqual({
+      script: 'elementSendKeys',
+      args: ['field-1', 'c@d.co'],
+    });
+  });
+
+  it('gives the keyboard a full window to open after walking a slow emails list', async () => {
+    const driver = await started();
+    session.picker = ['ada@example.com', 'Enter New...'];
+    // A slow simulator: the list walk alone outlasts the 5s keyboard-open window.
+    let clock = 0;
+    const now = vi.spyOn(performance, 'now').mockImplementation(() => clock);
+    session.onPickerType = () => {
+      clock += 3000;
+    };
+    try {
+      await driver.text.replace({ testId: 'email' } as ElementSnapshot, 'c@d.co');
+    } finally {
+      now.mockRestore();
+    }
     expect(session.executed.at(-1)).toEqual({
       script: 'elementSendKeys',
       args: ['field-1', 'c@d.co'],

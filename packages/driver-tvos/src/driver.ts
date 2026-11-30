@@ -451,16 +451,19 @@ export class TvosDriver implements Driver {
     if (await this.text.isOpen()) return { opened: false, picked: false };
     await this.press('SELECT');
     let picked = false;
-    const deadline = performance.now() + KEYBOARD_OPEN_MS;
+    let deadline = performance.now() + KEYBOARD_OPEN_MS;
     while (performance.now() < deadline) {
       if (await this.text.isOpen()) return { opened: true, picked };
       if (!picked && (await this.activeElement()).type === 'XCUIElementTypeCell') {
         await this.pickLastCell();
         picked = true;
+        // Walking the list takes several presses: the keyboard gets its own full window to open.
+        deadline = performance.now() + KEYBOARD_OPEN_MS;
         continue;
       }
       await new Promise((r) => setTimeout(r, 100));
     }
+    if (await this.text.isOpen()) return { opened: true, picked };
     throw tvosError(
       TvosErrorCode.NO_TEXT_FIELD,
       `SELECT on the text field did not open the keyboard within ${KEYBOARD_OPEN_MS}ms.`,
