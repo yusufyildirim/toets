@@ -59,11 +59,16 @@ export function markdownPath(url: string): string {
   return url.endsWith('/') ? `${url}index.md` : `${url}.md`;
 }
 
-/** Cleans one page's source for agent consumption. `readSnippet` resolves `<<< @/path` includes. */
+/**
+ * Cleans one page's source for agent consumption. `readSnippet` resolves `<<< @/path` includes.
+ * Links to other pages become absolute under `origin` (the public site URL, base included), so
+ * they work wherever the copy is read; with an empty origin they stay root-relative.
+ */
 export function cleanMarkdown(
   source: string,
   url: string,
   readSnippet: (path: string) => string,
+  origin = '',
 ): { title: string | undefined; description: string | undefined; markdown: string } {
   const { data, content } = matter(source);
   const base = url.endsWith('/') ? url : posix.dirname(url);
@@ -73,13 +78,13 @@ export function cleanMarkdown(
       return '````' + ext + '\n' + readSnippet(path).trimEnd() + '\n````';
     })
     .replace(/<!--[\s\S]*?-->\n?/g, '')
-    .replace(/\]\((?!https?:|\/|#|mailto:)([^)\s]+)\)/g, (_, target: string) => {
+    .replace(/\]\((?!https?:|#|mailto:)([^)\s]+)\)/g, (_, target: string) => {
       const [path = '', hash] = target.split('#');
       const resolved = posix
-        .normalize(posix.join(base, path))
+        .normalize(path.startsWith('/') ? path : posix.join(base, path))
         .replace(/\/index\.md$/, '/')
         .replace(/\.md$/, '');
-      return `](${resolved}${hash ? `#${hash}` : ''})`;
+      return `](${origin}${resolved}${hash ? `#${hash}` : ''})`;
     })
     .replace(/\n{3,}/g, '\n\n')
     .trim();
@@ -158,7 +163,8 @@ export function generateLlms(config: SiteConfig, opts: Omit<LlmsOptions, 'origin
   const load = (url: string): LlmsPage | undefined => {
     const page = sourceOf.get(url);
     if (!page || generated.has(page)) return undefined; // dynamic routes are generated listings
-    const clean = cleanMarkdown(readFileSync(join(config.srcDir, page), 'utf8'), url, readSnippet);
+    const source = readFileSync(join(config.srcDir, page), 'utf8');
+    const clean = cleanMarkdown(source, url, readSnippet, origin);
     const out = join(config.outDir, markdownPath(url));
     mkdirSync(dirname(out), { recursive: true });
     writeFileSync(out, clean.markdown + '\n');

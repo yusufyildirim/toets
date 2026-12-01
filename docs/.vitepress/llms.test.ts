@@ -30,6 +30,18 @@ describe('cleanMarkdown', () => {
     expect(markdown).toBe('[a](/concepts/idle) [b](/ci/#x) [c](https://y.dev) [d](/e)');
   });
 
+  it('prefixes page links with the origin, base path included', () => {
+    const { markdown } = cleanMarkdown(
+      '[a](./idle.md) [b](/ci/index.md#x) [c](https://y.dev) [d](#e)',
+      '/concepts/focus',
+      () => '',
+      'https://x.dev/toets',
+    );
+    expect(markdown).toBe(
+      '[a](https://x.dev/toets/concepts/idle) [b](https://x.dev/toets/ci/#x) [c](https://y.dev) [d](#e)',
+    );
+  });
+
   it('resolves links from index pages against their folder', () => {
     expect(clean('[a](./android.md)', '/ci/').markdown).toBe('[a](/ci/android)');
   });
