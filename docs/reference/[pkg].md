@@ -4,12 +4,7 @@
 
 ## Pages
 
-<ul v-if="$params.pages.length > 0">
-  <li v-for="page in $params.pages" :key="page.link">
-    <a :href="page.link">{{ page.title }}</a><span v-if="page.description">: {{ page.description }}</span>
-  </li>
-</ul>
-<p v-else>No pages yet.</p>
+<!-- @content -->
 
 ## Offline copy
 
