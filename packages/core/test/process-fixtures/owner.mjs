@@ -41,7 +41,7 @@ await pool.register({
   profile: 'p',
   stop: {
     command: '/bin/sh',
-    args: ['-c', `kill -TERM -- -${device.pid}; touch ${join(dir, 'device-stopped')}`],
+    args: ['-c', `kill -TERM -${device.pid}; touch ${join(dir, 'device-stopped')}`],
   },
   process: device.group,
   meta: {},
@@ -63,7 +63,7 @@ await sessionPool.register({
   profile: 'p',
   stop: {
     command: '/bin/sh',
-    args: ['-c', `kill -TERM -- -${warm.pid}; touch ${join(dir, 'warm-stopped')}`],
+    args: ['-c', `kill -TERM -${warm.pid}; touch ${join(dir, 'warm-stopped')}`],
   },
   process: warm.group,
   meta: {},
