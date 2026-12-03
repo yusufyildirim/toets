@@ -3,8 +3,9 @@ import { readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ToetsError, packageDocsLink } from '../errors.js';
 import type { Platform } from '../platform.js';
+import { stopProcessGroups, type ProcessGroupRef } from '../process/groups.js';
 import { processReaper, type ReaperHandle } from '../process/reaper.js';
-import { runProcess, signalProcessGroup } from '../process/spawn.js';
+import { runProcess } from '../process/spawn.js';
 import { tryLock, type FileLock } from './lock.js';
 import {
   devicePaths,
@@ -32,8 +33,6 @@ const REUSE_VALUES: readonly DeviceReuse[] = ['never', 'session', 'always'];
 
 /** Default time limit of one stop command (see {@link runStopCommand}). */
 const STOP_TIMEOUT_MS = 20_000;
-/** How long a killed device process gets to exit. */
-const KILL_WAIT_MS = 5_000;
 
 /**
  * The reuse policy in effect: `TOETS_REUSE`, else the configured one, else `never` on CI
@@ -93,10 +92,12 @@ export interface WarmDevice {
   readonly session: string | null;
   readonly stop: DeviceStopCommand;
   /**
-   * The device's host process (an emulator), when it has one. When the stop command fails, it
-   * is killed with its process group; once it is gone, so is the device.
+   * The process group of the device's host process (an emulator), when it has one: its
+   * `SpawnedProcess.group`. When the stop command fails, the group is killed, if it is
+   * provably still that process (its pid and start time, see `stopProcessGroups`); once it is
+   * gone, so is the device.
    */
-  readonly pid?: number;
+  readonly process?: ProcessGroupRef;
   /**
    * Stopping the device discards every change made to it (an emulator booted read-only from a
    * snapshot), so its journal goes with it. Install records always do.
@@ -395,23 +396,14 @@ async function isSessionOpen(stateDir: string, id: string): Promise<boolean> {
 }
 
 /**
- * Stops a recorded device: its stop command, and when that fails, its host process (with its
- * process group). Resolves whether the device is gone.
+ * Stops a recorded device: its stop command, and when that fails, its host process group, if
+ * it is provably still the one recorded (a pid is reused once its process is gone). Resolves
+ * whether the device is gone.
  */
 async function stopDevice(device: WarmDevice, runStop: DeviceStopRunner): Promise<boolean> {
   if (await runStop(device.stop).catch(() => false)) return true;
-  const pid = device.pid;
-  if (!pid) return false;
-  if (!isProcessAlive(pid)) return true;
-  // Devices lead their own process group (an emulator and its qemu).
-  signalProcessGroup(pid, 'SIGKILL');
-  const deadline = Date.now() + KILL_WAIT_MS;
-  while (isProcessAlive(pid) && Date.now() < deadline) await delay(100);
-  return !isProcessAlive(pid);
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
+  if (!device.process) return false;
+  return stopProcessGroups([device.process], { signal: 'SIGKILL' });
 }
 
 /** A device session: what `@toets/test`'s global setup opens and its teardown ends. */

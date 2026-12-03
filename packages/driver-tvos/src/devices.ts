@@ -92,8 +92,8 @@ export function createManagedDeviceProvider(
   /** Leased simulators: registry key -> whether toets booted it (and may shut it down). */
   const held = new Map<string, { readonly udid: string; readonly owned: boolean }>();
 
-  const stateOf = async (udid: string): Promise<SimDevice | undefined> =>
-    (await simctl.listDevices()).find((d) => d.udid === udid);
+  const stateOf = async (udid: string, sim = simctl): Promise<SimDevice | undefined> =>
+    (await sim.listDevices()).find((d) => d.udid === udid);
 
   /**
    * Shuts a simulator toets booted down and drops it from the registry. When that fails and
@@ -119,6 +119,7 @@ export function createManagedDeviceProvider(
 
   /** The simulator named `name`, created when missing (once, across processes). */
   const findOrCreate = async (
+    sim: Simctl,
     name: string,
     type: SimDeviceType,
     runtime: SimRuntime,
@@ -129,9 +130,9 @@ export function createManagedDeviceProvider(
     return withFileLock(
       join(pool.stateDir, 'locks', 'tvos-create'),
       async () => {
-        const existing = find(await simctl.listDevices());
+        const existing = find(await sim.listDevices());
         if (existing) return existing;
-        const udid = await simctl.create(name, type.identifier, runtime.identifier);
+        const udid = await sim.create(name, type.identifier, runtime.identifier);
         return { udid, name, state: 'Shutdown', isAvailable: true, runtimeId: runtime.identifier };
       },
       signal ? { signal } : {},
@@ -140,14 +141,14 @@ export function createManagedDeviceProvider(
 
   return {
     /**
-     * Aborting `signal` stops the boot: the simulator is shut down again, so none is left half
-     * booted.
+     * Aborting `signal` stops whatever runs (a listing, the creation, the boot): a simulator
+     * that was booting is shut down again, so none is left half booted, and a slot taken is
+     * given back.
      */
     async acquire(spec: DeviceSpec, { parallelIndex, signal }): Promise<DeviceLease> {
-      const [types, runtimes] = await Promise.all([
-        simctl.listDeviceTypes(),
-        simctl.listRuntimes(),
-      ]);
+      // Every call of this acquire ends when it is aborted; stopping a simulator never does.
+      const live = simctl.withSignal(signal);
+      const [types, runtimes] = await Promise.all([live.listDeviceTypes(), live.listRuntimes()]);
       const runtime = pickRuntime(runtimes, spec.osVersion);
       const type = pickDeviceType(types, runtime, spec.model);
       const base = `${prefix}-${slug(type.name)}-${runtime.version}`;
@@ -170,14 +171,19 @@ export function createManagedDeviceProvider(
       // A warm simulator of this kind, in any slot.
       const warm = await pool.adopt(
         profile,
-        async (d) => (await stateOf(d.address))?.state === 'Booted',
+        async (d) => (await stateOf(d.address, live))?.state === 'Booted',
       );
       if (warm) {
         held.set(warm.key, { udid: warm.address, owned: true });
+        if (signal?.aborted) {
+          // Stopped while adopting: it stays warm for the next worker.
+          await release(warm.key);
+          throwIfAborted(signal);
+        }
         return lease(warm.key, warm.address, String(warm.meta.name ?? ''), true);
       }
 
-      const listed = await simctl.listDevices();
+      const listed = await live.listDevices();
       for (const slot of new Set([
         parallelIndex,
         ...Array.from({ length: MAX_SLOTS }, (_, i) => i),
@@ -186,35 +192,53 @@ export function createManagedDeviceProvider(
         const sim =
           listed.find(
             (d) => d.name === name && d.runtimeId === runtime.identifier && d.isAvailable,
-          ) ?? (await findOrCreate(name, type, runtime, signal));
+          ) ?? (await findOrCreate(live, name, type, runtime, signal));
         throwIfAborted(signal);
         const key = `tvos:${sim.udid}`;
         if (!(await pool.lock(key))) continue;
-        // Decide on what is true now that the slot is ours, not on what was listed before.
-        const [current, record] = await Promise.all([stateOf(sim.udid), pool.get(key)]);
-        const state = current?.isAvailable ? current.state : undefined;
-        const free =
-          state !== undefined &&
-          (record
-            ? await pool.mayTake(record)
-            : // Without a record: someone else's when booted (used as it is), never when moving.
-              state === 'Booted' || state === 'Shutdown');
-        if (!free) {
+        let state: string | undefined;
+        /** How the slot is taken: someone else's booted simulator, a warm one, or a boot. */
+        let take: 'theirs' | 'warm' | 'boot';
+        try {
+          // Decide on what is true now that the slot is ours, not on what was listed before.
+          const [current, record] = await Promise.all([stateOf(sim.udid, live), pool.get(key)]);
+          state = current?.isAvailable ? current.state : undefined;
+          const free =
+            state !== undefined &&
+            (record
+              ? await pool.mayTake(record)
+              : // Without a record: someone else's when booted (used as it is), never when moving.
+                state === 'Booted' || state === 'Shutdown');
+          throwIfAborted(signal);
+          if (!free) {
+            await pool.unlock(key);
+            continue;
+          }
+          take = !record
+            ? state === 'Booted'
+              ? 'theirs'
+              : 'boot'
+            : record.ready !== false && state === 'Booted' && pool.keepsDevices
+              ? 'warm'
+              : 'boot';
+          if (record && take === 'warm') await pool.retag(record);
+        } catch (err) {
+          // Nothing was started yet: only the slot is given back.
           await pool.unlock(key);
-          continue;
+          throw err;
         }
-        if (!record && state === 'Booted') {
+        if (take === 'theirs') {
           held.set(key, { udid: sim.udid, owned: false });
           return lease(key, sim.udid, name, false);
         }
-        if (record && record.ready !== false && state === 'Booted' && pool.keepsDevices) {
-          await pool.retag(record);
+        if (take === 'warm') {
           held.set(key, { udid: sim.udid, owned: true });
           return lease(key, sim.udid, name, true);
         }
         try {
           // `never` boots every worker a fresh simulator, so a warm one restarts.
           if (state !== 'Shutdown') await simctl.shutdown(sim.udid).catch(() => {});
+          throwIfAborted(signal);
           await pool.register({
             key,
             address: sim.udid,
@@ -261,11 +285,11 @@ export async function prepareSimulator(
     readonly deviceSet?: string | undefined;
     readonly bootTimeoutMs?: number;
     readonly runner?: CommandRunner;
-    /** Stops waiting for the boot when aborted. */
+    /** Stops every `simctl` call (the listing, the boot) when aborted. */
     readonly signal?: AbortSignal;
   } = {},
 ): Promise<TvosSimulator> {
-  const simctl = new Simctl(opts.deviceSet, opts.runner ?? defaultRunner);
+  const simctl = new Simctl(opts.deviceSet, opts.runner ?? defaultRunner, opts.signal);
   const device = (await simctl.listDevices()).find(
     (d) => d.udid.toLowerCase() === udid.toLowerCase(),
   );

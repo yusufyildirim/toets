@@ -1,4 +1,4 @@
-import { abortError, withTimeout } from '@toets/core';
+import { abortError, abortable, boundedStep, throwIfAborted } from '@toets/core';
 import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Adb } from './adb.js';
@@ -74,8 +74,9 @@ export class ScreenRecorder {
   /**
    * Stops recording, pulls the video to the host and returns its path. When it throws, the
    * recording is over all the same: nothing is left on the device or the host, and the next
-   * {@link start} records afresh. When `signal` aborts, finalizing and pulling stop and what
-   * was recorded is discarded.
+   * {@link start} records afresh. When `signal` aborts, it throws at once: finalizing and
+   * pulling stop, and what was recorded is discarded in the background (bounded; see
+   * {@link cleanedUp}).
    */
   async stop(opts: { readonly signal?: AbortSignal } = {}): Promise<string> {
     const session = this.session;
@@ -86,46 +87,71 @@ export class ScreenRecorder {
     this.session = undefined;
     session.stopping = true;
     const { signal } = opts;
-    const proc = session.proc;
     const local: string[] = [];
+    const saving = this.save(session, local, signal);
     try {
-      try {
-        // SIGINT makes screenrecord finalize the MP4; killing the local adb would truncate it.
-        // The device is leased to this worker, so its only screenrecord is ours.
-        await this.adb.run(['shell', 'pkill', '-INT', '-x', 'screenrecord'], {
-          timeoutMs: DISCARD_STEP_MS,
-          ...(signal ? { signal } : {}),
-        });
-        const exited = proc ? proc.exited.then(() => true) : Promise.resolve(true);
-        if (!(await withTimeout(exited, FINALIZE_MS, false)))
-          await proc?.stop({ signal: 'SIGKILL' });
-      } catch (e) {
-        if (signal?.aborted) throw e;
-        session.failure ??= (e as Error).message;
-        await proc?.stop({ signal: 'SIGKILL' });
-      }
-
-      for (const remote of session.segments) {
-        const file = join(this.opts.outputDir, remote.slice(remote.lastIndexOf('/') + 1));
-        try {
-          await this.adb.exec(['pull', remote, file], {
-            timeoutMs: 300_000,
-            ...(signal ? { signal } : {}),
-          });
-          local.push(file);
-        } catch (e) {
-          await rm(file, { force: true });
-          if (signal?.aborted) throw e;
-          session.failure ??= (e as Error).message;
-        }
-      }
+      return await abortable(saving, signal);
     } catch (e) {
       if (!signal?.aborted) throw e;
-      await this.discardSession(session, local);
+      // Waits for the save to give up (each of its steps takes the signal), then cleans up.
+      this.cleanup = this.cleanup.then(() =>
+        saving.then(
+          (path) => this.discardSession(session, [...local, path]),
+          () => this.discardSession(session, local),
+        ),
+      );
       throw androidError(
         'ANDROID_RECORDING_FAILED',
         `The recording was discarded: ${abortError(signal).message}`,
       );
+    }
+  }
+
+  /** Settles once the discards started by an aborted {@link stop} are done. Never rejects. */
+  get cleanedUp(): Promise<void> {
+    return this.cleanup;
+  }
+
+  private cleanup: Promise<void> = Promise.resolve();
+
+  private async save(
+    session: RecordingSession,
+    local: string[],
+    signal: AbortSignal | undefined,
+  ): Promise<string> {
+    throwIfAborted(signal);
+    const adb = this.adb.withSignal(signal);
+    const proc = session.proc;
+    try {
+      // SIGINT makes screenrecord finalize the MP4; killing the local adb would truncate it.
+      // The device is leased to this worker, so its only screenrecord is ours.
+      await adb.run(['shell', 'pkill', '-INT', '-x', 'screenrecord'], {
+        timeoutMs: DISCARD_STEP_MS,
+      });
+      await boundedStep('finalizing the recording', async () => void (await proc?.exited), {
+        timeoutMs: FINALIZE_MS,
+        signal,
+      }).catch(async (e: unknown) => {
+        if (signal?.aborted) throw e;
+        await proc?.stop({ signal: 'SIGKILL' });
+      });
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      session.failure ??= (e as Error).message;
+      await proc?.stop({ signal: 'SIGKILL' });
+    }
+
+    for (const remote of session.segments) {
+      const file = join(this.opts.outputDir, remote.slice(remote.lastIndexOf('/') + 1));
+      try {
+        local.push(file);
+        await adb.exec(['pull', remote, file], { timeoutMs: 300_000 });
+      } catch (e) {
+        local.splice(local.indexOf(file), 1);
+        await rm(file, { force: true });
+        if (signal?.aborted) throw e;
+        session.failure ??= (e as Error).message;
+      }
     }
     await this.removeRemote(session);
     if (local.length === 0) {
@@ -151,12 +177,13 @@ export class ScreenRecorder {
     await this.discardSession(session, []);
   }
 
+  /** Kills the recorder and removes its files on both sides. Bounded; never rejects. */
   private async discardSession(session: RecordingSession, local: readonly string[]): Promise<void> {
+    await session.proc?.stop({ signal: 'SIGKILL' });
+    await Promise.all(local.map((f) => rm(f, { force: true }).catch(() => {})));
     await this.adb
       .run(['shell', 'pkill', '-KILL', '-x', 'screenrecord'], { timeoutMs: DISCARD_STEP_MS })
       .catch(() => null);
-    await session.proc?.stop({ signal: 'SIGKILL' });
-    await Promise.all(local.map((f) => rm(f, { force: true })));
     await this.removeRemote(session);
   }
 

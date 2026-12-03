@@ -21,6 +21,7 @@ class FakeStream {
 export class FakeChild implements SpawnedProcess {
   /** Far above any real pid, so code that signals it can never hit a real process. */
   readonly pid = 2_147_483_001;
+  readonly group = { pid: 2_147_483_001, startedAt: Date.now() };
   readonly signals: string[] = [];
   readonly exited: Promise<number | null>;
   readonly stdout: FakeStream;
@@ -34,13 +35,19 @@ export class FakeChild implements SpawnedProcess {
     this.stderr = new FakeStream((line) => opts.onLine?.(line, 'stderr'));
   }
 
+  /** Signals it records but does not exit on (a recorder that never finalizes). */
+  ignoreSignals: NodeJS.Signals[] = [];
+
   kill(signal: NodeJS.Signals = 'SIGTERM'): void {
     if (this.done) return;
     this.signals.push(signal);
-    queueMicrotask(() => this.exit(null));
+    if (!this.ignoreSignals.includes(signal)) queueMicrotask(() => this.exit(null));
   }
 
+  keep(): void {}
+
   async stop(opts: { signal?: NodeJS.Signals } = {}): Promise<boolean> {
+    if (this.done) return true;
     this.kill(opts.signal ?? 'SIGTERM');
     await this.exited;
     return true;

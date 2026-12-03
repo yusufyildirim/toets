@@ -27,10 +27,11 @@ describe('nodeCommandRunner.spawn with a log file', () => {
     proc.kill('SIGKILL');
   });
 
-  it('throws when the log file can not be opened', () => {
-    const [file, args] = node('');
-    expect(() =>
-      nodeCommandRunner.spawn(file, args, { logFile: join(dir, 'missing', 'x.log') }),
-    ).toThrow(/ENOENT/);
+  it('creates the directory of its log file', async () => {
+    const [file, args] = node('process.stdout.write("ok")');
+    const logFile = join(dir, 'missing', 'x.log');
+    const proc = nodeCommandRunner.spawn(file, args, { logFile });
+    expect(await proc.exited).toBe(0);
+    expect(readFileSync(logFile, 'utf8')).toBe('ok');
   });
 });

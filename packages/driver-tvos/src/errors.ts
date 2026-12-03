@@ -13,6 +13,7 @@ export const TvosErrorCode = {
   BOOT_FAILED: 'TVOS_BOOT_FAILED',
   /** Every simulator slot of the managed provider is leased by another worker or session. */
   NO_FREE_SIMULATOR: 'TVOS_NO_FREE_SIMULATOR',
+  /** The local Appium server exited or did not answer `/status` within `startTimeoutMs`. */
   APPIUM_START_FAILED: 'TVOS_APPIUM_START_FAILED',
   WDA_BUILD_FAILED: 'TVOS_WDA_BUILD_FAILED',
   SESSION_FAILED: 'TVOS_SESSION_FAILED',

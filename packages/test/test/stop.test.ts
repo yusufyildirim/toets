@@ -97,7 +97,11 @@ async function stopRun(
   if (how !== 'kill-runner') await Promise.race([exited, until(() => false, 40_000)]);
   if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
   expect(clean, `left behind: ${pids.filter(alive).join(', ')}\n${output}`).toBe(true);
-  // At least once, never twice for one hold.
+  // At least once, never twice for one hold: counted once the worker's reaper (the last one
+  // that could release it again) is gone.
+  const reaper = Number(readFileSync(join(dir, 'reaper-pid'), 'utf8'));
+  expect(reaper).toBeGreaterThan(0);
+  expect(await until(() => !alive(reaper), 20_000), 'the process reaper did not exit').toBe(true);
   expect(readFileSync(join(dir, 'released'), 'utf8').trim().split('\n')).toEqual(['lease-1']);
   return { exitMs, cleanMs, pids, output };
 }

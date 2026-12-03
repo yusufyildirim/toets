@@ -11,8 +11,10 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { withFileLock } from '../src/pool/lock.js';
 import { isProcessAlive } from '../src/pool/state.js';
 import { settleAllOrAbort, sleep, withTimeout } from '../src/process/abort.js';
+import { isOwnedGroup, parseElapsed, stopProcessGroups } from '../src/process/groups.js';
 import { reaperScript } from '../src/process/reaper.js';
 import { runProcess, spawnProcess } from '../src/process/spawn.js';
+import { Teardown, boundedStep } from '../src/process/teardown.js';
 
 const root = mkdtempSync(join(tmpdir(), 'toets-process-'));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -109,6 +111,48 @@ describe('spawnProcess', () => {
     expect(await proc.stop()).toBe(true);
   });
 
+  it('escalates a pending stop to SIGKILL, which waits about 2 s at most', async () => {
+    const lines: string[] = [];
+    const proc = spawnProcess(
+      '/bin/sh',
+      ['-c', `trap '' TERM; echo ready; while :; do sleep 1; done`],
+      {
+        onLine: (line) => lines.push(line),
+      },
+    );
+    expect(await until(() => lines.includes('ready'))).toBe(true);
+    const gentle = proc.stop({ graceMs: 20_000 });
+    const started = Date.now();
+    expect(await proc.stop({ signal: 'SIGKILL' })).toBe(true);
+    expect(await gentle).toBe(true);
+    expect(Date.now() - started).toBeLessThan(2_500);
+  });
+
+  it('never signals a process once it exited', async () => {
+    const proc = spawnProcess('/bin/sh', ['-c', 'exit 0']);
+    await proc.exited;
+    const kill = process.kill;
+    const signalled: unknown[] = [];
+    process.kill = ((pid: number, signal?: string | number) => {
+      signalled.push([pid, signal]);
+      return true;
+    }) as typeof process.kill;
+    try {
+      proc.kill('SIGKILL');
+      expect(await proc.stop({ signal: 'SIGKILL' })).toBe(true);
+    } finally {
+      process.kill = kill;
+    }
+    expect(signalled).toEqual([]);
+  });
+
+  it('creates the directory of its log file', async () => {
+    const logFile = join(tempDir(), 'nested', 'deeper', 'out.log');
+    const proc = spawnProcess('/bin/sh', ['-c', 'echo logged'], { logFile, onLine: () => {} });
+    expect(await proc.exited).toBe(0);
+    expect(await until(() => readFileSync(logFile, 'utf8').includes('logged'))).toBe(true);
+  });
+
   it('stops when its signal aborts', async () => {
     const abort = new AbortController();
     const proc = spawnProcess('/bin/sh', ['-c', 'sleep 30'], { signal: abort.signal });
@@ -141,6 +185,93 @@ describe('spawnProcess', () => {
     expect(await until(() => !isProcessAlive(tracked!))).toBe(true);
     expect(isProcessAlive(kept!)).toBe(true);
     process.kill(kept!, 'SIGKILL');
+  });
+});
+
+describe('process groups', () => {
+  it('reads the elapsed time of ps', () => {
+    expect(parseElapsed('05:07')).toBe(307_000);
+    expect(parseElapsed('02:05:07')).toBe(7_507_000);
+    expect(parseElapsed('3-02:05:07')).toBe(266_707_000);
+    expect(parseElapsed('ELAPSED')).toBeUndefined();
+  });
+
+  it('proves a group by its leader start, or by a process older than a time it was ours', () => {
+    const t = 1_000_000;
+    const ref = { pid: 100, startedAt: t };
+    // Its leader, started when recorded.
+    expect(isOwnedGroup([{ pid: 100, pgid: 100, startedAt: t + 900 }], ref)).toBe(true);
+    // A reused pid: same number, started much later.
+    expect(isOwnedGroup([{ pid: 100, pgid: 100, startedAt: t + 60_000 }], ref)).toBe(false);
+    // Its leader is gone, a helper is left: provable only with a time the group was ours.
+    const helper = [{ pid: 101, pgid: 100, startedAt: t + 5_000 }];
+    expect(isOwnedGroup(helper, ref)).toBe(false);
+    expect(isOwnedGroup(helper, ref, { aliveAt: t + 10_000 })).toBe(true);
+    // A group that came after that time is someone else's.
+    expect(isOwnedGroup(helper, ref, { aliveAt: t + 4_000 })).toBe(false);
+  });
+
+  it('only stops groups that are provably the ones started', async () => {
+    const mine = spawnProcess('/bin/sh', ['-c', 'sleep 30']);
+    const other = spawnProcess('/bin/sh', ['-c', 'sleep 30']);
+    try {
+      const reused = { pid: other.pid!, startedAt: other.group!.startedAt - 3_600_000 };
+      expect(await stopProcessGroups([mine.group!, reused], { graceMs: 200 })).toBe(true);
+      expect(await withTimeout(mine.exited, 3_000, 'running')).not.toBe('running');
+      expect(isProcessAlive(other.pid!)).toBe(true);
+    } finally {
+      await other.stop({ signal: 'SIGKILL' });
+    }
+  });
+});
+
+describe('Teardown', () => {
+  it('runs steps last added first, each bounded, and reports failures', async () => {
+    const order: string[] = [];
+    const teardown = new Teardown({ stepMs: 100 });
+    teardown.add('first', async () => order.push('first'));
+    teardown.add('hangs', (signal) => sleep(30_000, signal));
+    teardown.add('fails', async () => {
+      order.push('fails');
+      throw new Error('boom');
+    });
+    const started = Date.now();
+    const errors = await teardown.run();
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(order).toEqual(['fails', 'first']);
+    expect(errors).toEqual(['fails: boom', 'hangs: hangs did not finish within 100ms']);
+  });
+
+  it('starts the remaining steps with an aborted signal once the budget is spent', async () => {
+    const teardown = new Teardown({ stepMs: 10_000 });
+    const seen: boolean[] = [];
+    teardown.add('later', async (signal) => seen.push(signal.aborted));
+    teardown.add('slow', (signal) => sleep(30_000, signal));
+    const started = Date.now();
+    const errors = await teardown.run({ signal: AbortSignal.timeout(100) });
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(seen).toEqual([true]);
+    expect(errors.at(-1)).toBe('out of time, not waited for: later');
+  });
+
+  it('runs a step added after it ran at once', async () => {
+    const teardown = new Teardown();
+    await teardown.run();
+    let ran = false;
+    teardown.add('late', async () => (ran = true));
+    expect(await until(() => ran)).toBe(true);
+  });
+
+  it('bounds one step by its limit and the caller signal', async () => {
+    await expect(
+      boundedStep('waiting', (s) => sleep(30_000, s), { timeoutMs: 50 }),
+    ).rejects.toThrow('waiting did not finish within 50ms');
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(new Error('stopped')), 20);
+    await expect(
+      boundedStep('waiting', () => new Promise(() => {}), { signal: abort.signal }),
+    ).rejects.toThrow('stopped');
+    expect(await boundedStep('quick', async () => 'done', { timeoutMs: 1_000 })).toBe('done');
   });
 });
 
@@ -203,6 +334,7 @@ describe('process reaper', () => {
       device: number;
       warm: number;
       session: string;
+      reaper: number;
     };
     const grandchild = readPid(join(dir, 'grandchild'));
     expect([started.tree, grandchild, started.device, started.warm].every(isProcessAlive)).toBe(
@@ -232,5 +364,31 @@ describe('process reaper', () => {
       true,
     );
     expect(Date.now() - killedAt).toBeLessThan(5_000);
+    // Then the reaper itself is gone.
+    expect(await until(() => !isProcessAlive(started.reaper))).toBe(true);
+  }, 30_000);
+
+  it('never runs a release again after a clean exit, and exits itself', async () => {
+    // Several owners at once: the reaper must read every line the owner wrote before acting.
+    const dirs = Array.from({ length: 6 }, () => tempDir());
+    await Promise.all(
+      dirs.map(
+        (dir) =>
+          new Promise((resolve) =>
+            spawn(
+              process.execPath,
+              [join(import.meta.dirname, 'process-fixtures', 'clean-owner.mjs'), dir],
+              { stdio: ['ignore', 'ignore', 'inherit'] },
+            ).once('exit', resolve),
+          ),
+      ),
+    );
+    for (const dir of dirs) {
+      const reaper = readPid(join(dir, 'reaper'));
+      expect(reaper).toBeGreaterThan(0);
+      // Once the reaper is gone, nothing more can run: the count is final.
+      expect(await until(() => !isProcessAlive(reaper), 10_000)).toBe(true);
+      expect(readFileSync(join(dir, 'released'), 'utf8').trim().split('\n')).toEqual(['lease-1']);
+    }
   }, 30_000);
 });

@@ -13,6 +13,7 @@ import {
   shouldRecord,
   startVideo,
   videoMode,
+  videoSaveBudget,
   type VideoOption,
 } from '../../src/video.js';
 
@@ -229,10 +230,22 @@ describe('startVideo', () => {
     expect(warnings).toEqual([
       'video: the recording could not be stopped: The recording was discarded: it took too long',
     ]);
-    // A finished test saves without a time limit of its own.
+    // A timed-out test is bounded too; a finished one saves without a time limit of its own.
+    const timedOut = testInfo({ status: 'timedOut' });
+    await (await startVideo(slow, 'retain-on-failure', timedOut, () => {}))?.finish(timedOut);
+    expect(signal).toBeInstanceOf(AbortSignal);
     const failed = testInfo({ status: 'failed' });
     await (await startVideo(slow, 'retain-on-failure', failed, () => {}))?.finish(failed);
     expect(signal).toBeUndefined();
+  });
+
+  it('scales the save budget of a stopped or timed-out test with its timeout', () => {
+    expect(videoSaveBudget({ status: 'passed', timeout: 30_000 })).toBeUndefined();
+    expect(videoSaveBudget({ status: 'failed', timeout: 30_000 })).toBeUndefined();
+    expect(videoSaveBudget({ status: 'interrupted', timeout: 0 })).toBe(8_000);
+    expect(videoSaveBudget({ status: 'interrupted', timeout: 60_000 })).toBe(8_000);
+    expect(videoSaveBudget({ status: 'timedOut', timeout: 8_000 })).toBe(2_000);
+    expect(videoSaveBudget({ status: 'timedOut', timeout: 1_000 })).toBe(500);
   });
 
   it('never throws: a failing start, stop or move is a warning', async () => {

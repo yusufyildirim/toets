@@ -7,11 +7,15 @@ import { fileURLToPath } from 'node:url';
 /**
  * What the process reaper does once its owner is gone. Tasks are registered while the owner
  * runs and dropped once the owner did them itself; whatever is left when the owner exits (a
- * hard kill, a force exit after a teardown timeout, a crash) the reaper does.
+ * hard kill, a force exit after a teardown timeout, a crash) the reaper does. A task the owner
+ * dropped is never done again: the reaper reads everything the owner wrote before it acts.
  */
 export type ReaperTask =
-  /** Kill a process group (its leader pid) still running. */
-  | { readonly kind: 'kill'; readonly pid: number }
+  /**
+   * Kill a process group still running, if it is provably the one started (its leader's pid
+   * and start time, see `stopProcessGroups`).
+   */
+  | { readonly kind: 'kill'; readonly pid: number; readonly startedAt: number }
   /** Run a command, e.g. a `command` provider's release. */
   | {
       readonly kind: 'run';

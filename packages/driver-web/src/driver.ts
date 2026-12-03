@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
   ToetsError,
+  abortable,
   packageDocsLink,
   KEY_CAPABILITY,
   type Capability,
@@ -129,6 +130,8 @@ export class WebDriver implements Driver {
   #starting: Promise<void> | null = null;
   #initScript: Disposable | null = null;
   #recording: string | null = null;
+  /** A screencast stop that was given up on (aborted) and may still be finishing. */
+  #screencastStopping: Promise<unknown> | null = null;
 
   constructor(options: ResolvedWebOptions, ctx: WebDriverContext = {}) {
     this.#opts = options;
@@ -376,6 +379,7 @@ export class WebDriver implements Driver {
         hint: 'Call stopRecording() before starting a new recording.',
       });
     }
+    await this.#screencastStopping;
     await mkdir(this.#artifactsDir, { recursive: true });
     const path = join(this.#artifactsDir, `web-${randomUUID()}.webm`);
     const size = opts.size ?? page.viewportSize();
@@ -388,7 +392,11 @@ export class WebDriver implements Driver {
   }
 
   /** Stops recording and returns the WebM file path. */
-  async stopRecording(): Promise<string> {
+  /**
+   * Stops the screencast and returns the video. When `opts.signal` aborts first (the teardown
+   * budget is spent), the video is discarded and this rejects with the abort reason.
+   */
+  async stopRecording(opts: { readonly signal?: AbortSignal } = {}): Promise<string> {
     const { page } = this.#require();
     const path = this.#recording;
     if (path === null) {
@@ -397,10 +405,20 @@ export class WebDriver implements Driver {
       });
     }
     this.#recording = null;
+    const stopping = page.screencast.stop();
     try {
-      await page.screencast.stop();
+      await abortable(stopping, opts.signal);
     } catch (error) {
       await rm(path, { force: true });
+      // Removed again once the screencast let go of it, so a late write leaves nothing behind.
+      const finishing = stopping
+        .catch(() => {})
+        .then(() => rm(path, { force: true }))
+        .catch(() => {})
+        .finally(() => {
+          if (this.#screencastStopping === finishing) this.#screencastStopping = null;
+        });
+      this.#screencastStopping = finishing;
       throw error;
     }
     return path;

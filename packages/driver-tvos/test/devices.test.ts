@@ -368,6 +368,31 @@ describe('managed device provider', () => {
     expect(await pool.list()).toEqual([]);
     expect(pool.holds('tvos:NEW-UDID')).toBe(false);
   });
+
+  it('gives a slot back when reading its state fails after locking it', async () => {
+    const runner = managedRunner({ [TVOS_RUNTIME]: [{ udid: 'SIM', name: W0, state: 'Booted' }] });
+    let lists = 0;
+    runner.first('list devices', () =>
+      lists++ === 1 ? { exitCode: 1, stderr: 'CoreSimulatorService crashed' } : undefined,
+    );
+    const pool = pools()('never');
+    const provider = createManagedDeviceProvider({}, { runner, pool });
+    await expect(provider.acquire(TVOS, at(0))).rejects.toMatchObject({
+      code: 'TVOS_SIMCTL_FAILED',
+    });
+    expect(pool.holds('tvos:SIM')).toBe(false);
+    expect(await pool.lock('tvos:SIM')).toBe(true);
+  });
+
+  it('stops every simctl call of an acquire when it is aborted', async () => {
+    const runner = managedRunner();
+    const abort = new AbortController();
+    abort.abort();
+    const provider = createManagedDeviceProvider({}, { runner, pool: pools()('never') });
+    await provider.acquire(TVOS, { ...at(0), signal: abort.signal }).catch(() => {});
+    expect(runner.calls.length).toBeGreaterThan(0);
+    for (const call of runner.calls) expect(call.opts?.signal?.aborted).toBe(true);
+  });
 });
 
 describe('prepareSimulator', () => {

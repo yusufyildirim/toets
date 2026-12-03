@@ -573,6 +573,24 @@ describe('AndroidTvDriver start failures', () => {
     await vi.waitFor(() => expect(deleted).toBe(true));
   });
 
+  it('stops Appium when the device side hangs after Appium came up', async () => {
+    const t = setup();
+    // The app check never answers (a wedged device), Appium is up.
+    t.runner.on('pm path', () => undefined);
+    const hang = t.runner.run.bind(t.runner);
+    t.runner.run = (file, args, opts) =>
+      args.join(' ').includes('pm path')
+        ? new Promise(() => {}) // ignores its signal, like a stuck call
+        : hang(file, args, opts);
+    const starting = t.driver.start().catch((e: unknown) => e);
+    await vi.waitFor(() => expect(t.servers).toHaveLength(1));
+    const started = Date.now();
+    await t.driver.stop({ signal: AbortSignal.timeout(500) });
+    expect(Date.now() - started).toBeLessThan(1_500);
+    expect(t.servers[0]!.stopped).toBe(1);
+    void starting;
+  });
+
   it('fails fast when the app check fails while Appium is still starting', async () => {
     const t = setup();
     t.runner.on('pm path', { exitCode: 1 });

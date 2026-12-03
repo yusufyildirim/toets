@@ -1,10 +1,11 @@
 import {
   DevicePool,
-  signalProcessGroup,
   sleep,
+  stopProcessGroups,
   throwIfAborted,
   withFileLock,
   withTimeout,
+  type ProcessGroupRef,
   type DeviceAcquireOptions,
   type DeviceLease,
   type DeviceProvider,
@@ -91,9 +92,10 @@ interface ManagedDevice {
   readonly avd: string;
   readonly serial: string;
   readonly port: number;
-  /** Set when this provider booted it; adopted emulators are stopped through adb and `pid`. */
+  /** Set when this provider booted it; adopted emulators are stopped through adb and `group`. */
   readonly proc: SpawnedProcess | undefined;
-  readonly pid: number | undefined;
+  /** The emulator's process group as recorded (adopted ones: killed only if provably it). */
+  readonly group: ProcessGroupRef | undefined;
 }
 
 /**
@@ -137,14 +139,20 @@ export class ManagedDeviceProvider implements DeviceProvider {
     const avd = avdName(image.model, image.api, image.tag);
     const profile = this.profile(avd);
 
-    const warm = await this.pool.adopt(profile, (d) => this.isRunning(d.address, avd));
+    throwIfAborted(signal);
+    const warm = await this.pool.adopt(profile, (d) => this.isRunning(d.address, avd, signal));
     if (warm) {
       const device = this.track(warm, avd);
       this.deps.log?.(`android-tv: adopted warm emulator ${device.serial}`);
+      if (signal?.aborted) {
+        // Stopped while adopting: it stays warm for the next worker.
+        await this.releaseDevice(device);
+        throwIfAborted(signal);
+      }
       return this.lease(device, image.api, true);
     }
     throwIfAborted(signal);
-    if (this.pool.keepsDevices) await this.stopOtherProfiles(avd, profile);
+    if (this.pool.keepsDevices) await this.stopOtherProfiles(avd, profile, signal);
     await this.ensureCleanSnapshot(avd, image, signal);
     const device = await this.boot(avd, profile, opts.parallelIndex, signal);
     return this.lease(device, image.api, false);
@@ -171,16 +179,17 @@ export class ManagedDeviceProvider implements DeviceProvider {
       serial: record.address,
       port: Number(record.meta.port),
       proc: undefined,
-      pid: record.pid,
+      group: record.process,
     };
     this.devices.push(device);
     return device;
   }
 
   /** Whether `serial` is online and runs `avd`. */
-  private async isRunning(serial: string, avd: string): Promise<boolean> {
-    if (!(await this.runningEmulators()).includes(serial)) return false;
+  private async isRunning(serial: string, avd: string, signal?: AbortSignal): Promise<boolean> {
+    if (!(await this.runningEmulators(signal)).includes(serial)) return false;
     const name = await this.adb(serial)
+      .withSignal(signal)
       .emu(['avd', 'name'], 10_000)
       .catch(() => '');
     return name.split(/\r?\n/)[0]?.trim() === avd;
@@ -191,13 +200,19 @@ export class ManagedDeviceProvider implements DeviceProvider {
    * now, headless before), so switching does not leave the old ones running beside new ones.
    * Emulators kept under `always` are left alone unless this run is under `always` too.
    */
-  private async stopOtherProfiles(avd: string, profile: string): Promise<void> {
+  private async stopOtherProfiles(
+    avd: string,
+    profile: string,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
     const stoppable = async (d: WarmDevice) =>
       d.meta.avd === avd &&
       d.profile !== profile &&
       (d.reuse !== 'always' || this.pool.reuse === 'always') &&
       (await this.pool.mayTake(d));
     for (const record of await this.pool.list()) {
+      // Each stop is bounded; a stopped run only skips the ones not started yet.
+      throwIfAborted(signal);
       if (!(await stoppable(record)) || !(await this.pool.lock(record.key))) continue;
       // Decide again on the record as it is now that it is ours.
       const current = await this.pool.get(record.key);
@@ -246,28 +261,38 @@ export class ManagedDeviceProvider implements DeviceProvider {
     else await this.pool.unlock(device.key);
   }
 
-  /** `emu kill`, then `SIGKILL` to its process group. Resolves whether it is gone. */
+  /**
+   * `emu kill`, then `SIGKILL` to its process group: after {@link EXIT_WAIT_MS}, or at once
+   * when `emu kill` fails (the emulator is not connected to adb, e.g. a boot stopped early).
+   * An adopted emulator's group is killed only if it is provably the one recorded. Resolves
+   * whether it is gone.
+   */
   private async stopEmulator(
-    device: Pick<ManagedDevice, 'serial' | 'port' | 'proc' | 'pid'>,
+    device: Pick<ManagedDevice, 'serial' | 'port' | 'proc' | 'group'>,
   ): Promise<boolean> {
-    await this.adb(device.serial)
+    const killed = await this.adb(device.serial)
       .run(['emu', 'kill'], { timeoutMs: EMU_KILL_MS })
-      .catch(() => null);
+      .then(
+        (res) => res.exitCode === 0,
+        () => false,
+      );
     if (device.proc) {
       const exited = device.proc.exited.then(() => true);
-      if (await withTimeout(exited, EXIT_WAIT_MS, false)) return true;
+      if (killed && (await withTimeout(exited, EXIT_WAIT_MS, false))) return true;
       return device.proc.stop({ signal: 'SIGKILL' });
     }
-    return this.waitUntilGone(device, EXIT_WAIT_MS).then(
+    if (killed) {
+      const gone = await this.waitUntilGone(device, EXIT_WAIT_MS).then(
+        () => true,
+        () => false,
+      );
+      if (gone) return true;
+    }
+    if (!device.group) return false;
+    if (!(await stopProcessGroups([device.group], { signal: 'SIGKILL' }))) return false;
+    return this.waitUntilGone(device, 5_000).then(
       () => true,
-      async () => {
-        if (!device.pid) return false;
-        signalProcessGroup(device.pid, 'SIGKILL');
-        return this.waitUntilGone(device, 5_000).then(
-          () => true,
-          () => false,
-        );
-      },
+      () => false,
     );
   }
 
@@ -351,25 +376,27 @@ export class ManagedDeviceProvider implements DeviceProvider {
     await withFileLock(
       join(this.avdHome, `${avd}.toets-lock`),
       async () => {
-        if (!existsSync(join(this.avdHome, `${avd}.ini`))) await this.createAvd(avd, image);
+        if (!existsSync(join(this.avdHome, `${avd}.ini`))) await this.createAvd(avd, image, signal);
         if (complete()) return;
         // Cut short by a stopped run, or made by an older toets: not known to be complete.
         await rm(snapshotDir, { recursive: true, force: true });
         this.deps.log?.(
           `android-tv: cold-booting ${avd} once to create the ${CLEAN_SNAPSHOT} snapshot`,
         );
-        const port = await this.claimPort(0);
+        const port = await this.claimPort(0, signal);
         const serial = `emulator-${port}`;
         const adb = this.adb(serial);
         let proc: SpawnedProcess | undefined;
         try {
-          proc = this.spawnEmulator(avd, port, ['-no-snapshot-load'], false);
+          throwIfAborted(signal);
+          // Never kept: it dies with this worker, however it dies.
+          proc = this.spawnEmulator(avd, port, ['-no-snapshot-load']);
           await this.pool.register({
             key: portKey(port),
             address: serial,
             profile: JSON.stringify(['snapshot', avd]),
             stop: this.stopCommand(serial),
-            ...(proc.pid ? { pid: proc.pid } : {}),
+            ...(proc.group ? { process: proc.group } : {}),
             meta: { avd, port, purpose: CLEAN_SNAPSHOT },
           });
           await this.waitForBootOrExit(adb, proc, avd, signal);
@@ -377,10 +404,12 @@ export class ManagedDeviceProvider implements DeviceProvider {
           // re-verify system_server is still healthy before persisting the clean snapshot.
           await sleep(this.deps.settleMs ?? 10_000, signal);
           await this.waitForBootOrExit(adb, proc, avd, signal);
-          await adb.emu(['avd', 'snapshot', 'save', CLEAN_SNAPSHOT]);
+          // Stopping mid-save leaves no marker: the snapshot is made again next time.
+          await adb.withSignal(signal).emu(['avd', 'snapshot', 'save', CLEAN_SNAPSHOT]);
+          throwIfAborted(signal);
           await writeFile(marker, `${new Date().toISOString()}\n`);
         } finally {
-          const device = { serial, port, proc, pid: proc?.pid };
+          const device = { serial, port, proc, group: proc?.group };
           if (proc && !(await this.stopEmulator(device))) await this.pool.unlock(portKey(port));
           else await this.pool.forget(portKey(port));
         }
@@ -389,12 +418,21 @@ export class ManagedDeviceProvider implements DeviceProvider {
     );
   }
 
-  private async createAvd(avd: string, image: { pkg: string; model: string }): Promise<void> {
+  private async createAvd(
+    avd: string,
+    image: { pkg: string; model: string },
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
     const res = await this.runner.run(
       this.sdk.avdmanager,
       ['create', 'avd', '--name', avd, '--package', image.pkg, '--device', image.model, '--force'],
-      // avdmanager asks whether to create a custom hardware profile.
-      { input: 'no\n', env: { ...this.env, ANDROID_AVD_HOME: this.avdHome }, timeoutMs: 120_000 },
+      {
+        // avdmanager asks whether to create a custom hardware profile.
+        input: 'no\n',
+        env: { ...this.env, ANDROID_AVD_HOME: this.avdHome },
+        timeoutMs: 120_000,
+        ...(signal ? { signal } : {}),
+      },
     );
     if (res.exitCode !== 0) {
       throw androidError(
@@ -418,17 +456,26 @@ export class ManagedDeviceProvider implements DeviceProvider {
     slot: number,
     signal: AbortSignal | undefined,
   ): Promise<ManagedDevice> {
-    const port = await this.claimPort(slot);
+    const port = await this.claimPort(slot, signal);
     const serial = `emulator-${port}`;
     let proc: SpawnedProcess;
     try {
       throwIfAborted(signal);
-      proc = this.spawnEmulator(avd, port, READ_ONLY_BOOT, this.pool.keepsDevices);
+      // Dies with this worker (however it dies) until the registry knows it: from then on,
+      // whoever finds its record stops it, so it may outlive the worker to stay warm.
+      proc = this.spawnEmulator(avd, port, READ_ONLY_BOOT);
     } catch (err) {
       await this.pool.unlock(portKey(port));
       throw err;
     }
-    const device: ManagedDevice = { key: portKey(port), avd, serial, port, proc, pid: proc.pid };
+    const device: ManagedDevice = {
+      key: portKey(port),
+      avd,
+      serial,
+      port,
+      proc,
+      group: proc.group,
+    };
     this.devices.push(device);
     try {
       await this.pool.register({
@@ -436,11 +483,12 @@ export class ManagedDeviceProvider implements DeviceProvider {
         address: serial,
         profile,
         stop: this.stopCommand(serial),
-        ...(proc.pid ? { pid: proc.pid } : {}),
+        ...(proc.group ? { process: proc.group } : {}),
         // Read-only boots from the clean snapshot: nothing done to it survives a stop.
         resetsOnStop: true,
         meta: { avd, port },
       });
+      if (this.pool.keepsDevices) proc.keep();
       await this.waitForBootOrExit(this.adb(serial), proc, avd, signal);
       await this.pool.markReady(device.key);
     } catch (err) {
@@ -461,8 +509,11 @@ export class ManagedDeviceProvider implements DeviceProvider {
     };
   }
 
-  private async runningEmulators(): Promise<string[]> {
-    const res = await this.runner.run(this.sdk.adb, ['devices'], { env: this.env });
+  private async runningEmulators(signal?: AbortSignal): Promise<string[]> {
+    const res = await this.runner.run(this.sdk.adb, ['devices'], {
+      env: this.env,
+      ...(signal ? { signal } : {}),
+    });
     return res.stdout
       .split('\n')
       .map((l) => l.trim().split(/\s+/))
@@ -474,10 +525,10 @@ export class ManagedDeviceProvider implements DeviceProvider {
    * Leases a free console port pair (console and adb), searching from `basePort + 2 * slot`.
    * The port's lock keeps parallel workers and other checkouts off it while this one boots.
    */
-  private async claimPort(slot: number): Promise<number> {
+  private async claimPort(slot: number, signal: AbortSignal | undefined): Promise<number> {
     const base = this.options.basePort ?? 5554;
     const taken = new Set([
-      ...(await this.runningEmulators()),
+      ...(await this.runningEmulators(signal)),
       ...this.devices.map((d) => d.serial),
     ]);
     const isFree = this.deps.isPortFree ?? isPortFree;
@@ -499,15 +550,10 @@ export class ManagedDeviceProvider implements DeviceProvider {
 
   /**
    * Starts an emulator with its output in a log file (never piped through this process), in
-   * its own process group with its qemu. `keep` lets it outlive the worker to stay warm;
-   * otherwise it dies with the worker, however the worker dies.
+   * its own process group with its qemu. It dies with the worker, however the worker dies,
+   * until `keep()` lets it outlive the worker to stay warm.
    */
-  private spawnEmulator(
-    avd: string,
-    port: number,
-    extra: readonly string[],
-    keep: boolean,
-  ): SpawnedProcess {
+  private spawnEmulator(avd: string, port: number, extra: readonly string[]): SpawnedProcess {
     const args = [
       '-avd',
       avd,
@@ -522,7 +568,6 @@ export class ManagedDeviceProvider implements DeviceProvider {
     this.deps.log?.(`android-tv: starting emulator ${avd} on port ${port}`);
     return this.runner.spawn(this.sdk.emulator, args, {
       env: { ...this.env, ANDROID_AVD_HOME: this.avdHome },
-      keep,
       logFile: join(this.avdHome, `${avd}.avd`, `toets-emulator-${port}.log`),
     });
   }

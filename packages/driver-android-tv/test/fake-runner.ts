@@ -17,9 +17,14 @@ export interface RecordedCall {
 export class FakeProcess implements SpawnedProcess {
   /** Far above any real pid, so code that signals it can never hit a real process. */
   readonly pid = 2_147_483_000;
+  readonly group = { pid: 2_147_483_000, startedAt: Date.now() };
+  /** Set once `keep()` made it outlive the worker. */
+  kept = false;
   readonly signals: NodeJS.Signals[] = [];
   readonly exited: Promise<number | null>;
   private resolveExit!: (code: number | null) => void;
+  /** Exited: like the real one, it is never signalled again. */
+  private done = false;
 
   constructor(
     readonly call: RecordedCall,
@@ -27,6 +32,7 @@ export class FakeProcess implements SpawnedProcess {
     private readonly exitOnSignal = true,
   ) {
     this.exited = new Promise((r) => (this.resolveExit = r));
+    void this.exited.then(() => (this.done = true));
   }
 
   exit(code: number | null = 0): void {
@@ -38,13 +44,19 @@ export class FakeProcess implements SpawnedProcess {
     (this.call.opts as SpawnOptions | undefined)?.onLine?.(line, stream);
   }
 
+  keep(): void {
+    this.kept = true;
+  }
+
   kill(signal: NodeJS.Signals = 'SIGTERM'): void {
+    if (this.done) return;
     this.signals.push(signal);
     if (this.exitOnSignal) this.resolveExit(null);
   }
 
   /** Like the real one: `signal`, then `SIGKILL`, which always ends it. */
   async stop(opts: { signal?: NodeJS.Signals; graceMs?: number } = {}): Promise<boolean> {
+    if (this.done) return true;
     this.kill(opts.signal ?? 'SIGTERM');
     const exited = await Promise.race([
       this.exited.then(() => true),

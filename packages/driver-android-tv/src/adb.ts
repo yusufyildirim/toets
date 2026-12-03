@@ -28,11 +28,29 @@ export class Adb {
     readonly adbPath: string,
     readonly serial: string,
     readonly env: NodeJS.ProcessEnv = process.env,
+    /** Aborts every command of this `Adb` (see {@link withSignal}). */
+    readonly signal?: AbortSignal,
   ) {}
+
+  /**
+   * The same device, with every command aborted (killed, rejecting with the abort reason) when
+   * `signal` aborts: for a start that a stopped run must end at once.
+   */
+  withSignal(signal: AbortSignal | undefined): Adb {
+    if (!signal) return this;
+    const both = this.signal ? AbortSignal.any([this.signal, signal]) : signal;
+    return new Adb(this.runner, this.adbPath, this.serial, this.env, both);
+  }
 
   /** Runs `adb -s <serial> ...args` and returns the raw result. */
   run(args: readonly string[], opts: Omit<RunOptions, 'env'> = {}): Promise<CommandResult> {
-    return this.runner.run(this.adbPath, ['-s', this.serial, ...args], { ...opts, env: this.env });
+    const signals = [this.signal, opts.signal].filter((s): s is AbortSignal => s !== undefined);
+    const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
+    return this.runner.run(this.adbPath, ['-s', this.serial, ...args], {
+      ...opts,
+      env: this.env,
+      ...(signal ? { signal } : {}),
+    });
   }
 
   /** Runs `adb -s <serial> ...args`, throws on a non-zero exit, returns stdout. */
@@ -73,7 +91,8 @@ export class Adb {
    * Waits until the device is online, Android finished booting, and system_server is live.
    * Rejects with the abort reason as soon as `signal` aborts.
    */
-  async waitForBoot(timeoutMs: number, pollMs = 1000, signal?: AbortSignal): Promise<void> {
+  async waitForBoot(timeoutMs: number, pollMs = 1000, abort?: AbortSignal): Promise<void> {
+    const signal = abort ?? this.signal;
     const deadline = Date.now() + timeoutMs;
     let last = 'offline';
     const probe = (args: readonly string[]) =>

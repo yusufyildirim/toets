@@ -1,6 +1,7 @@
 // A process that starts children, holds a device lock, a `command` lease and a device session
 // through the built core, reports what it started, then waits to be killed. Used by
 // process.test.ts to check what the process reaper cleans up after a hard kill.
+import { execFileSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
@@ -40,9 +41,9 @@ await pool.register({
   profile: 'p',
   stop: {
     command: '/bin/sh',
-    args: ['-c', `kill ${device.pid}; touch ${join(dir, 'device-stopped')}`],
+    args: ['-c', `kill -TERM -- -${device.pid}; touch ${join(dir, 'device-stopped')}`],
   },
-  pid: device.pid,
+  process: device.group,
   meta: {},
 });
 await pool.markReady('android-tv:fake-1');
@@ -62,9 +63,9 @@ await sessionPool.register({
   profile: 'p',
   stop: {
     command: '/bin/sh',
-    args: ['-c', `kill ${warm.pid}; touch ${join(dir, 'warm-stopped')}`],
+    args: ['-c', `kill -TERM -- -${warm.pid}; touch ${join(dir, 'warm-stopped')}`],
   },
-  pid: warm.pid,
+  process: warm.group,
   meta: {},
 });
 await sessionPool.markReady('tvos:warm-1');
@@ -77,8 +78,18 @@ const provider = createCommandDeviceProvider({
 });
 await provider.acquire({ platform: 'android-tv' }, { workerIndex: 0, parallelIndex: 0 });
 
+// The process reaper this process started (a child of its own, detached).
+const reaper = Number(
+  execFileSync('pgrep', ['-P', String(process.pid), '-f', 'reaper-main'], { encoding: 'utf8' }),
+);
 writeFileSync(
   join(dir, 'owner.json'),
-  JSON.stringify({ tree: tree.pid, device: device.pid, warm: warm.pid, session: session.id }),
+  JSON.stringify({
+    tree: tree.pid,
+    device: device.pid,
+    warm: warm.pid,
+    session: session.id,
+    reaper,
+  }),
 );
 setInterval(() => {}, 1000);

@@ -16,6 +16,8 @@ export interface WorkerContext {
   readonly log: (message: string) => void;
   /** Aborts the start (the run was stopped): what already started is stopped again. */
   readonly signal?: AbortSignal;
+  /** How long stopping what a failed or aborted start brought up may take. */
+  readonly stopTimeoutMs?: number;
 }
 
 /**

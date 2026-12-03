@@ -149,9 +149,8 @@ describe('ManagedDeviceProvider', () => {
   it('stops released emulators under never and boots a fresh one for the next worker', async () => {
     const t = setup();
     const lease = await t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
-    expect(t.runner.calls.filter((c) => c.kind === 'spawn').at(-1)!.opts).toMatchObject({
-      keep: false,
-    });
+    // Dies with the worker: never kept.
+    expect(t.runner.processes.at(-1)!.kept).toBe(false);
     await lease.release();
     await lease.release();
     expect(t.runner.lines('run').filter((l) => l.endsWith('emu kill'))).toHaveLength(2);
@@ -173,8 +172,8 @@ describe('ManagedDeviceProvider', () => {
     const t = setup({}, { reuse: 'session' });
     const first = await t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
     const boot = t.runner.calls.filter((c) => c.kind === 'spawn').at(-1)!;
-    // Kept, output in a file: it outlives the worker.
-    expect(boot.opts).toMatchObject({ keep: true });
+    // Kept once registered, output in a file: it outlives the worker.
+    expect(t.runner.processes.at(-1)!.kept).toBe(true);
     expect((boot.opts as { logFile?: string }).logFile).toContain('toets-emulator-5554.log');
     t.running.push(first.address);
     t.runner.on('emu avd name', `${AVD}\nOK\n`);
@@ -471,6 +470,42 @@ describe('ManagedDeviceProvider', () => {
     expect(t.runner.lines('run').some((l) => l.includes('snapshot save'))).toBe(false);
     expect(existsSync(join(t.avdHome, `${AVD}.avd`, CLEAN_SNAPSHOT_MARKER))).toBe(false);
     expect(await t.pool().list()).toEqual([]);
+  });
+
+  it('kills an emulator at once when `emu kill` fails (a boot stopped before adb saw it)', async () => {
+    const t = setup();
+    readyAvd(t.avdHome);
+    t.runner.on('getprop sys.boot_completed', '0\n');
+    t.runner.on('emu kill', { exitCode: 1, stderr: "error: device 'emulator-5554' not found" });
+    const abort = new AbortController();
+    const pending = t.provider.acquire(spec, {
+      workerIndex: 0,
+      parallelIndex: 0,
+      signal: abort.signal,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const started = Date.now();
+    abort.abort();
+    await expect(pending).rejects.toMatchObject({ code: 'RUN_STOPPED' });
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(t.runner.processes[0]!.signals).toEqual(['SIGKILL']);
+    expect(await t.pool().list()).toEqual([]);
+  });
+
+  it('keeps a booting emulator tied to the worker until it is registered, then lets it outlive it', async () => {
+    const t = setup({}, { reuse: 'session' });
+    readyAvd(t.avdHome);
+    let keptBeforeRegistered: boolean | undefined;
+    t.runner.on('get-state', () => {
+      keptBeforeRegistered ??= t.runner.processes[0]!.kept;
+      return 'device\n';
+    });
+    await t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
+    expect(keptBeforeRegistered).toBe(true);
+    expect((await t.pool().list())[0]).toMatchObject({
+      process: t.runner.processes[0]!.group,
+      ready: true,
+    });
   });
 
   it('reports avdmanager failures', async () => {

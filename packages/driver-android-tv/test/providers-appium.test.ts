@@ -67,7 +67,11 @@ describe('Appium server', () => {
     await new Promise<void>((r) => status.listen(port, '127.0.0.1', r));
     const runner = new FakeRunner();
     try {
-      const server = await startAppiumServer({ runner, env: { ANDROID_HOME: '/sdk' }, port });
+      const starting = startAppiumServer({ runner, env: { ANDROID_HOME: '/sdk' }, port });
+      // Only the server's own line proves it owns the port.
+      await new Promise((r) => setTimeout(r, 20));
+      runner.processes[0]!.emit(`REST http interface listener started on http://127.0.0.1:${port}`);
+      const server = await starting;
       expect(server).toMatchObject({ hostname: '127.0.0.1', port });
       const call = runner.calls[0]!;
       expect(call.file).toBe(process.execPath);
@@ -78,6 +82,8 @@ describe('Appium server', () => {
         '127.0.0.1',
         '--port',
         String(port),
+        '--base-path',
+        '/',
         '--log-no-colors',
         '--log-timestamp',
       ]);

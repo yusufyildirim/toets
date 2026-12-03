@@ -1,5 +1,5 @@
 import { rm, stat } from 'node:fs/promises';
-import { abortError, withTimeout } from '@toets/core';
+import { boundedStep } from '@toets/core';
 import type { SpawnedProcess } from './command.js';
 import { DOCS, TvosErrorCode, tvosError } from './errors.js';
 import type { Simctl } from './simctl.js';
@@ -87,25 +87,22 @@ export class ScreenRecorder {
     this.child = undefined;
     this.path = undefined;
     const { signal } = opts;
-    const aborted = new Promise<'aborted'>((resolve) => {
-      if (signal?.aborted) resolve('aborted');
-      signal?.addEventListener('abort', () => resolve('aborted'), { once: true });
-    });
-    child.kill('SIGINT');
-    const finalized = await withTimeout(
-      Promise.race([child.exited.then(() => 'done' as const), aborted]),
-      FINALIZE_MS,
-      'timeout' as const,
-    );
-    if (finalized !== 'done') {
+    try {
+      // Nothing is finalized once the budget is spent: SIGKILL right away.
+      if (!signal?.aborted) child.kill('SIGINT');
+      await boundedStep('finalizing the recording', async () => void (await child.exited), {
+        timeoutMs: FINALIZE_MS,
+        signal,
+      });
+    } catch (cause) {
       await child.stop({ signal: 'SIGKILL' });
       await rm(path, { force: true });
       throw tvosError(
         TvosErrorCode.RECORDING_FAILED,
-        finalized === 'aborted'
-          ? `The recording was discarded: ${abortError(signal).message}`
+        signal?.aborted
+          ? `The recording was discarded: ${(cause as Error).message}`
           : `The recording at ${path} was not finalized within ${FINALIZE_MS}ms and was discarded.`,
-        { hint: 'The simulator did not answer in time.', docs: DOCS.capabilities },
+        { hint: 'The simulator did not answer in time.', docs: DOCS.capabilities, cause },
       );
     }
     const size = await stat(path).then(

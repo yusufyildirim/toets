@@ -35,16 +35,34 @@ export interface SimRuntime {
 
 /** How long `simctl shutdown` may take before it is killed (a wedged simulator). */
 export const SHUTDOWN_TIMEOUT_MS = 15_000;
+/**
+ * Time limit of a `simctl` call that sets none: a wedged CoreSimulatorService never answers,
+ * and nothing may wait on it forever.
+ */
+export const SIMCTL_TIMEOUT_MS = 120_000;
 
 /**
  * Thin, typed wrapper over `xcrun simctl`. `deviceSet` targets a custom CoreSimulator device
- * set (`simctl --set <path>`) such as one owned by a lease broker.
+ * set (`simctl --set <path>`) such as one owned by a lease broker. Every call is bounded
+ * ({@link SIMCTL_TIMEOUT_MS} unless it sets its own limit).
  */
 export class Simctl {
   constructor(
     readonly deviceSet: string | undefined = undefined,
     private readonly runner: CommandRunner = defaultRunner,
+    /** Aborts every call of this `Simctl` (see {@link withSignal}). */
+    readonly signal?: AbortSignal,
   ) {}
+
+  /**
+   * The same device set, with every call aborted (killed, rejecting with the abort reason)
+   * when `signal` aborts: for a start that a stopped run must end at once.
+   */
+  withSignal(signal: AbortSignal | undefined): Simctl {
+    if (!signal) return this;
+    const both = this.signal ? AbortSignal.any([this.signal, signal]) : signal;
+    return new Simctl(this.deviceSet, this.runner, both);
+  }
 
   /** Full argument list for `xcrun`, including the device set. */
   args(subcommand: readonly string[]): string[] {
@@ -136,12 +154,14 @@ export class Simctl {
   /** Runs `simctl <subcommand>` and returns the raw result; a non-zero exit is not thrown. */
   run(
     subcommand: readonly string[],
-    timeoutMs?: number,
+    timeoutMs = SIMCTL_TIMEOUT_MS,
     signal?: AbortSignal,
   ): Promise<CommandResult> {
+    const signals = [this.signal, signal].filter((s): s is AbortSignal => s !== undefined);
+    const both = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
     return this.runner.run('xcrun', this.args(subcommand), {
-      ...(timeoutMs === undefined ? {} : { timeoutMs }),
-      ...(signal ? { signal } : {}),
+      timeoutMs,
+      ...(both ? { signal: both } : {}),
     });
   }
 
@@ -160,10 +180,7 @@ export class Simctl {
     bundleId: string,
     kind: 'app' | 'data',
   ): Promise<string | null> {
-    const res = await this.runner.run(
-      'xcrun',
-      this.args(['get_app_container', udid, bundleId, kind]),
-    );
+    const res = await this.run(['get_app_container', udid, bundleId, kind]);
     return res.exitCode === 0 ? res.stdout.trim() || null : null;
   }
 

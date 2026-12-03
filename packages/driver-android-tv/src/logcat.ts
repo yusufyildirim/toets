@@ -105,12 +105,12 @@ export class LogcatCollector {
     return out;
   }
 
-  /** Stops streaming, in about a second at most. */
-  async stop(): Promise<void> {
+  /** Stops streaming, in about a second at most, or at once (`SIGKILL`) when `signal` is aborted. */
+  async stop(signal?: AbortSignal): Promise<void> {
     const proc = this.proc;
     this.proc = undefined;
     if (!proc) return;
-    await proc.stop({ graceMs: 1_000 });
+    await proc.stop(signal?.aborted ? { signal: 'SIGKILL' } : { graceMs: 1_000 });
   }
 
   /** Visible for tests. */

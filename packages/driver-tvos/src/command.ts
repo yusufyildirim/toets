@@ -60,6 +60,21 @@ export const defaultRunner: CommandRunner = {
   },
 };
 
+/**
+ * `runner` with `signal` added to every call it makes (runs and spawns), so a start that is
+ * stopped ends the host tools it runs at once.
+ */
+export function withSignal(runner: CommandRunner, signal: AbortSignal | undefined): CommandRunner {
+  if (!signal) return runner;
+  const both = (own: AbortSignal | undefined) => (own ? AbortSignal.any([own, signal]) : signal);
+  return {
+    run: (command, args, opts = {}) =>
+      runner.run(command, args, { ...opts, signal: both(opts.signal) }),
+    spawn: (command, args, opts = {}) =>
+      runner.spawn(command, args, { ...opts, signal: both(opts.signal) }),
+  };
+}
+
 /** Last `lines` lines of a command's output, for error messages. */
 export function tail(text: string, lines = 20): string {
   return text.trimEnd().split('\n').slice(-lines).join('\n');

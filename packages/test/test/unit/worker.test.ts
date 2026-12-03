@@ -10,7 +10,7 @@ import {
   type ToetsProjectConfig,
   type PlatformProjectOptions,
 } from '../../src/config.js';
-import { acquireWorker, workerStopBudget } from '../../src/fixtures.js';
+import { acquireWorker, failureDumpBudget, workerStopBudget } from '../../src/fixtures.js';
 import { ToetsWorker } from '../../src/worker.js';
 import { registry } from '../e2e/fake-app.js';
 
@@ -141,6 +141,15 @@ describe('ToetsWorker', () => {
     await expect(ToetsWorker.start(config, ctx())).rejects.toThrow('port in use');
     expect(registry.driver?.stopped).toBe(true);
     expect(registry.mock?.closed).toBe(true);
+  });
+});
+
+describe('failureDumpBudget', () => {
+  it('bounds the dump of a timed-out test by its timeout, and only that one', () => {
+    expect(failureDumpBudget({ status: 'failed', timeout: 30_000 })).toBe(Infinity);
+    expect(failureDumpBudget({ status: 'timedOut', timeout: 0 })).toBe(10_000);
+    expect(failureDumpBudget({ status: 'timedOut', timeout: 60_000 })).toBe(10_000);
+    expect(failureDumpBudget({ status: 'timedOut', timeout: 8_000 })).toBe(2_000);
   });
 });
 

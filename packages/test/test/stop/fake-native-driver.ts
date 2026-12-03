@@ -4,6 +4,7 @@
  * forever. `TOETS_STOP_PHASE=start` hangs the start; otherwise the start finishes and the
  * test hangs. Every pid it starts (and its worker's) lands in `TOETS_STOP_DIR/pids`.
  */
+import { execFileSync } from 'node:child_process';
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -11,6 +12,7 @@ import {
   spawnProcess,
   type DriverModule,
   type DriverStartOptions,
+  type DriverStopOptions,
   type SpawnedProcess,
 } from '@toets/core';
 import { FakeTvApp, TVOS_CAPABILITIES } from '../e2e/fake-app.js';
@@ -29,6 +31,12 @@ class StopDriver extends FakeTvApp {
       ...(opts.signal ? { signal: opts.signal } : {}),
     });
     appendFileSync(join(dir, 'pids'), `${this.server.pid}\n`);
+    // The worker's process reaper (started by the lease and the server): the test waits for it
+    // to exit before counting releases, so a late second one would be seen.
+    const reaper = execFileSync('pgrep', ['-P', String(process.pid), '-f', 'reaper-main'], {
+      encoding: 'utf8',
+    }).trim();
+    writeFileSync(join(dir, 'reaper-pid'), reaper);
     const deadline = Date.now() + 5_000;
     while (Date.now() < deadline) {
       try {
@@ -53,8 +61,8 @@ class StopDriver extends FakeTvApp {
     await super.start();
   }
 
-  override async stop(): Promise<void> {
-    await this.server?.stop({ graceMs: 1_000 });
+  override async stop(opts: DriverStopOptions = {}): Promise<void> {
+    await this.server?.stop(opts.signal?.aborted ? { signal: 'SIGKILL' } : { graceMs: 1_000 });
     await super.stop();
   }
 }

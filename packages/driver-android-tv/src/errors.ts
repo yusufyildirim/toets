@@ -11,6 +11,7 @@ export type AndroidTvErrorCode =
   | 'ANDROID_APP_CONFIG'
   | 'ANDROID_APP_NOT_INSTALLED'
   | 'ANDROID_LAUNCH_FAILED'
+  /** The local Appium server exited or did not answer `/status` within `startTimeoutMs`. */
   | 'ANDROID_APPIUM_START_FAILED'
   | 'ANDROID_SESSION_FAILED'
   | 'ANDROID_NOT_STARTED'

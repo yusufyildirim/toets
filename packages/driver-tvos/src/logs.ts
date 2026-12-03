@@ -57,11 +57,11 @@ export class AppLogStream {
     });
   }
 
-  /** Stops the stream: `SIGTERM`, then `SIGKILL` after 1 s. */
-  async stop(): Promise<void> {
+  /** Stops the stream: `SIGTERM`, then `SIGKILL` after 1 s, or at once when `signal` is aborted. */
+  async stop(signal?: AbortSignal): Promise<void> {
     const child = this.child;
     this.child = undefined;
-    await child?.stop({ graceMs: 1_000 });
+    await child?.stop(signal?.aborted ? { signal: 'SIGKILL' } : { graceMs: 1_000 });
   }
 
   drain(): LogEntry[] {

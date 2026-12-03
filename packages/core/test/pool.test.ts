@@ -14,8 +14,9 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import { endSessionDevice, releaseOrphanedLock } from '../src/pool/pool.js';
+import { processReaper, type ReaperTask } from '../src/process/reaper.js';
 import {
   DeviceJournal,
   DevicePool,
@@ -33,10 +34,14 @@ import {
 } from '../src/index.js';
 
 let stateDir: string;
+/** What this process handed to its process reaper: recorded, never queued for real. */
+let reaped: MockInstance<(task: ReaperTask) => { done(): void }>;
 beforeEach(async () => {
   stateDir = await mkdtemp(join(tmpdir(), 'toets-pool-'));
+  reaped = vi.spyOn(processReaper(), 'track').mockReturnValue({ done() {} });
 });
 afterEach(async () => {
+  reaped.mockRestore();
   await rm(stateDir, { recursive: true, force: true });
 });
 
@@ -402,7 +407,9 @@ describe('device sessions', () => {
   it('keeps devices it could not stop for the next session', async () => {
     const s = await startDeviceSession({ stateDir });
     await warm(pool('session', s.id), 5554);
-    await warm(pool('session', s.id), 5556, { pid: await deadPid() });
+    await warm(pool('session', s.id), 5556, {
+      process: { pid: await deadPid(), startedAt: Date.now() },
+    });
     const logs: string[] = [];
     await endDeviceSession(s.id, {
       stateDir,
@@ -428,6 +435,43 @@ describe('device sessions', () => {
     // The orphan is stopped by this process's reaper once it exits, never on the session's clock.
     expect(hung).toBe(false);
     expect(existsSync(join(stateDir, 'sessions', `${web.id}.json`))).toBe(false);
+    const handed = reaped.mock.calls.map(([task]) => task);
+    const key = 'android-tv:emulator-5554';
+    expect(handed).toContainEqual({ kind: 'end-session-device', stateDir, id: web.id, key });
+    // What the reaper does with it: the orphan is stopped and forgotten.
+    const { stopped, runStop: stop } = recorder();
+    await endSessionDevice(stateDir, web.id, key, stop, () => {});
+    expect(stopped).toEqual(['emulator-5554']);
+    expect(await pool('never', null).list()).toEqual([]);
+  });
+
+  it('never signals a recorded device process whose pid now belongs to another process', async () => {
+    const s = await startDeviceSession({ stateDir });
+    // A live process with the recorded pid, started long after the device was: pid reuse.
+    const other = spawn('/bin/sh', ['-c', 'sleep 30'], { stdio: 'ignore', detached: true });
+    try {
+      await warm(pool('session', s.id), 5554, {
+        process: { pid: other.pid!, startedAt: Date.now() - 3_600_000 },
+      });
+      await endDeviceSession(s.id, { stateDir, runStop: async () => false });
+      // Not ours: never signalled, and the device it named is gone, so it is forgotten.
+      expect(other.exitCode).toBeNull();
+      expect(other.signalCode).toBeNull();
+      expect(await pool('never', null).list()).toEqual([]);
+    } finally {
+      other.kill('SIGKILL');
+    }
+  });
+
+  it('kills a recorded device process group when its stop command fails', async () => {
+    const s = await startDeviceSession({ stateDir });
+    const host = spawn('/bin/sh', ['-c', 'sleep 30'], { stdio: 'ignore', detached: true });
+    const startedAt = Date.now();
+    const exited = new Promise((r) => host.once('exit', (_code, signal) => r(signal)));
+    await warm(pool('session', s.id), 5554, { process: { pid: host.pid!, startedAt } });
+    await endDeviceSession(s.id, { stateDir, runStop: async () => false });
+    expect(await exited).toBe('SIGKILL');
+    expect(await pool('never', null).list()).toEqual([]);
   });
 
   it('releases the lock of a dead worker as its policy says (the process reaper)', async () => {

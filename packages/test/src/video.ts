@@ -113,15 +113,28 @@ async function move(from: string, to: string): Promise<void> {
 export interface VideoRecording {
   /**
    * Keeps the recording (attached as `video`) or discards it, by the mode. One that is not kept
-   * is discarded without being saved. Saving a stopped (`interrupted`) test's video is bounded
-   * by {@link INTERRUPTED_SAVE_MS}: past that it is discarded with a warning, so stopping a run
-   * stays fast.
+   * is discarded without being saved. Saving the video of a stopped (`interrupted`) or
+   * timed-out test is bounded by {@link videoSaveBudget}: past that it is discarded with a
+   * warning, so stopping a run stays fast.
    */
   finish(testInfo: TestInfo): Promise<void>;
 }
 
-/** How long saving the video of a stopped test may take before it is discarded. */
-export const INTERRUPTED_SAVE_MS = 8_000;
+/** Longest time saving the video of a stopped or timed-out test may take. */
+export const STOPPED_SAVE_MS = 8_000;
+
+/**
+ * How long saving the video may take before it is discarded: `undefined` (no limit of its own)
+ * for a test that finished, else {@link STOPPED_SAVE_MS}, or a quarter of the test's timeout
+ * when that is shorter, so a short `timeout` also bounds the teardown that follows it.
+ */
+export function videoSaveBudget(
+  testInfo: Pick<TestInfo, 'status' | 'timeout'>,
+): number | undefined {
+  if (testInfo.status !== 'interrupted' && testInfo.status !== 'timedOut') return undefined;
+  if (!(testInfo.timeout > 0)) return STOPPED_SAVE_MS;
+  return Math.max(500, Math.min(STOPPED_SAVE_MS, Math.round(testInfo.timeout / 4)));
+}
 
 type Recorder = Pick<Driver, 'startRecording' | 'stopRecording' | 'discardRecording'>;
 
@@ -158,9 +171,8 @@ export async function startVideo(
       }
       let path: string;
       try {
-        path = await stop(
-          info.status === 'interrupted' ? { signal: AbortSignal.timeout(INTERRUPTED_SAVE_MS) } : {},
-        );
+        const budget = videoSaveBudget(info);
+        path = await stop(budget === undefined ? {} : { signal: AbortSignal.timeout(budget) });
       } catch (error) {
         warn(`video: the recording could not be stopped: ${message(error)}`);
         return;

@@ -1,7 +1,9 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { closeSync, createWriteStream, openSync, type WriteStream } from 'node:fs';
+import { closeSync, createWriteStream, mkdirSync, openSync, type WriteStream } from 'node:fs';
+import { dirname } from 'node:path';
 import type { Readable } from 'node:stream';
 import { abortError } from './abort.js';
+import type { ProcessGroupRef } from './groups.js';
 import { processReaper, type ReaperHandle } from './reaper.js';
 
 /**
@@ -15,37 +17,20 @@ import { processReaper, type ReaperHandle } from './reaper.js';
  *   outlive their owner.
  * - Waits are bounded and abortable, and no timer outlives what it waits for.
  *
- * Shared host daemons are never signalled: they leave the group of the command that started
- * them (the adb server calls `setsid`; CoreSimulatorService belongs to launchd), and a group
- * is only signalled while its leader is still ours.
+ * Only processes that are provably ours are ever signalled. A child is signalled (with its
+ * group) only while Node has not reaped it: until then its pid, and so its group, can not be
+ * anyone else's. Once it exited it is never signalled again, nor is anything outlived by it
+ * signalled by pid alone: whoever stops a group toets no longer supervises (a warm device,
+ * the process reaper) checks it against the process table first (`stopProcessGroups`). Shared
+ * host daemons leave the group of the command that started them (the adb server calls
+ * `setsid`; CoreSimulatorService belongs to launchd), so they are never signalled either.
  */
 
 const isWindows = process.platform === 'win32';
 /** How long output may keep flowing after a process exited (a grandchild holding the pipe). */
 const OUTPUT_GRACE_MS = 1_000;
-
-/**
- * Signals a process group led by `pid` (what {@link spawnProcess} starts), else the process
- * alone. Resolves whether a signal was sent. Never throws.
- */
-export function signalProcessGroup(pid: number | undefined, signal: NodeJS.Signals): boolean {
-  if (pid === undefined || !Number.isInteger(pid) || pid <= 0) return false;
-  if (!isWindows) {
-    try {
-      process.kill(-pid, signal);
-      return true;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'EPERM') return false;
-      // ESRCH: not a group leader; signal the process.
-    }
-  }
-  try {
-    process.kill(pid, signal);
-    return true;
-  } catch {
-    return false;
-  }
-}
+/** How long a process gets to exit after `SIGKILL`. */
+const KILL_WAIT_MS = 2_000;
 
 export interface SpawnProcessOptions {
   readonly env?: NodeJS.ProcessEnv;
@@ -61,6 +46,8 @@ export interface SpawnProcessOptions {
   /**
    * The process outlives this one: it is not stopped on exit nor by the process reaper (a warm
    * device). Its output must go to `logFile` or nowhere: a pipe would die with this process.
+   * To keep a process only once it is known to others (a device in the registry), start it
+   * without `keep` and call {@link SpawnedProcess.keep} then.
    */
   readonly keep?: boolean;
   /** Stops the process (with its group) when aborted. */
@@ -71,6 +58,11 @@ export interface SpawnProcessOptions {
 export interface SpawnedProcess {
   readonly pid: number | undefined;
   /**
+   * The process group it leads, for whoever stops it once this process no longer supervises
+   * it (`stopProcessGroups`). `undefined` when it could not start.
+   */
+  readonly group: ProcessGroupRef | undefined;
+  /**
    * Resolves with the exit code (`null` when killed by a signal, `-1` when it could not
    * start). Never rejects.
    */
@@ -79,10 +71,17 @@ export interface SpawnedProcess {
   kill(signal?: NodeJS.Signals): void;
   /**
    * Stops the process group: `signal` (default `SIGTERM`), then `SIGKILL` after `graceMs`
-   * (default 3000). Resolves whether the process exited, at most about `graceMs` + 2 s later.
-   * Never rejects; safe to call again.
+   * (default 3000). Resolves whether the process exited, at most about `graceMs` + 2 s later
+   * (2 s for `SIGKILL`). Never rejects. Calls do not wait for each other: a `SIGKILL` stop
+   * escalates one still waiting on `SIGTERM`.
    */
   stop(opts?: { readonly signal?: NodeJS.Signals; readonly graceMs?: number }): Promise<boolean>;
+  /**
+   * Lets the process outlive this one from now on, as `keep` would have: it is no longer
+   * stopped on exit nor by the process reaper. For a device once it is in the registry, which
+   * stops it from then on. Throws for a process whose output is piped (`onLine`).
+   */
+  keep(): void;
 }
 
 /** Starts a long-running process in its own process group (see the module docs). */
@@ -97,6 +96,7 @@ export function spawnProcess(
   }
   let child: ChildProcess;
   let log: WriteStream | undefined;
+  if (opts.logFile) mkdirSync(dirname(opts.logFile), { recursive: true });
   if (opts.logFile && !piped) {
     const fd = openSync(opts.logFile, 'w');
     try {
@@ -112,6 +112,8 @@ export function spawnProcess(
     }
   } else {
     log = opts.logFile ? createWriteStream(opts.logFile, { flags: 'a' }) : undefined;
+    // A log that can not be written (a full disk) never takes the process down.
+    log?.on('error', () => {});
     child = spawn(command, [...args], {
       env: opts.env ?? process.env,
       cwd: opts.cwd,
@@ -126,7 +128,7 @@ export function spawnProcess(
       }
     }
   }
-  return supervise(child, { keep: opts.keep === true, signal: opts.signal, log });
+  return supervise(child, { keep: opts.keep === true, piped, signal: opts.signal, log });
 }
 
 /** Feeds `onLine` with every line of `source`. */
@@ -153,29 +155,45 @@ function supervise(
   child: ChildProcess,
   opts: {
     readonly keep: boolean;
+    readonly piped: boolean;
     readonly signal: AbortSignal | undefined;
     readonly log?: WriteStream | undefined;
   },
 ): SpawnedProcess {
   const pid = child.pid;
-  let done = false;
-  const alive = () => !done && child.exitCode === null && child.signalCode === null;
-  const tracked = opts.keep || pid === undefined ? undefined : track(pid);
+  const group = pid === undefined ? undefined : { pid, startedAt: Date.now() };
+  // Not reaped yet: its pid (and group) is still ours. Node sets these as it reaps it.
+  const unreaped = () => pid !== undefined && child.exitCode === null && child.signalCode === null;
+  const signalGroup = (signal: NodeJS.Signals): void => {
+    if (!unreaped()) return;
+    try {
+      if (isWindows) child.kill(signal);
+      else process.kill(-pid!, signal);
+    } catch {
+      // Exited meanwhile.
+    }
+  };
+  let tracked = opts.keep || !group ? undefined : track(group, signalGroup);
   if (opts.keep) child.unref();
+  const untrack = () => {
+    tracked?.done();
+    tracked = undefined;
+  };
 
   const exited = new Promise<number | null>((resolve) => {
     let settled = false;
     const finish = (code: number | null) => {
       if (settled) return;
       settled = true;
-      done = true;
-      tracked?.done();
+      untrack();
       opts.signal?.removeEventListener('abort', onAbort);
       opts.log?.end();
       resolve(code);
     };
     child.once('error', () => finish(-1));
     child.once('exit', (code) => {
+      // Reaped: its pid may be anyone's from now on, so it is never signalled again.
+      untrack();
       // Output still buffered arrives before `close`; a grandchild holding the pipe open must
       // not hold this up.
       const streams = [child.stdout, child.stderr].filter((s): s is Readable => s !== null);
@@ -191,24 +209,32 @@ function supervise(
     });
   });
 
-  const kill = (signal: NodeJS.Signals = 'SIGTERM') => {
-    if (alive()) signalProcessGroup(pid, signal);
+  const stop: SpawnedProcess['stop'] = async ({ signal = 'SIGTERM', graceMs = 3_000 } = {}) => {
+    if (!unreaped()) return true;
+    signalGroup(signal);
+    if (signal !== 'SIGKILL' && (await settlesWithin(exited, graceMs))) return true;
+    signalGroup('SIGKILL');
+    return settlesWithin(exited, KILL_WAIT_MS);
   };
-  let stopping: Promise<boolean> | undefined;
-  const stop: SpawnedProcess['stop'] = (o = {}) =>
-    (stopping ??= (async () => {
-      if (!alive()) return true;
-      signalProcessGroup(pid, o.signal ?? 'SIGTERM');
-      if (await settlesWithin(exited, o.graceMs ?? 3_000)) return true;
-      signalProcessGroup(pid, 'SIGKILL');
-      return settlesWithin(exited, 2_000);
-    })());
 
   const onAbort = () => void stop({ graceMs: 1_000 });
   if (opts.signal?.aborted) onAbort();
   else opts.signal?.addEventListener('abort', onAbort, { once: true });
 
-  return { pid, exited, kill, stop };
+  return {
+    pid,
+    group,
+    exited,
+    kill: signalGroup,
+    stop,
+    keep() {
+      if (opts.piped) {
+        throw new TypeError('spawnProcess: a process with piped output (onLine) can not be kept.');
+      }
+      untrack();
+      child.unref();
+    },
+  };
 }
 
 async function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
@@ -280,7 +306,7 @@ export function runProcess(
     let timedOut = false;
     let spawnError: Error | undefined;
     child.once('error', (e) => (spawnError = e));
-    const proc = supervise(child, { keep: false, signal: opts.signal });
+    const proc = supervise(child, { keep: false, piped: true, signal: opts.signal });
     const timer =
       opts.timeoutMs === undefined
         ? undefined
@@ -303,26 +329,30 @@ export function runProcess(
   });
 }
 
-/** Live process groups this process started (not `keep` ones), by leader pid. */
-const live = new Set<number>();
+/** How to kill the live process groups this process started (not `keep` ones). */
+const live = new Set<(signal: NodeJS.Signals) => void>();
 let exitHook = false;
 
 /**
- * Registers a started process group: killed by the exit hook on a normal exit and by the
- * process reaper after a hard kill, until it exits.
+ * Registers a started process group until its leader exits: killed by the exit hook on a
+ * normal exit and by the process reaper after a hard kill.
  */
-function track(pid: number): ReaperHandle {
+function track(group: ProcessGroupRef, signal: (signal: NodeJS.Signals) => void): ReaperHandle {
   if (!exitHook) {
     exitHook = true;
     process.once('exit', () => {
-      for (const group of live) signalProcessGroup(group, 'SIGKILL');
+      for (const kill of live) kill('SIGKILL');
     });
   }
-  live.add(pid);
-  const reaped = processReaper().track({ kind: 'kill', pid });
+  live.add(signal);
+  const reaped = processReaper().track({
+    kind: 'kill',
+    pid: group.pid,
+    startedAt: group.startedAt,
+  });
   return {
     done() {
-      live.delete(pid);
+      live.delete(signal);
       reaped.done();
     },
   };

@@ -7,6 +7,7 @@ import { ToetsError, packageDocsLink } from '../errors.js';
 import type { MockServerConfig, MockServerLike } from '../mock.js';
 import type { Platform } from '../platform.js';
 import { throwIfAborted } from '../process/abort.js';
+import { Teardown } from '../process/teardown.js';
 import { AppRuntime } from '../runtime/app.js';
 import type { IdleOptions, KeyOverrides, RemoteOptions, Timeouts } from '../runtime/options.js';
 import { selectDeviceProvider, type DeviceSelection } from './devices.js';
@@ -130,17 +131,26 @@ export interface TargetContext {
    * stopped before the target is up.
    */
   readonly signal?: AbortSignal;
+  /**
+   * Time limit of the cleanup of a failed or aborted start, as {@link TargetStopOptions.timeoutMs}.
+   * Default {@link TARGET_STOP_TIMEOUT_MS}.
+   */
+  readonly stopTimeoutMs?: number;
 }
 
 /** Default time limit of {@link RunningTarget.stop} (and of the cleanup of a failed start). */
 export const TARGET_STOP_TIMEOUT_MS = 20_000;
+/** Most of the teardown budget kept for releasing the device, which comes last. */
+const DEVICE_RESERVE_MS = 10_000;
 
 /** Options of {@link RunningTarget.stop}. */
 export interface TargetStopOptions {
   /**
-   * How long the whole teardown may take, default {@link TARGET_STOP_TIMEOUT_MS}. Steps still
-   * running then are left to finish on their own, and to the process reaper should the process
-   * exit: it stops their processes and releases their devices.
+   * How long the whole teardown may take, default {@link TARGET_STOP_TIMEOUT_MS}. Up to half
+   * of it (10 s at most) is kept for releasing the device lease, so a hung driver never eats
+   * the device's share. Steps still running when their share is spent are left to finish on
+   * their own, and to the process reaper should the process exit: it stops their processes
+   * and releases their devices.
    */
   readonly timeoutMs?: number;
 }
@@ -191,7 +201,7 @@ export class RunningTarget {
     readonly runtime: AppRuntime,
     readonly module: DriverModule,
     readonly lease: DeviceLease | undefined,
-    private readonly disposers: (() => Promise<void>)[],
+    private readonly teardown: TargetTeardown,
   ) {}
 
   get driver(): Driver {
@@ -201,10 +211,13 @@ export class RunningTarget {
   /**
    * Starts everything a target needs, in order: device lease, driver session, mock server, SDK
    * host, runtime. When a step fails or `ctx.signal` aborts, what already started is stopped
-   * (within {@link TARGET_STOP_TIMEOUT_MS}) before the error is rethrown.
+   * (within `ctx.stopTimeoutMs`) before the error is rethrown.
    */
   static async start(config: TargetConfig, ctx: TargetContext): Promise<RunningTarget> {
-    const disposers: (() => Promise<void>)[] = [];
+    const teardown: TargetTeardown = {
+      session: new Teardown({ log: ctx.log }),
+      device: new Teardown({ stepMs: Infinity, log: ctx.log }),
+    };
     const options = config.options ?? {};
     const driverOptions = config.driverOptions ?? {};
     const signal = ctx.signal;
@@ -217,7 +230,7 @@ export class RunningTarget {
       const provider = selectDeviceProvider(config.devices, module, driverOptions, headless);
       let lease: DeviceLease | undefined;
       if (provider) {
-        disposers.push(() => provider.dispose());
+        teardown.device.add('disposing the device provider', () => provider.dispose());
         lease = await provider.acquire(
           { ...config.device, platform: module.platform },
           {
@@ -227,7 +240,7 @@ export class RunningTarget {
           },
         );
         const held = lease;
-        disposers.push(() => held.release());
+        teardown.device.add('releasing the device', () => held.release());
         ctx.log(`leased ${module.platform} device ${lease.address}`);
         throwIfAborted(signal);
       }
@@ -241,14 +254,19 @@ export class RunningTarget {
         ...headless,
         log: ctx.log,
       });
-      disposers.push(() => driver.stop());
+      // Bounded by the driver's own steps and the teardown budget it gets.
+      teardown.session.add('stopping the driver', (s) => driver.stop({ signal: s }), {
+        timeoutMs: Infinity,
+      });
       await driver.start(signal ? { signal } : undefined);
       throwIfAborted(signal);
 
       const mock = await startMockServer(options.mock, ctx.createMockServer);
-      if (mock) disposers.push(() => mock.close());
+      if (mock) teardown.session.add('closing the mock server', () => mock.close());
+      throwIfAborted(signal);
       const sdkHost = await startSdkHost(options.sdk, ctx.log);
-      if (sdkHost) disposers.push(() => sdkHost.close());
+      if (sdkHost) teardown.session.add('closing the SDK host', () => sdkHost.close());
+      throwIfAborted(signal);
 
       const runtime = new AppRuntime({
         driver,
@@ -260,45 +278,37 @@ export class RunningTarget {
         remote: options.remote,
         log: ctx.log,
       });
-      disposers.push(() => runtime.dispose());
-      return new RunningTarget(runtime, module, lease, disposers);
+      // Its own steps are bounded (5 s each).
+      teardown.session.add('disposing the runtime', () => runtime.dispose(), {
+        timeoutMs: 10_000,
+      });
+      return new RunningTarget(runtime, module, lease, teardown);
     } catch (error) {
-      await RunningTarget.dispose(disposers, ctx.log, TARGET_STOP_TIMEOUT_MS);
+      await RunningTarget.dispose(teardown, ctx.log, ctx.stopTimeoutMs ?? TARGET_STOP_TIMEOUT_MS);
       throw error;
     }
   }
 
   /**
-   * Runs the teardown steps in reverse start order within `timeoutMs`. A step still running
-   * when time is up is left behind; the steps after it still start (so a hung driver never
-   * keeps the device lease), but are not waited for.
+   * Runs the teardown within `timeoutMs`: the session (runtime, SDK host, mock server, driver)
+   * first, then the device, which keeps up to half of the budget (10 s at most) for itself.
    */
   private static async dispose(
-    disposers: readonly (() => Promise<void>)[],
+    teardown: TargetTeardown,
     log: (message: string) => void,
     timeoutMs: number,
   ): Promise<void> {
     const deadline = Date.now() + timeoutMs;
-    let late = false;
-    for (const dispose of [...disposers].reverse()) {
-      const step = (async () => dispose())().catch((e: unknown) => {
-        log(`teardown step failed: ${String(e)}`);
-      });
-      if (late) continue;
-      let timer: NodeJS.Timeout | undefined;
-      const finished = await Promise.race([
-        step.then(() => true),
-        new Promise<false>((r) => {
-          timer = setTimeout(() => r(false), Math.max(0, deadline - Date.now()));
-        }),
-      ]);
-      clearTimeout(timer);
-      if (!finished) {
-        late = true;
-        log(
-          `teardown did not finish within ${timeoutMs}ms; the rest runs on, and the process reaper finishes it should this process exit`,
-        );
-      }
+    const reserve = Math.min(DEVICE_RESERVE_MS, timeoutMs / 2);
+    const sessionBudget = AbortSignal.timeout(timeoutMs - reserve);
+    const errors = await teardown.session.run({ signal: sessionBudget });
+    const deviceBudget = AbortSignal.timeout(Math.max(0, deadline - Date.now()));
+    errors.push(...(await teardown.device.run({ signal: deviceBudget })));
+    for (const e of errors) log(`teardown: ${e}`);
+    if (sessionBudget.aborted || deviceBudget.aborted) {
+      log(
+        `teardown did not finish within ${timeoutMs}ms; the rest runs on, and the process reaper finishes it should this process exit`,
+      );
     }
   }
 
@@ -307,7 +317,12 @@ export class RunningTarget {
    * logged, never thrown.
    */
   async stop(log: (message: string) => void, opts: TargetStopOptions = {}): Promise<void> {
-    const disposers = this.disposers.splice(0);
-    await RunningTarget.dispose(disposers, log, opts.timeoutMs ?? TARGET_STOP_TIMEOUT_MS);
+    await RunningTarget.dispose(this.teardown, log, opts.timeoutMs ?? TARGET_STOP_TIMEOUT_MS);
   }
+}
+
+/** What stops a target: its session first, then its device (see `RunningTarget.dispose`). */
+interface TargetTeardown {
+  readonly session: Teardown;
+  readonly device: Teardown;
 }
