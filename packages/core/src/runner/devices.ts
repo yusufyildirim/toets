@@ -1,5 +1,5 @@
 import type { DeviceProvider } from '../devices.js';
-import type { DriverModule } from '../driver.js';
+import type { DeviceProviderContext, DriverModule } from '../driver.js';
 import { ToetsError, packageDocsLink } from '../errors.js';
 import { createCommandDeviceProvider, type CommandDevicesOptions } from '../providers/command.js';
 import { createExternalDeviceProvider } from '../providers/external.js';
@@ -22,12 +22,13 @@ export function selectDeviceProvider(
   selection: DeviceSelection | undefined,
   module: DriverModule,
   driverOptions: Readonly<Record<string, unknown>> = {},
+  ctx: DeviceProviderContext = {},
 ): DeviceProvider | undefined {
   const mode = selection === 'managed' ? { mode: 'managed' as const } : selection;
-  if (!mode) return module.createDeviceProvider?.(driverOptions);
+  if (!mode) return module.createDeviceProvider?.(driverOptions, ctx);
   switch (mode.mode) {
     case 'managed': {
-      const provider = module.createDeviceProvider?.(driverOptions);
+      const provider = module.createDeviceProvider?.(driverOptions, ctx);
       if (!provider) {
         throw new ToetsError(
           'NO_MANAGED_DEVICES',

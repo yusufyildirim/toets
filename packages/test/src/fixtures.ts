@@ -1,6 +1,6 @@
 import { rm, writeFile } from 'node:fs/promises';
-import { dirname, extname } from 'node:path';
-import { test as base, type TestInfo } from '@playwright/test';
+import { dirname } from 'node:path';
+import { test as base, type TestInfo, type TestStepInfo } from '@playwright/test';
 import {
   packageDocsLink,
   ToetsError,
@@ -16,6 +16,7 @@ import type { ToetsOptions, ToetsProjectConfig } from './config.js';
 import { explainForRunner, withExplainedErrors } from './errors.js';
 import { requiredCapabilities, requiresSkipReason } from './requires.js';
 import { serialGroupOf } from './serial.js';
+import { startVideo } from './video.js';
 import { ToetsWorker, workerArtifactsDir } from './worker.js';
 
 /** Lazily started worker state; nothing boots until a test needs it. */
@@ -82,6 +83,27 @@ function notAToetsProject(project: string): ToetsError {
 /** Turns every action into a boxed `test.step`, with optional per-step artifacts. */
 function stepHooks(runtime: AppRuntime, testInfo: TestInfo, options: ToetsOptions): ActionHooks {
   const overrides = new Set<string>();
+  let artifacts = 0;
+  /**
+   * Attaches to the step itself (not the test), so UI mode, the trace viewer and the HTML report
+   * show it on the action it belongs to. From a file, not a body: bodies travel inline through
+   * UI mode's live trace.
+   */
+  const attachToStep = async (
+    step: TestStepInfo,
+    name: string,
+    contentType: string,
+    ext: string,
+    body: string | Uint8Array,
+  ): Promise<void> => {
+    const path = testInfo.outputPath(`.toets-step-${++artifacts}${ext}`);
+    try {
+      await writeFile(path, body);
+      await step.attach(name, { path, contentType });
+    } finally {
+      await rm(path, { force: true });
+    }
+  };
   return {
     step: (info, run) =>
       base.step(
@@ -99,16 +121,11 @@ function stepHooks(runtime: AppRuntime, testInfo: TestInfo, options: ToetsOption
           if (summary) step.annotations.push({ type: 'toets', description: summary });
           if (options.steps?.screenshot) {
             const png = screenshotPng(await runtime.app.screenshot());
-            await testInfo.attach('step-screenshot', {
-              body: Buffer.from(png),
-              contentType: 'image/png',
-            });
+            await attachToStep(step, 'screenshot', 'image/png', '.png', png);
           }
           if (options.steps?.snapshot) {
-            await testInfo.attach('step-snapshot', {
-              body: await runtime.app.snapshot(),
-              contentType: 'text/yaml',
-            });
+            const snapshot = await runtime.app.snapshot();
+            await attachToStep(step, 'snapshot', 'text/yaml', '.yaml', snapshot);
           }
           return result;
         },
@@ -166,7 +183,7 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
   keyboards: [undefined, { option: true }],
 
   _toetsWorker: [
-    async ({ toets }, use, workerInfo) => {
+    async ({ toets, headless }, use, workerInfo) => {
       const log = debug(workerInfo.workerIndex);
       const state: { started: Promise<ToetsWorker> | null; ready: boolean } = {
         started: null,
@@ -190,6 +207,7 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
                 workerInfo.project.outputDir,
                 workerInfo.workerIndex,
               ),
+              headless,
               log,
             }),
           ).then((worker) => {
@@ -224,7 +242,7 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
   ],
 
   app: [
-    async ({ _toetsWorker, keyboards }, use, testInfo) => {
+    async ({ _toetsWorker, keyboards, video }, use, testInfo) => {
       const worker = await acquireWorker(_toetsWorker, testInfo);
       const runtime = worker.runtime;
       const options = worker.config.options;
@@ -238,39 +256,38 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
       }
       worker.lastGroup = group;
 
+      // Playwright's `video` option, with Playwright's modes, on every platform with `video`.
       const driver = runtime.driver;
-      const video =
-        (options.video ?? 'off') !== 'off' &&
-        runtime.capabilities.has('video') &&
-        !!driver.startRecording &&
-        !!driver.stopRecording;
-      if (video) await driver.startRecording?.();
-
-      runtime.setKeyboards(keyboards);
-      runtime.setHooks(stepHooks(runtime, testInfo, options));
+      const recording = runtime.capabilities.has('video')
+        ? await startVideo(driver, video, testInfo, (description) => {
+            debug(testInfo.workerIndex)(description);
+            testInfo.annotations.push({ type: 'warning', description });
+          })
+        : undefined;
       try {
-        await use(runtime.app);
-      } finally {
-        runtime.setHooks(undefined);
-        runtime.setKeyboards(undefined);
-      }
-
-      const failed = testInfo.status !== testInfo.expectedStatus;
-      if (failed) await attachFailure(runtime, testInfo);
-      const logs = await runtime.takeLogs();
-      if (logs.length)
-        await testInfo.attach('toets-logs', { body: formatLogs(logs), contentType: 'text/plain' });
-      await attachNetwork(runtime, testInfo);
-      if (video) {
-        const path = await driver.stopRecording?.();
-        if (path && (options.video === 'on' || failed)) {
-          await testInfo.attach('toets-video', {
-            path,
-            contentType: extname(path) === '.webm' ? 'video/webm' : 'video/mp4',
-          });
-        } else if (path) {
-          await rm(path, { force: true });
+        runtime.setKeyboards(keyboards);
+        runtime.setHooks(stepHooks(runtime, testInfo, options));
+        try {
+          await use(runtime.app);
+        } finally {
+          runtime.setHooks(undefined);
+          runtime.setKeyboards(undefined);
         }
+
+        // A stopped run (UI mode Stop, Ctrl+C) is not a failure: no device round trips for a
+        // dump. Its video follows Playwright's modes (`retain-on-failure` keeps it).
+        const failed =
+          testInfo.status !== testInfo.expectedStatus && testInfo.status !== 'interrupted';
+        if (failed) await attachFailure(runtime, testInfo);
+        const logs = await runtime.takeLogs();
+        if (logs.length)
+          await testInfo.attach('toets-logs', {
+            body: formatLogs(logs),
+            contentType: 'text/plain',
+          });
+        await attachNetwork(runtime, testInfo);
+      } finally {
+        await recording?.finish(testInfo);
       }
     },
     { box: true },

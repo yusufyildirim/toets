@@ -3,18 +3,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { withFileLock } from '../src/devices/lock.js';
+import androidTv from '../src/index.js';
 import {
   avdName,
   CLEAN_SNAPSHOT,
   ManagedDeviceProvider,
-  type ManagedDeviceOptions,
+  type ManagedProviderOptions,
 } from '../src/devices/managed.js';
 import { bootedDevice, FakeRunner } from './fake-runner.js';
 
 const AVD = 'toets_tv_1080p_api33_android-tv';
 
 function setup(
-  opts: ManagedDeviceOptions = {},
+  opts: ManagedProviderOptions = {},
   extra: { running?: string[]; busyPorts?: number[] } = {},
 ) {
   const sdkRoot = mkdtempSync(join(tmpdir(), 'toets-sdk-'));
@@ -215,6 +216,18 @@ describe('ManagedDeviceProvider', () => {
     expect(boot.opts).toMatchObject({ detached: true });
     expect(boot.args).not.toContain('-no-window');
     expect(boot.args.slice(-2)).toEqual(['-gpu', 'swiftshader_indirect']);
+  });
+
+  it("boots with Playwright's headless setting from the driver module", () => {
+    const provider = androidTv.createDeviceProvider?.(
+      { managed: { reuse: true } },
+      { headless: false },
+    );
+    expect(provider).toBeInstanceOf(ManagedDeviceProvider);
+    expect((provider as unknown as { options: ManagedProviderOptions }).options).toEqual({
+      reuse: true,
+      headless: false,
+    });
   });
 
   it('explains a missing system image', async () => {

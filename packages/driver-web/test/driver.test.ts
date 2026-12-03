@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ToetsError, Key, type ElementSnapshot, type Selector, type UINode } from '@toets/core';
 import { chromium, type Browser } from 'playwright-core';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import webDriverModule, { createWebDriver, type WebDriver } from '../src/index.js';
 import { serveFixtures, type FixtureServer } from './server.js';
 
@@ -498,6 +498,51 @@ describe('web driver configuration', () => {
     await driver.stop();
     expect(page.isClosed()).toBe(false);
     await context.close();
+  });
+
+  it("launches Chromium with the runner's headless, unless launchOptions set it", async () => {
+    const launch = vi.spyOn(chromium, 'launch').mockRejectedValue(new Error('no browser here'));
+    try {
+      const launched = async (ctx: { headless?: boolean }, launchOptions?: object) => {
+        launch.mockClear();
+        const driver = createWebDriver(
+          { url: server.url, ...(launchOptions ? { launchOptions } : {}) },
+          ctx,
+        );
+        await expect(driver.start()).rejects.toThrow('no browser here');
+        return launch.mock.calls[0]?.[0];
+      };
+      expect(await launched({})).toEqual({});
+      expect(await launched({ headless: false })).toEqual({ headless: false });
+      expect(await launched({ headless: true }, { slowMo: 5 })).toEqual({
+        headless: true,
+        slowMo: 5,
+      });
+      expect(await launched({ headless: false }, { headless: true })).toEqual({ headless: true });
+    } finally {
+      launch.mockRestore();
+    }
+  });
+
+  it('records at the requested size and frame rate', async () => {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+    const page = await context.newPage();
+    const start = vi.spyOn(page.screencast, 'start');
+    const driver = createWebDriver({ url: server.url, page }, { artifactsDir });
+    try {
+      await driver.start();
+      await driver.launch({ payload: { v: 1 } });
+      await driver.startRecording({ size: { width: 320, height: 180 }, fps: 10 });
+      const path = await driver.stopRecording();
+      expect(start).toHaveBeenCalledWith({ path, size: { width: 320, height: 180 }, fps: 10 });
+      // Without options: the viewport size at Playwright's default rate.
+      await driver.startRecording();
+      const second = await driver.stopRecording();
+      expect(start).toHaveBeenLastCalledWith({ path: second, size: { width: 1280, height: 720 } });
+    } finally {
+      await driver.stop();
+      await context.close();
+    }
   });
 
   it('opens and closes its own context in a borrowed browser', async () => {

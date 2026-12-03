@@ -23,7 +23,7 @@ export default defineConfig({
 | Focus     | the focused view, or the SDK's focus when connected                                   |
 | Keys      | Android keycodes; all TV keys including color, numeric, channel and media             |
 | Launch    | launch payload as the `__toets` intent extra; host ports forwarded with `adb reverse` |
-| Artifacts | logcat, screen recording (`toets.video`)                                              |
+| Artifacts | logcat, screen recording (Playwright's `video`)                                       |
 
 Options (SDK path, Appium, remote profile, logcat, managed emulators): [Android TV setup](../reference/driver-android-tv/docs/setup.md) and [devices](../reference/driver-android-tv/docs/devices.md).
 

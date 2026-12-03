@@ -10,7 +10,8 @@ const module: DriverModule = {
   async createDriver(options, ctx) {
     return new AndroidTvDriver(options, ctx.app, ctx.device);
   },
-  createDeviceProvider: (options) => new EmulatorProvider(options), // for `managed` devices
+  // For `managed` devices; `ctx.headless` is Playwright's `headless` (`--headed` sets false).
+  createDeviceProvider: (options, ctx) => new EmulatorProvider(options, ctx?.headless),
 };
 export default module;
 ```
@@ -25,6 +26,8 @@ export default module;
 - **Deep links.** A driver that declares `deeplink.launch` provides `deepLinks` (`DriverDeepLinks`): `translate(link)` turns the canonical URL into the platform's form through the user's `deepLink` mapper (`DeepLinkMapper<T>`), with a one-line `description` for reports; `launch({ deepLink })` starts the app from it, through the OS so its routing is tested; `open(link)` (with `deeplink.open`) delivers it to the running app. Fail with `DEEPLINK_INVALID` for a mapper result the platform can not open and `DEEPLINK_UNHANDLED` when the app does not handle it.
 - **Text entry.** A driver that declares `text.input` provides `text` (`DriverTextInput`): replace, insert, delete backward, submit and close, through the platform's own text entry, into the focused field (the core passes the field as it sees it, `value` included). The core moves focus there with real presses, verifies the result and closes a keyboard `fill` opened. Report fields as `editable` with their `value`, masked (one `•` per character) and `secure` for passwords. Never inject text through the SDK.
 - **Devices:** use `DeviceAcquireOptions.parallelIndex` to pick an exclusive device per worker slot.
+- **Headless.** `DriverCreateContext.headless` and the `DeviceProviderContext` passed to `createDeviceProvider` carry Playwright's `headless` (`false` with `--headed`, `undefined` when the runner sets none). Apply it where the platform can show or hide a window (a browser, an emulator the provider boots) and document where it has no effect; never fail over it.
+- **Recording.** A driver that declares `video` implements `startRecording(opts)` and `stopRecording()`. Record into `DriverCreateContext.artifactsDir`; honor `RecordingOptions.size` and `fps` where the platform can scale and pace the recording, and ignore them otherwise. `stopRecording` returns a finished file, which the caller owns from then on (`@toets/test` moves it next to the test's results or deletes it). When it throws, clean up first: remove partial files on the host and device and end the recording, so the next `startRecording` works. The runner turns recording errors into a warning, never a test failure.
 - **Errors** are `ToetsError` with a `hint` and a `docs` slug.
 
 ## Runners

@@ -162,6 +162,34 @@ describe('mergeRuntimeConfig sdk and mock settings', () => {
 });
 
 describe('RunningTarget', () => {
+  it("passes the runner's headless setting to the device provider and the driver", async () => {
+    const seen: { provider?: unknown; driver?: unknown } = {};
+    const module: DriverModule = {
+      platform: 'android-tv',
+      createDriver: async (_options, driverCtx) => {
+        seen.driver = driverCtx.headless;
+        throw new Error('stop here');
+      },
+      createDeviceProvider: (_options, providerCtx) => {
+        seen.provider = providerCtx;
+        return {
+          acquire: async (spec) => ({
+            id: 'd',
+            platform: spec.platform,
+            address: 'emulator-5554',
+            meta: {},
+            release: async () => {},
+          }),
+          dispose: async () => {},
+        };
+      },
+    };
+    await expect(RunningTarget.start({ driver: module, headless: false }, ctx())).rejects.toThrow(
+      'stop here',
+    );
+    expect(seen).toEqual({ provider: { headless: false }, driver: false });
+  });
+
   it('passes the mock settings to the server factory', async () => {
     const seen: unknown[] = [];
     const target = await RunningTarget.start(

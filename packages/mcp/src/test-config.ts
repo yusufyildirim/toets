@@ -42,7 +42,7 @@ function isProjectToets(value: unknown): value is ProjectToets {
   return isObject(value) && typeof value.platform === 'string' && typeof value.driver === 'string';
 }
 
-/** Picks what the core runtime understands; `steps` and `video` are test-only. */
+/** Picks what the core runtime understands; `steps` is test-only. */
 function runtimeOptions(options: ProjectToets['options']): RuntimeConfig {
   const { sdk, mock, keyOverrides, timeouts, idle, remote } = options ?? {};
   return {

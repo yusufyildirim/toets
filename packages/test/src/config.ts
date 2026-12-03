@@ -25,7 +25,8 @@ export type { DeviceSelection };
 /**
  * Runtime options shared by all projects; a project's `toets` field overrides them. `sdk`,
  * `mock`, `keyOverrides`, `idle` and `remote` are the core's runtime options (the MCP server
- * reads the same ones); `steps` and `video` are test-only.
+ * reads the same ones); `steps` is test-only. Video and the device window are Playwright's own
+ * `use` options (`video`, `headless`), not toets options.
  */
 export interface ToetsOptions extends Omit<RuntimeConfig, 'timeouts' | 'mock'> {
   /**
@@ -35,10 +36,11 @@ export interface ToetsOptions extends Omit<RuntimeConfig, 'timeouts' | 'mock'> {
   readonly mock?: boolean | ToetsMockOptions;
   /** Assertion timeouts come from Playwright's `expect.timeout`. */
   readonly timeouts?: Partial<Omit<Timeouts, 'expectMs'>>;
-  /** Per-step artifacts attached to every action step. Both default off (they cost time on devices). */
+  /**
+   * Artifacts attached to every action step (`screenshot`, `snapshot`), shown on that step in
+   * UI mode, the trace viewer and the HTML report. Both default off (they cost time on devices).
+   */
   readonly steps?: { readonly screenshot?: boolean; readonly snapshot?: boolean };
-  /** Screen recording per test, where the driver has `video`. Default `off`. */
-  readonly video?: 'off' | 'on' | 'retain-on-failure';
 }
 
 /** Settings of the per-worker mock server (`toets.mock`). */

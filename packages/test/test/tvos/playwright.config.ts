@@ -26,7 +26,7 @@ export default defineConfig({
       app: '../../../driver-tvos/fixtures/tvos-app/build/ToetsFixture.app',
     },
   },
-  toets: { video: 'on' },
+  use: { video: 'on' },
   projects: [
     platforms.tvOS({
       devices: udid ? { mode: 'external', addresses: [udid] } : 'managed',

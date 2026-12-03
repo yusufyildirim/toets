@@ -37,7 +37,7 @@ The driver works on exactly one Playwright `Page`, chosen by which handle you pa
 | `browser` | creates a context (`contextOptions`) and a page | its context        |
 | none      | launches Chromium (`launchOptions`)             | the browser        |
 
-Inside `@toets/test` the driver launches its own Chromium (set `launchOptions`, e.g. `{ headless: false }`, in `platforms.web({...})`). Playwright Test's `--trace` records it only when both load the same `playwright-core` copy: keep `@playwright/test` and `@toets/driver-web` on the same Playwright version so the package manager dedupes it. Standalone (scripts, tools), the same:
+Inside `@toets/test` the driver launches its own Chromium, headless unless Playwright's `headless` says otherwise (`--headed`, `use: { headless: false }`); `launchOptions.headless` in `platforms.web({...})` overrides both. Playwright's `video` option records the page ([reporting](../../test/docs/reporting.md)). Playwright Test's `--trace` records it only when both load the same `playwright-core` copy: keep `@playwright/test` and `@toets/driver-web` on the same Playwright version so the package manager dedupes it. Standalone (scripts, tools), the same:
 
 ```ts
 import { createWebDriver } from '@toets/driver-web';

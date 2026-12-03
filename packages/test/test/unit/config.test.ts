@@ -50,14 +50,14 @@ describe('platforms', () => {
       model: 'tv_1080p',
       remote: 'fire-tv',
       logcat: 'all',
-      managed: { headless: false },
+      managed: { reuse: true },
       app: { activity: '.Main' },
       toets: { sdk: true },
     });
     expect(project).toMatchObject({ name: 'fire-tv', retries: 2, timeout: 60_000 });
     expect(project).not.toHaveProperty('remote');
     expect(toetsOf(project)).toMatchObject({
-      driverOptions: { remote: 'fire-tv', logcat: 'all', managed: { headless: false } },
+      driverOptions: { remote: 'fire-tv', logcat: 'all', managed: { reuse: true } },
       device: { model: 'tv_1080p' },
       app: { activity: '.Main' },
       options: { sdk: true },

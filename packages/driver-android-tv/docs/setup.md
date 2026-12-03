@@ -37,18 +37,18 @@ export default defineConfig({
 
 All optional (`AndroidTvDriverOptions`):
 
-| Option            | Default                             | Meaning                                                                               |
-| ----------------- | ----------------------------------- | ------------------------------------------------------------------------------------- |
-| `sdkRoot`         | `ANDROID_HOME`                      | Android SDK root.                                                                     |
-| `serial`          | `ANDROID_SERIAL`                    | Device when no device provider supplies one.                                          |
-| `testIdAttribute` | `resource-id`                       | Page-source attribute used as test ID (`content-desc` is the alternative).            |
-| `remote`          | `android-tv`                        | Remote whose keys the capabilities describe (`fire-tv`, see [Fire TV](./fire-tv.md)). |
-| `logcat`          | `app`                               | `app`, `all`, or `false` to collect no device logs.                                   |
-| `reversePorts`    | none                                | Extra host ports to `adb reverse`, e.g. `[8081]` for Metro (see [traps](./traps.md)). |
-| `appium.url`      | driver-started server               | Use your own Appium server (it must have the `uiautomator2` driver).                  |
-| `appium.settings` | see [performance](./performance.md) | UiAutomator2 settings merged over toets's defaults.                                   |
-| `video`           | 4 Mbps, no `ffmpeg`                 | Screen recording bit rate; `ffmpeg` joins recordings longer than 180 s.               |
-| `managed`         |                                     | [Managed device](./devices.md) settings.                                              |
+| Option            | Default                             | Meaning                                                                                                                      |
+| ----------------- | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `sdkRoot`         | `ANDROID_HOME`                      | Android SDK root.                                                                                                            |
+| `serial`          | `ANDROID_SERIAL`                    | Device when no device provider supplies one.                                                                                 |
+| `testIdAttribute` | `resource-id`                       | Page-source attribute used as test ID (`content-desc` is the alternative).                                                   |
+| `remote`          | `android-tv`                        | Remote whose keys the capabilities describe (`fire-tv`, see [Fire TV](./fire-tv.md)).                                        |
+| `logcat`          | `app`                               | `app`, `all`, or `false` to collect no device logs.                                                                          |
+| `reversePorts`    | none                                | Extra host ports to `adb reverse`, e.g. `[8081]` for Metro (see [traps](./traps.md)).                                        |
+| `appium.url`      | driver-started server               | Use your own Appium server (it must have the `uiautomator2` driver).                                                         |
+| `appium.settings` | see [performance](./performance.md) | UiAutomator2 settings merged over toets's defaults.                                                                          |
+| `recording`       | 4 Mbps, no `ffmpeg`                 | Screen recording bit rate; `ffmpeg` joins recordings longer than 180 s. Whether tests record is Playwright's `video` option. |
+| `managed`         |                                     | [Managed device](./devices.md) settings.                                                                                     |
 
 ## Read the launch payload in the app
 

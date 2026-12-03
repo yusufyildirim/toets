@@ -57,7 +57,7 @@ export type {
   ManagedDeviceOptions as AndroidTvManagedDeviceOptions,
   RemoteProfile as AndroidTvRemoteProfile,
   TestIdAttribute as AndroidTvTestIdAttribute,
-  VideoOptions as AndroidTvVideoOptions,
+  ScreenRecordOptions as AndroidTvScreenRecordOptions,
 } from '@toets/driver-android-tv';
 export type {
   TvosAppConfig,

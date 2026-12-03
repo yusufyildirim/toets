@@ -101,6 +101,12 @@ export interface TargetConfig {
   /** Default: `managed` when the driver provides devices. */
   readonly devices?: DeviceSelection;
   readonly options?: RuntimeConfig;
+  /**
+   * Run without a visible window (browser, emulator): Playwright's `headless` in the test
+   * runner. Default: each driver's own (headless for web and Android TV; tvOS always shows the
+   * Simulator window).
+   */
+  readonly headless?: boolean;
 }
 
 export interface TargetContext {
@@ -185,7 +191,8 @@ export class RunningTarget {
       await mkdir(ctx.artifactsDir, { recursive: true });
       const module = await loadDriverModule(config.driver, ctx.configDir, config.platform);
 
-      const provider = selectDeviceProvider(config.devices, module, driverOptions);
+      const headless = config.headless === undefined ? {} : { headless: config.headless };
+      const provider = selectDeviceProvider(config.devices, module, driverOptions, headless);
       let lease: DeviceLease | undefined;
       if (provider) {
         disposers.push(() => provider.dispose());
@@ -204,6 +211,7 @@ export class RunningTarget {
         ...(lease ? { device: lease } : {}),
         workerIndex: ctx.workerIndex,
         artifactsDir: ctx.artifactsDir,
+        ...headless,
         log: ctx.log,
       });
       disposers.push(() => driver.stop());

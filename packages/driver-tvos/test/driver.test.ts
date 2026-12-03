@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -688,6 +689,22 @@ describe('TvosDriver', () => {
     expect(await driver.stopRecording()).toBe(path);
     expect(rec.child.signals).toEqual(['SIGINT']);
     await expect(driver.stopRecording()).rejects.toMatchObject({ code: 'TVOS_RECORDING_FAILED' });
+  });
+
+  it('removes an empty recording and records again', async () => {
+    const driver = await started({ logs: { enabled: false } });
+    const first = driver.startRecording();
+    const rec = runner.spawned.at(-1)!;
+    rec.child.stderr.write('Recording started\n');
+    await first;
+    const path = rec.args.at(-1)!;
+    await writeFile(path, ''); // killed before it could finalize
+    await expect(driver.stopRecording()).rejects.toMatchObject({ code: 'TVOS_RECORDING_FAILED' });
+    expect(existsSync(path)).toBe(false);
+
+    const second = driver.startRecording();
+    runner.spawned.at(-1)!.child.stderr.write('Recording started\n');
+    await second;
   });
 
   it('wraps command failures in a ToetsError pointing at the Appium log', async () => {

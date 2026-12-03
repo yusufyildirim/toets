@@ -349,6 +349,22 @@ describe('AndroidTvDriver', () => {
     expect(await driver.drainLogs()).toEqual([]);
   });
 
+  it('records the screen with the `recording` options', async () => {
+    const custom = setup({ recording: { bitRate: 8_000_000 } });
+    await custom.driver.start();
+    await custom.driver.startRecording();
+    const spawned = custom.runner.lines('spawn').filter((l) => l.includes('screenrecord'));
+    expect(spawned).toEqual([
+      expect.stringMatching(/ shell screenrecord --bit-rate 8000000 --time-limit 180 /),
+    ]);
+    const recorder = custom.runner.processes.find((p) => p.call.args.includes('screenrecord'));
+    custom.runner.on('pkill', () => {
+      recorder?.exit(0);
+      return '';
+    });
+    await custom.driver.stop();
+  });
+
   it('returns the WebdriverIO session as the escape hatch', () => {
     expect(driver.escapeHatch()).toBe(t.session);
   });
