@@ -18,7 +18,11 @@ const androidTv: DriverModule<AndroidTvDriverOptions> = {
   },
   createDeviceProvider(options, ctx) {
     const headless = ctx?.headless === undefined ? {} : { headless: ctx.headless };
-    return new ManagedDeviceProvider({ ...options.managed, ...headless }, options.sdkRoot);
+    return new ManagedDeviceProvider(
+      { ...options.managed, ...headless },
+      options.sdkRoot,
+      ctx?.pool ? { pool: ctx.pool } : {},
+    );
   },
 };
 

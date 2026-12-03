@@ -24,16 +24,17 @@ To look at the live app with the same primitives, use the [MCP server](../refere
 
 ## 3. Match the symptom
 
-| Symptom                                          | Look at                                                                                                                      |
-| ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
-| Element not found on one platform                | The text snapshot: is the test ID there? See the test ID mapping in [Locators](../concepts/locators-and-assertions.md).      |
-| Focus on the wrong element                       | The step screenshots and last keys. An overlay or a different focus engine rule on that platform.                            |
-| `FOCUS_STUCK`, `FOCUS_LOOP`, `FOCUS_UNREACHABLE` | Where focus went, in the message. Stuck: end of a row, a trap, a disabled target. Loop: the target is not in that direction. |
-| Timed out, busy resource named                   | The app never went idle: a poller, animation or player. Exclude the noise in the SDK.                                        |
-| `KEY_UNSUPPORTED`                                | The platform lacks it. Declare `requires`, or configure an override. See [Remote and keys](../concepts/remote-and-keys.md).  |
-| Negative assertion passes, then the bug appears  | It passed too early. Anchor it on a positive assertion. See [Idle](../concepts/idle.md).                                     |
-| Passes on web, fails on a device                 | Compare text snapshots across platforms; check device logs for app errors.                                                   |
-| Launch fails                                     | Driver and device logs; the `app` config for that platform; see [Platforms](../platforms/web.md).                            |
+| Symptom                                                | Look at                                                                                                                               |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
+| Element not found on one platform                      | The text snapshot: is the test ID there? See the test ID mapping in [Locators](../concepts/locators-and-assertions.md).               |
+| Focus on the wrong element                             | The step screenshots and last keys. An overlay or a different focus engine rule on that platform.                                     |
+| `FOCUS_STUCK`, `FOCUS_LOOP`, `FOCUS_UNREACHABLE`       | Where focus went, in the message. Stuck: end of a row, a trap, a disabled target. Loop: the target is not in that direction.          |
+| Timed out, busy resource named                         | The app never went idle: a poller, animation or player. Exclude the noise in the SDK.                                                 |
+| `KEY_UNSUPPORTED`                                      | The platform lacks it. Declare `requires`, or configure an override. See [Remote and keys](../concepts/remote-and-keys.md).           |
+| Negative assertion passes, then the bug appears        | It passed too early. Anchor it on a positive assertion. See [Idle](../concepts/idle.md).                                              |
+| Passes on web, fails on a device                       | Compare text snapshots across platforms; check device logs for app errors.                                                            |
+| Launch fails                                           | Driver and device logs; the `app` config for that platform; see [Platforms](../platforms/web.md).                                     |
+| Fails locally only on reruns, passes on a fresh device | State a warm device carried over. Rerun with `TOETS_REUSE=never`; see [warm devices](../reference/test/docs/devices.md#warm-devices). |
 
 ## Traps
 

@@ -15,7 +15,8 @@ export interface RecordedCall {
 
 /** A spawned process the test controls. */
 export class FakeProcess implements SpawnedProcess {
-  readonly pid = 4242;
+  /** Far above any real pid, so code that signals it can never hit a real process. */
+  readonly pid = 2_147_483_000;
   readonly signals: NodeJS.Signals[] = [];
   readonly exited: Promise<number | null>;
   private resolveExit!: (code: number | null) => void;

@@ -120,6 +120,20 @@ export class Adb {
     }
   }
 
+  /**
+   * What identifies the current install of `pkg`: its code path (a fresh random directory per
+   * install on recent Android) and last update time. `null` when it is not installed.
+   */
+  async installIdentity(pkg: string): Promise<string | null> {
+    const out = await this.shell(['dumpsys', 'package', pkg], { timeoutMs: 30_000 });
+    const at = out.indexOf(`Package [${pkg}]`);
+    if (at < 0) return null;
+    const block = out.slice(at);
+    const codePath = /codePath=(\S+)/.exec(block)?.[1];
+    const updated = /lastUpdateTime=([^\r\n]+)/.exec(block)?.[1]?.trim();
+    return codePath && updated ? `${codePath}@${updated}` : null;
+  }
+
   async isInstalled(pkg: string): Promise<boolean> {
     const res = await this.run(['shell', `pm path ${shellQuote(pkg)}`]);
     return res.exitCode === 0 && res.stdout.includes('package:');
@@ -263,8 +277,10 @@ export class Adb {
     await this.exec(['reverse', `tcp:${port}`, `tcp:${port}`]);
   }
 
-  async removeReverse(port: number): Promise<void> {
-    await this.run(['reverse', '--remove', `tcp:${port}`]);
+  /** Removes a port reverse. Resolves whether it is gone (removed, or there was none). */
+  async removeReverse(port: number): Promise<boolean> {
+    const res = await this.run(['reverse', '--remove', `tcp:${port}`]);
+    return res.exitCode === 0 || /not found/i.test(res.stderr + res.stdout);
   }
 
   async push(local: string, remote: string): Promise<void> {

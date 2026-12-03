@@ -4,7 +4,7 @@ description: The tvOS platform drives apps on Apple TV simulators through Appium
 
 # tvOS
 
-Runs the app on Apple TV simulators through Appium XCUITest. toets manages the Appium server and, by default, the simulators: one per worker, reset between tests. Package: [`@toets/driver-tvos`](../reference/driver-tvos.md).
+Runs the app on Apple TV simulators through Appium XCUITest. toets manages the Appium server and, by default, the simulators: one per worker, kept warm between local runs and fresh on CI ([warm devices](../reference/test/docs/devices.md#warm-devices)). Package: [`@toets/driver-tvos`](../reference/driver-tvos.md).
 
 ```ts
 import { defineConfig, platforms } from '@toets/test';

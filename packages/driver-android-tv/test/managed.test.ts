@@ -1,8 +1,8 @@
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DevicePool, type DeviceReuse, type DeviceStopCommand } from '@toets/core';
 import { describe, expect, it } from 'vitest';
-import { withFileLock } from '../src/devices/lock.js';
 import androidTv from '../src/index.js';
 import {
   avdName,
@@ -16,7 +16,13 @@ const AVD = 'toets_tv_1080p_api33_android-tv';
 
 function setup(
   opts: ManagedProviderOptions = {},
-  extra: { running?: string[]; busyPorts?: number[] } = {},
+  extra: {
+    running?: string[];
+    busyPorts?: number[];
+    reuse?: DeviceReuse;
+    session?: string | null;
+    stateDir?: string;
+  } = {},
 ) {
   const sdkRoot = mkdtempSync(join(tmpdir(), 'toets-sdk-'));
   for (const api of ['31', '33'])
@@ -48,15 +54,39 @@ function setup(
       return 'OK\n';
     });
   const busy = new Set(extra.busyPorts ?? []);
+  const stateDir = extra.stateDir ?? mkdtempSync(join(tmpdir(), 'toets-state-'));
+  // Session `s1` is open (owned by this process).
+  mkdirSync(join(stateDir, 'sessions'), { recursive: true });
+  writeFileSync(
+    join(stateDir, 'sessions', 's1.json'),
+    JSON.stringify({ pid: process.pid, startedAt: 0 }),
+  );
+  // Stop commands of dead devices go through the fake too.
+  const runStop = async (stop: DeviceStopCommand) =>
+    (await runner.run(stop.command, stop.args)).exitCode === 0;
+  const pool = (
+    reuse: DeviceReuse = extra.reuse ?? 'never',
+    session = extra.session === undefined ? 's1' : extra.session,
+  ) => new DevicePool({ platform: 'android-tv', reuse, session, stateDir, runStop });
   const provider = new ManagedDeviceProvider({ abi: 'arm64-v8a', avdHome, ...opts }, sdkRoot, {
     runner,
     env: {},
+    pool: pool(),
     isPortFree: async (p) => !busy.has(p),
     settleMs: 0,
   });
+  /** Another worker process on the same machine (same registry, other locks). */
+  const another = (o: ManagedProviderOptions = opts, reuse?: DeviceReuse) =>
+    new ManagedDeviceProvider({ abi: 'arm64-v8a', avdHome, ...o }, sdkRoot, {
+      runner,
+      env: {},
+      pool: pool(reuse),
+      isPortFree: async (p) => !busy.has(p),
+      settleMs: 0,
+    });
   const emulatorSpawns = () =>
     runner.calls.filter((c) => c.kind === 'spawn').map((c) => c.args.join(' '));
-  return { provider, runner, avdHome, sdkRoot, running, emulatorSpawns };
+  return { provider, another, runner, avdHome, sdkRoot, running, emulatorSpawns, stateDir, pool };
 }
 
 const spec = { platform: 'android-tv' as const, model: 'tv_1080p', osVersion: '33' };
@@ -108,20 +138,22 @@ describe('ManagedDeviceProvider', () => {
     expect(lease.address).toBe('emulator-5558');
   });
 
-  it('reuses a released emulator after restoring the clean snapshot', async () => {
+  it('stops released emulators under never and boots a fresh one for the next worker', async () => {
     const t = setup();
     const lease = await t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
+    expect(t.runner.calls.filter((c) => c.kind === 'spawn').at(-1)!.opts).toMatchObject({
+      detached: false,
+    });
     await lease.release();
     await lease.release();
-    const again = await t.provider.acquire(spec, { workerIndex: 3, parallelIndex: 3 });
-    expect(again.address).toBe(lease.address);
-    expect(t.emulatorSpawns()).toHaveLength(2);
-    expect(t.runner.lines('run').at(-4)).toBe(
-      `adb -s emulator-5554 emu avd snapshot load ${CLEAN_SNAPSHOT}`,
-    );
+    expect(t.runner.lines('run').filter((l) => l.endsWith('emu kill'))).toHaveLength(2);
+    expect(await t.pool().list()).toEqual([]);
+    const again = await t.provider.acquire(spec, { workerIndex: 3, parallelIndex: 0 });
+    expect(again.meta).toMatchObject({ adopted: false });
+    expect(t.emulatorSpawns()).toHaveLength(3);
   });
 
-  it('kills the emulators it booted on dispose', async () => {
+  it('kills the emulators it booted on dispose under never', async () => {
     const t = setup();
     await t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
     await t.provider.dispose();
@@ -129,105 +161,155 @@ describe('ManagedDeviceProvider', () => {
     await expect(t.runner.processes[1]!.exited).resolves.toBe(0);
   });
 
-  it('adopts a running emulator of the same AVD in reuse mode and leaves it running', async () => {
-    const t = setup({ reuse: true }, { running: ['emulator-5590', 'emulator-5600'] });
-    mkdirSync(join(t.avdHome, `${AVD}.avd`, 'snapshots', CLEAN_SNAPSHOT), { recursive: true });
-    writeFileSync(join(t.avdHome, `${AVD}.ini`), '');
-    t.runner.on('emu avd name', (args) =>
-      args[1] === 'emulator-5600' ? `${AVD}\nOK\n` : 'someone_else\nOK\n',
-    );
-    const lease = await t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
-    expect(lease.address).toBe('emulator-5600');
-    expect(t.emulatorSpawns()).toEqual([]);
-    expect(t.runner.lines('run')).toContain(
-      `adb -s emulator-5600 emu avd snapshot load ${CLEAN_SNAPSHOT}`,
-    );
-    await t.provider.dispose();
-    expect(t.runner.lines('run').some((l) => l.endsWith('emu kill'))).toBe(false);
-  });
-
-  it('restarts adopted read-only emulators from the snapshot when they refuse a snapshot load', async () => {
-    const t = setup({ reuse: true }, { running: ['emulator-5600'] });
-    mkdirSync(join(t.avdHome, `${AVD}.avd`, 'snapshots', CLEAN_SNAPSHOT), { recursive: true });
-    writeFileSync(join(t.avdHome, `${AVD}.ini`), '');
-    t.runner
-      .on('emu avd name', `${AVD}\nOK\n`)
-      .on(
-        'emu avd snapshot load',
-        'KO: Snapshot load is disabled because "-read-only" was specified\n',
-      )
-      .on('emu kill', (args) => {
-        const serial = args[1]!;
-        t.running.splice(t.running.indexOf(serial), 1);
-        for (const p of t.runner.processes) if (p.call.args.includes(serial.slice(9))) p.exit(0);
-        return 'OK\n';
-      });
-    const lease = await t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
-    expect(lease.address).toBe('emulator-5600');
-    expect(t.emulatorSpawns()).toEqual([
-      `-avd ${AVD} -port 5600 -no-boot-anim -no-audio -no-window -read-only -snapshot ${CLEAN_SNAPSHOT} -no-snapshot-save`,
-    ]);
-    expect(t.runner.calls.find((c) => c.kind === 'spawn')!.opts).toMatchObject({ detached: true });
-
-    // The next worker gets the same emulator, restarted again without retrying the load.
-    await lease.release();
-    const loads = () => t.runner.lines('run').filter((l) => l.includes('snapshot load')).length;
-    expect(loads()).toBe(1);
-    const again = await t.provider.acquire(spec, { workerIndex: 1, parallelIndex: 0 });
-    expect(again.address).toBe('emulator-5600');
-    expect(t.emulatorSpawns()).toHaveLength(2);
-    expect(loads()).toBe(1);
-    await t.provider.dispose();
-  });
-
-  it('drops an emulator it can not reset and boots a fresh one', async () => {
-    const t = setup();
-    const lease = await t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
-    await lease.release();
-    // The snapshot load fails and the restarted emulator crashes while booting.
-    t.runner
-      .on('emu avd snapshot load', 'KO: snapshot is invalid\n')
-      .on('-s emulator-5554 get-state', 'offline\n');
-    const spawn = t.runner.spawn.bind(t.runner);
-    t.runner.spawn = (file, args, opts) => {
-      const proc = spawn(file, args, opts);
-      if (args.includes('5554')) (proc as unknown as { exit(code: number): void }).exit(1);
-      return proc;
-    };
-    const fresh = await t.provider.acquire(spec, { workerIndex: 1, parallelIndex: 1 });
-    expect(fresh.address).toBe('emulator-5556');
-    // Initial boot (2), the failed restart on 5554, the fresh boot on 5556.
-    expect(t.emulatorSpawns().map((a) => a.split(' ')[3])).toEqual([
-      '5554',
-      '5554',
-      '5554',
-      '5556',
-    ]);
-  });
-
-  it('boots detached in reuse mode when nothing can be adopted', async () => {
-    const t = setup({
-      reuse: true,
-      headless: false,
-      emulatorArgs: ['-gpu', 'swiftshader_indirect'],
-    });
-    await t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
+  it('keeps emulators warm under session and the next worker adopts them as they are', async () => {
+    const t = setup({}, { reuse: 'session' });
+    const first = await t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
     const boot = t.runner.calls.filter((c) => c.kind === 'spawn').at(-1)!;
+    // Detached, output in a file: it outlives the worker.
     expect(boot.opts).toMatchObject({ detached: true });
-    expect(boot.args).not.toContain('-no-window');
-    expect(boot.args.slice(-2)).toEqual(['-gpu', 'swiftshader_indirect']);
+    expect((boot.opts as { logFile?: string }).logFile).toContain('toets-emulator-5554.log');
+    t.running.push(first.address);
+    t.runner.on('emu avd name', `${AVD}\nOK\n`);
+    const kills = () => t.runner.lines('run').filter((l) => l.endsWith('emu kill')).length;
+    // One kill: the cold boot that saved the clean snapshot.
+    expect(kills()).toBe(1);
+    await t.provider.dispose();
+    expect(kills()).toBe(1);
+    expect(await t.pool().list()).toMatchObject([
+      {
+        key: 'android-tv:emulator-5554',
+        address: 'emulator-5554',
+        reuse: 'session',
+        session: 's1',
+        resetsOnStop: true,
+      },
+    ]);
+
+    const next = t.another();
+    const lease = await next.acquire(spec, { workerIndex: 1, parallelIndex: 0 });
+    expect(lease).toMatchObject({ address: 'emulator-5554', meta: { adopted: true } });
+    expect(t.emulatorSpawns()).toHaveLength(2);
+    // No snapshot load: read-only instances refuse it and would restart.
+    expect(t.runner.lines('run').some((l) => l.includes('snapshot load'))).toBe(false);
   });
 
-  it("boots with Playwright's headless setting from the driver module", () => {
+  it('never hands one warm emulator to two workers', async () => {
+    const t = setup({}, { reuse: 'session' });
+    const first = await t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
+    t.running.push(first.address);
+    t.runner.on('emu avd name', `${AVD}\nOK\n`);
+    await first.release();
+
+    const [a, b] = await Promise.all([
+      t.another().acquire(spec, { workerIndex: 1, parallelIndex: 0 }),
+      t.another().acquire(spec, { workerIndex: 2, parallelIndex: 1 }),
+    ]);
+    expect(new Set([a.address, b.address]).size).toBe(2);
+    expect([a.meta.adopted, b.meta.adopted].sort()).toEqual([false, true]);
+  });
+
+  it('drops warm emulators that are gone and boots instead', async () => {
+    const t = setup({}, { reuse: 'session' });
+    await t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
+    await t.provider.dispose();
+    // Not listed by adb any more (closed by hand).
+    const lease = await t.another().acquire(spec, { workerIndex: 1, parallelIndex: 0 });
+    expect(lease.meta).toMatchObject({ adopted: false });
+    expect(t.emulatorSpawns()).toHaveLength(3);
+  });
+
+  it('replaces warm emulators booted with another window mode', async () => {
+    const t = setup({}, { reuse: 'session' });
+    const headless = await t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
+    t.running.push(headless.address);
+    t.runner.on('emu avd name', `${AVD}\nOK\n`).on('emu kill', (args) => {
+      t.running.splice(t.running.indexOf(args[1]!), 1);
+      return 'OK\n';
+    });
+    await t.provider.dispose();
+
+    const headed = t.another({ headless: false });
+    const lease = await headed.acquire(spec, { workerIndex: 1, parallelIndex: 0 });
+    expect(lease.meta).toMatchObject({ adopted: false });
+    expect(t.runner.lines('run')).toContain('adb -s emulator-5554 emu kill');
+    expect(t.emulatorSpawns().at(-1)).not.toContain('-no-window');
+    expect(await t.pool().list()).toMatchObject([{ address: lease.address }]);
+  });
+
+  it('releases the port when the emulator can not be started', async () => {
+    const t = setup();
+    mkdirSync(join(t.avdHome, `${AVD}.avd`, 'snapshots', CLEAN_SNAPSHOT), { recursive: true });
+    writeFileSync(join(t.avdHome, `${AVD}.ini`), '');
+    const spawn = t.runner.spawn.bind(t.runner);
+    t.runner.spawn = () => {
+      throw new Error('EMFILE: too many open files');
+    };
+    await expect(t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 })).rejects.toThrow(
+      'EMFILE',
+    );
+    t.runner.spawn = spawn;
+    const lease = await t.another().acquire(spec, { workerIndex: 1, parallelIndex: 0 });
+    expect(lease.address).toBe('emulator-5554');
+  });
+
+  it('leaves emulators kept under always alone when the window mode changes', async () => {
+    const t = setup({}, { reuse: 'always' });
+    const headless = await t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
+    t.running.push(headless.address);
+    t.runner.on('emu avd name', `${AVD}\nOK\n`);
+    await t.provider.dispose();
+    const kills = () => t.runner.lines('run').filter((l) => l.endsWith('emu kill')).length;
+    const before = kills();
+
+    const headed = t.another({ headless: false }, 'session');
+    const lease = await headed.acquire(spec, { workerIndex: 1, parallelIndex: 0 });
+    expect(lease.address).toBe('emulator-5556');
+    expect(kills()).toBe(before);
+    expect((await t.pool().list()).map((d) => [d.address, d.reuse]).sort()).toEqual([
+      ['emulator-5554', 'always'],
+      ['emulator-5556', 'session'],
+    ]);
+  });
+
+  it('acts as never under session when there is no session', async () => {
+    const t = setup({}, { reuse: 'session', session: null });
+    const provider = new ManagedDeviceProvider(
+      { abi: 'arm64-v8a', avdHome: t.avdHome },
+      t.sdkRoot,
+      {
+        runner: t.runner,
+        env: {},
+        pool: new DevicePool({
+          platform: 'android-tv',
+          reuse: 'session',
+          session: null,
+          stateDir: t.stateDir,
+        }),
+        isPortFree: async () => true,
+        settleMs: 0,
+      },
+    );
+    await provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
+    await provider.dispose();
+    expect(t.runner.lines('run').at(-1)).toBe('adb -s emulator-5554 emu kill');
+  });
+
+  it('boots with the window, arguments and pool from the driver module', async () => {
+    const pool = new DevicePool({ platform: 'android-tv', reuse: 'always', session: null });
     const provider = androidTv.createDeviceProvider?.(
-      { managed: { reuse: true } },
-      { headless: false },
+      { managed: { emulatorArgs: ['-gpu', 'swiftshader_indirect'] } },
+      { headless: false, pool },
     );
     expect(provider).toBeInstanceOf(ManagedDeviceProvider);
-    expect((provider as unknown as { options: ManagedProviderOptions }).options).toEqual({
-      reuse: true,
+    const internals = provider as unknown as {
+      options: ManagedProviderOptions;
+      pool: DevicePool;
+    };
+    expect(internals.options).toEqual({
+      emulatorArgs: ['-gpu', 'swiftshader_indirect'],
       headless: false,
     });
+    expect(internals.pool).toBe(pool);
   });
 
   it('explains a missing system image', async () => {
@@ -330,37 +412,6 @@ describe('avdName', () => {
   it('is a valid AVD name', () => {
     expect(avdName('Television (1080p)', '33', 'google-tv')).toBe(
       'toets_Television__1080p__api33_google-tv',
-    );
-  });
-});
-
-describe('withFileLock', () => {
-  it('serializes concurrent holders', async () => {
-    const dir = join(mkdtempSync(join(tmpdir(), 'toets-lock-')), 'l');
-    const order: string[] = [];
-    const hold = (name: string) =>
-      withFileLock(
-        dir,
-        async () => {
-          order.push(`${name}+`);
-          await new Promise((r) => setTimeout(r, 20));
-          order.push(`${name}-`);
-        },
-        { pollMs: 5 },
-      );
-    await Promise.all([hold('a'), hold('b')]);
-    // Either may win the race; the holds must not interleave.
-    const first = order[0]?.charAt(0);
-    const second = first === 'a' ? 'b' : 'a';
-    expect(order).toEqual([`${first}+`, `${first}-`, `${second}+`, `${second}-`]);
-  });
-
-  it('takes over a lock whose owner process is gone', async () => {
-    const dir = join(mkdtempSync(join(tmpdir(), 'toets-lock-')), 'l');
-    mkdirSync(dir);
-    writeFileSync(join(dir, 'owner'), '999999');
-    await expect(withFileLock(dir, async () => 'ok', { pollMs: 5, timeoutMs: 1000 })).resolves.toBe(
-      'ok',
     );
   });
 });

@@ -28,6 +28,7 @@ export type { ParityReporterOptions } from './reporter.js';
 export type {
   AppTargetConfig,
   CommandDevicesOptions,
+  DeviceReuse,
   IdleOptions,
   KeyOverrides,
   MockServerConfig,

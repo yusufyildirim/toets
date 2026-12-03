@@ -23,7 +23,7 @@ const playwrightTypesFromPeer: Rolldown.Plugin = {
 };
 
 export default defineConfig({
-  entry: ['src/index.ts', 'src/reporter.ts'],
+  entry: ['src/index.ts', 'src/reporter.ts', 'src/session.ts'],
   format: 'esm',
   dts: true,
   deps: {

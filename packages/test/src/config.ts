@@ -252,10 +252,17 @@ function mergeOptions(base: ToetsOptions, over: ToetsOptions): ToetsOptions {
   return { ...mergeRuntimeConfig(base, over), steps: { ...base.steps, ...over.steps } };
 }
 
-/** Absolute path of the reporter module next to this file (`.ts` in source, `.js` built). */
-function parityReporterPath(): string {
+/** Absolute path of a module next to this file (`.ts` in source, `.js` built). */
+function siblingPath(name: string): string {
   const here = fileURLToPath(import.meta.url);
-  return fileURLToPath(new URL(`./reporter${extname(here)}`, import.meta.url));
+  return fileURLToPath(new URL(`./${name}${extname(here)}`, import.meta.url));
+}
+
+/** The toets device session runs before the user's own global setup (see `./session.ts`). */
+function withDeviceSession(globalSetup: PlaywrightTestConfig['globalSetup']): string[] {
+  const own =
+    globalSetup === undefined ? [] : Array.isArray(globalSetup) ? globalSetup : [globalSetup];
+  return [siblingPath('session'), ...own];
 }
 
 function withParityReporter(
@@ -268,14 +275,16 @@ function withParityReporter(
       : typeof reporter === 'string'
         ? [[reporter]]
         : [...reporter];
-  return [...base, [parityReporterPath(), opts]];
+  return [...base, [siblingPath('reporter'), opts]];
 }
 
 /**
  * Playwright's `defineConfig` plus toets: the per-platform `app` entries and shared `toets`
  * options are merged into every `platforms.*()` project, and the parity matrix reporter is
  * added. toets projects default `snapshotPathTemplate` to Playwright's default without the host
- * OS suffix, so baselines match across machines; a top-level or project value wins.
+ * OS suffix, so baselines match across machines; a top-level or project value wins. The toets
+ * device session is prepended to `globalSetup`: it keeps `managed` devices warm for the
+ * Playwright session (see `devices: { mode: 'managed', reuse }`) and stops them when it ends.
  */
 export function defineConfig(config: ToetsConfig): PlaywrightTestConfig {
   const { app, toets, keyboards, parityReport, projects, reporter, ...playwright } = config;
@@ -296,6 +305,7 @@ export function defineConfig(config: ToetsConfig): PlaywrightTestConfig {
   });
   return playwrightDefineConfig({
     ...playwright,
+    globalSetup: withDeviceSession(playwright.globalSetup),
     // The `keyboards` fixture option: projects and `test.use` replace it.
     ...(keyboards === undefined
       ? {}

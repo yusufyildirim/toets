@@ -165,6 +165,7 @@ describe('TvosDriver', () => {
         deviceSet: opts?.deviceSet,
       }),
       freePort: async () => 8123,
+      stateDir: dir,
     };
   });
 
@@ -309,6 +310,59 @@ describe('TvosDriver', () => {
     await rm(join(container, 'tmp'), { recursive: true });
     await driver.reset();
     expect(await folders()).toContain('tmp');
+  });
+
+  describe('on a warm simulator', () => {
+    it('skips the install when the same build is still installed', async () => {
+      const app = join(dir, 'Fixture.app');
+      await mkdir(app);
+      await writeFile(join(app, 'Info.plist'), 'v1');
+      let container = '/Bundle/Application/AAAA/Fixture.app';
+      runner.first('get_app_container', () => ({ stdout: `${container}\n` }));
+      const c = ctx();
+      const withApp = { ...c, app: { ...c.app, app } };
+      const installs = () => runner.lines().filter((l) => l.includes(' install ')).length;
+
+      await (await started({}, withApp)).stop();
+      expect(installs()).toBe(1);
+      await (await started({}, withApp)).stop();
+      expect(installs()).toBe(1);
+      expect(logs.some((l) => l.includes('skipping the install'))).toBe(true);
+
+      // Installed again by someone else (Xcode): reinstall.
+      container = '/Bundle/Application/BBBB/Fixture.app';
+      await (await started({}, withApp)).stop();
+      expect(installs()).toBe(2);
+    });
+
+    it('removes a launch payload a stopped worker left in user defaults', async () => {
+      const driver = await started();
+      const link = driver.deepLinks.translate(new URL('myapp://x'));
+      await driver.launch({ payload: { v: 1 }, deepLink: link });
+      // The worker dies here: no terminate, no stop.
+      const deleteKey =
+        'xcrun simctl --set /simlock/set spawn UDID-1 defaults delete tv.toets.fixture __toets';
+      expect(runner.lines()).not.toContain(deleteKey);
+      await started();
+      expect(runner.lines().filter((l) => l === deleteKey)).toHaveLength(1);
+      await started();
+      expect(runner.lines().filter((l) => l === deleteKey)).toHaveLength(1);
+    });
+
+    it("removes a payload another app's worker left from that app's defaults", async () => {
+      const c = ctx();
+      const other = await started({}, { ...c, app: { ...c.app, bundleId: 'tv.toets.other' } });
+      await other.launch({
+        payload: { v: 1 },
+        deepLink: other.deepLinks.translate(new URL('myapp://x')),
+      });
+      // That worker dies; the next run on this simulator tests another app.
+      await started();
+      const deletes = runner.lines().filter((l) => l.includes(' defaults delete '));
+      expect(deletes).toEqual([
+        'xcrun simctl --set /simlock/set spawn UDID-1 defaults delete tv.toets.other __toets',
+      ]);
+    });
   });
 
   describe('deep links', () => {

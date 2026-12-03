@@ -31,7 +31,7 @@ export default defineConfig({
 
 `launch` terminates the app and starts it with the launch payload (`@toets/protocol`) as launch arguments `-__toets <value>`, where the value is unpadded base64url of the JSON (`encodeLaunchPayloadParam`). The app (or the toets SDK) reads it with `UserDefaults.standard.string(forKey: "__toets")` and decodes it. Payload URLs use `localhost`: the simulator shares the host's network.
 
-A deep link launch (`app.launch({ deepLink })`) opens the URL instead, so the system starts the app for it; launch arguments can not ride along. The payload goes into the app's user defaults (`defaults write <bundleId> __toets <value>`), where the same `UserDefaults` read finds it, and is removed on the next launch, terminate or stop. See [deep links](../../core/docs/deep-links.md).
+A deep link launch (`app.launch({ deepLink })`) opens the URL instead, so the system starts the app for it; launch arguments can not ride along. The payload goes into the app's user defaults (`defaults write <bundleId> __toets <value>`), where the same `UserDefaults` read finds it, and is removed on the next launch, terminate or stop (after a killed worker: when the next worker starts on that simulator). See [deep links](../../core/docs/deep-links.md).
 
 ## Driver options
 

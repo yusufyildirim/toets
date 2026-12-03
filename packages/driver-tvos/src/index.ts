@@ -17,13 +17,16 @@ const tvosDriverModule: DriverModule<TvosDriverOptions> = {
   async createDriver(options, ctx) {
     return new TvosDriver(options, ctx);
   },
-  createDeviceProvider(options) {
-    return createManagedDeviceProvider({
-      ...options.managed,
-      ...(options.deviceSet && options.managed?.deviceSet === undefined
-        ? { deviceSet: options.deviceSet }
-        : {}),
-    });
+  createDeviceProvider(options, ctx) {
+    return createManagedDeviceProvider(
+      {
+        ...options.managed,
+        ...(options.deviceSet && options.managed?.deviceSet === undefined
+          ? { deviceSet: options.deviceSet }
+          : {}),
+      },
+      ctx?.pool ? { pool: ctx.pool } : {},
+    );
   },
 };
 
