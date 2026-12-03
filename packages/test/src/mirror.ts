@@ -15,6 +15,7 @@ import type {
   Browser,
   BrowserContext,
   BrowserContextOptions,
+  LaunchOptions,
   Page,
   PlaywrightWorkerArgs,
   PlaywrightWorkerOptions,
@@ -28,52 +29,86 @@ export type TraceOption = PlaywrightWorkerOptions['trace'];
 type TraceMode = Exclude<TraceOption, string | undefined>['mode'];
 type PlaywrightLibrary = PlaywrightWorkerArgs['playwright'];
 
-/** Longest an update of the mirror page may take; past it the step goes on without one. */
+/** Longest an update of the mirror page may take, waiting for the one before included. */
 const SYNC_TIMEOUT_MS = 15_000;
-/** Longest the headless Chromium may take to start. */
+/** Longest the headless Chromium may take to start, and the mirror page to load. */
 const LAUNCH_TIMEOUT_MS = 30_000;
-/** Longest closing a test's mirror page, or the worker's Chromium, may take. */
-const CLOSE_TIMEOUT_MS = 3_000;
+/**
+ * Longest closing a finished test's mirror page may take. Closing its context writes the
+ * context's trace chunk, which Playwright merges into `trace.zip` once the test's fixtures are
+ * torn down: a close cut short leaves that chunk half written and the trace lost, so this only
+ * catches a Chromium that stopped answering.
+ */
+const CLOSE_MAX_MS = 30_000;
+/** Longest closing the mirror page of a stopped or timed-out test may take. */
+const STOPPED_CLOSE_MS = 5_000;
+/** Longest closing the worker's Chromium may take (its contexts are closed by then). */
+const BROWSER_CLOSE_MS = 3_000;
 /** Until the first tree says otherwise: the common TV viewport. */
 const DEFAULT_VIEWPORT = { width: 1920, height: 1080 };
 
 /**
- * Every browser context option Playwright Test may fill in from `use` when it is not passed
- * (`storageState`, `proxy`, `offline`, `recordVideo` through `contextOptions`, ...). The mirror
- * context passes each one, so the user's web options never reach it.
+ * The mirror Chromium's launch options: every `LaunchOptions` key, so none of the user's
+ * `launchOptions`, `headless` or `channel` (which Playwright Test hands every launch) reaches it.
+ * `handleSIGINT` is off as in Playwright Test: Ctrl+C is the runner's. Only `tracesDir` and
+ * `artifactsDir` come from Playwright Test, for its tracing and the directories UI mode watches.
  */
-const CONTEXT_OPTIONS = [
-  'acceptDownloads',
-  'baseURL',
-  'bypassCSP',
-  'clientCertificates',
-  'colorScheme',
-  'contrast',
-  'deviceScaleFactor',
-  'extraHTTPHeaders',
-  'forcedColors',
-  'geolocation',
-  'hasTouch',
-  'httpCredentials',
-  'ignoreHTTPSErrors',
-  'isMobile',
-  'javaScriptEnabled',
-  'locale',
-  'logger',
-  'offline',
-  'permissions',
-  'proxy',
-  'recordHar',
-  'recordVideo',
-  'reducedMotion',
-  'screen',
-  'serviceWorkers',
-  'storageState',
-  'strictSelectors',
-  'timezoneId',
-  'userAgent',
-  'viewport',
-] as const;
+const LAUNCH_OPTIONS = {
+  args: [],
+  channel: undefined,
+  chromiumSandbox: undefined,
+  downloadsPath: undefined,
+  env: undefined,
+  executablePath: undefined,
+  firefoxUserPrefs: undefined,
+  handleSIGHUP: undefined,
+  handleSIGINT: false,
+  handleSIGTERM: undefined,
+  headless: true,
+  ignoreDefaultArgs: undefined,
+  logger: undefined,
+  proxy: undefined,
+  slowMo: undefined,
+  timeout: LAUNCH_TIMEOUT_MS,
+} satisfies Record<Exclude<keyof LaunchOptions, 'tracesDir' | 'artifactsDir'>, unknown>;
+
+/**
+ * The mirror context's options: every `BrowserContextOptions` key, so none of the user's `use`
+ * options (`storageState`, `proxy`, `offline`, `recordVideo` through `contextOptions`, ...),
+ * which Playwright Test fills into every context that does not pass them, reaches it.
+ */
+const CONTEXT_OPTIONS = {
+  acceptDownloads: false,
+  baseURL: undefined,
+  bypassCSP: undefined,
+  clientCertificates: undefined,
+  colorScheme: undefined,
+  contrast: undefined,
+  deviceScaleFactor: 1,
+  extraHTTPHeaders: undefined,
+  forcedColors: undefined,
+  geolocation: undefined,
+  hasTouch: undefined,
+  httpCredentials: undefined,
+  ignoreHTTPSErrors: undefined,
+  isMobile: undefined,
+  javaScriptEnabled: true,
+  locale: undefined,
+  logger: undefined,
+  offline: false,
+  permissions: undefined,
+  proxy: undefined,
+  recordHar: undefined,
+  recordVideo: undefined,
+  reducedMotion: undefined,
+  screen: undefined,
+  serviceWorkers: 'block',
+  storageState: undefined,
+  strictSelectors: undefined,
+  timezoneId: undefined,
+  userAgent: undefined,
+  viewport: DEFAULT_VIEWPORT,
+} satisfies Record<keyof BrowserContextOptions, unknown>;
 
 /** Compile-time check that every Playwright `TraceMode` is handled. */
 function unknownMode(mode: never): false {
@@ -123,9 +158,11 @@ export function inspectorActive(env: NodeJS.ProcessEnv = process.env): boolean {
   return !!value && value !== '0' && value !== 'false' && value !== 'console';
 }
 
-/** Width and height from a PNG header, or `null`. */
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+/** Width and height from a PNG header, or `null` when `png` is not a PNG. */
 export function pngSize(png: Uint8Array): { width: number; height: number } | null {
-  if (png.length < 24) return null;
+  if (png.length < 24 || PNG_SIGNATURE.some((byte, i) => png[i] !== byte)) return null;
   const view = new DataView(png.buffer, png.byteOffset, png.byteLength);
   const width = view.getUint32(16);
   const height = view.getUint32(20);
@@ -144,6 +181,22 @@ export function mirrorViewport(
 
 const firstLine = (e: unknown): string =>
   (e instanceof Error ? e.message : String(e)).split('\n')[0] ?? '';
+
+/** Playwright's Chromium is not installed: no use launching it again in this worker. */
+const chromiumMissing = (e: unknown): boolean =>
+  /Executable doesn't exist|playwright install/i.test(e instanceof Error ? e.message : String(e));
+
+/**
+ * How long closing a test's mirror page may take: {@link CLOSE_MAX_MS} after a test that
+ * finished, else {@link STOPPED_CLOSE_MS} or a quarter of the test's timeout when that is
+ * shorter, so stopping a run stays fast (its trace may then be left out).
+ * @internal
+ */
+export function mirrorCloseBudget(testInfo: Pick<TestInfo, 'status' | 'timeout'>): number {
+  if (testInfo.status !== 'interrupted' && testInfo.status !== 'timedOut') return CLOSE_MAX_MS;
+  if (!(testInfo.timeout > 0)) return STOPPED_CLOSE_MS;
+  return Math.max(500, Math.min(STOPPED_CLOSE_MS, Math.round(testInfo.timeout / 4)));
+}
 
 /**
  * Serves the mirror page and its frames (screenshot, pseudo-DOM) on 127.0.0.1. The page loads
@@ -177,6 +230,17 @@ class FrameServer {
 
   drop(path: string): void {
     this.files.delete(path);
+  }
+
+  /** Serves frame `n` (its screenshot and pseudo-DOM). */
+  putFrame(n: number, png: Uint8Array, html: string): void {
+    this.put(`/frames/${n}.png`, 'image/png', png);
+    this.put(`/frames/${n}.html`, 'text/html; charset=utf-8', html);
+  }
+
+  dropFrame(n: number): void {
+    this.drop(`/frames/${n}.png`);
+    this.drop(`/frames/${n}.html`);
   }
 
   close(): void {
@@ -220,23 +284,29 @@ export class MirrorHost {
   /**
    * Launches Chromium through Playwright Test's own `playwright` (so its tracing and the
    * directories UI mode watches apply), headless whatever `--headed` says, and with none of
-   * the user's launch options (`channel`, `args`, `proxy`, ...).
+   * the user's launch options (`channel`, `args`, `proxy`, ...). A Chromium that crashes, or
+   * fails to start for another reason than not being installed, is launched again by the next
+   * test that needs it.
    */
   private launch(): Promise<Browser> {
-    this.browser ??= this.playwright.chromium.launch({
-      headless: true,
-      timeout: LAUNCH_TIMEOUT_MS,
-      args: [],
-      channel: undefined,
-      chromiumSandbox: undefined,
-      downloadsPath: undefined,
-      env: undefined,
-      executablePath: undefined,
-      ignoreDefaultArgs: undefined,
-      proxy: undefined,
-      slowMo: undefined,
-    } as unknown as Parameters<PlaywrightLibrary['chromium']['launch']>[0]);
-    return this.browser;
+    if (this.browser) return this.browser;
+    // Keys set to `undefined` on purpose (Playwright's types exclude it): each one replaces the
+    // user's value. `cdpPort` is a launch option Playwright accepts but does not type.
+    const launching = this.playwright.chromium.launch({
+      ...LAUNCH_OPTIONS,
+      cdpPort: undefined,
+    } as unknown as LaunchOptions);
+    this.browser = launching;
+    launching.then(
+      (browser) =>
+        browser.on('disconnected', () => {
+          if (this.browser === launching) this.browser = null;
+        }),
+      (e: unknown) => {
+        if (this.browser === launching && !chromiumMissing(e)) this.browser = null;
+      },
+    );
+    return launching;
   }
 
   frameServer(): Promise<FrameServer> {
@@ -255,24 +325,25 @@ export class MirrorHost {
    * `contextOptions`, so those are cleared too.
    */
   async open(platform: string, extraOptionKeys: readonly string[]): Promise<MirrorPage> {
-    const [browser, server] = await Promise.all([this.launch(), this.frameServer()]);
+    // Chromium first: without it there is nothing to serve frames to.
+    const browser = await this.launch();
+    const server = await this.frameServer();
     const clean: Record<string, undefined> = {};
-    for (const key of [...CONTEXT_OPTIONS, ...extraOptionKeys]) clean[key] = undefined;
+    for (const key of extraOptionKeys) clean[key] = undefined;
     const context = await browser.newContext({
       ...clean,
+      ...CONTEXT_OPTIONS,
       viewport: this.viewport,
-      deviceScaleFactor: 1,
-      javaScriptEnabled: true,
-      offline: false,
-      acceptDownloads: false,
-      serviceWorkers: 'block',
-    } as BrowserContextOptions);
+    } as unknown as BrowserContextOptions);
     try {
       const page = await context.newPage();
-      await page.goto(`${server.origin}/mirror/${encodeURIComponent(platform)}`);
+      // Its own timeout: Playwright Test gives every context the user's `navigationTimeout`.
+      await page.goto(`${server.origin}/mirror/${encodeURIComponent(platform)}`, {
+        timeout: LAUNCH_TIMEOUT_MS,
+      });
       return new MirrorPage(this, server, context, page);
     } catch (e) {
-      await withTimeout(context.close(), CLOSE_TIMEOUT_MS, undefined).catch(() => {});
+      await withTimeout(context.close(), CLOSE_MAX_MS, undefined).catch(() => {});
       throw e;
     }
   }
@@ -287,7 +358,7 @@ export class MirrorHost {
       browser &&
         withTimeout(
           browser.then((b) => b.close()),
-          CLOSE_TIMEOUT_MS,
+          BROWSER_CLOSE_MS,
           undefined,
         ).catch(() => {}),
       server?.then((s) => s.close()).catch(() => {}),
@@ -297,7 +368,8 @@ export class MirrorHost {
 
 /** A test's mirror page. */
 export class MirrorPage {
-  private last: number | null = null;
+  /** Frames on the frame server: the newest, and any a show still in flight may load. */
+  private readonly served = new Set<number>();
   private closed = false;
 
   constructor(
@@ -314,56 +386,73 @@ export class MirrorPage {
   /**
    * Shows a screen: one `page.evaluate` that resolves once the screenshot and pseudo-DOM are
    * painted, so Playwright's before/after snapshots of that call are the screens before and
-   * after. Resolves to why it could not, or `true`.
+   * after. Resolves to why it could not, or `true`. `cancelled` is checked before each step: an
+   * update that timed out does not paint over the one after it (the page also ignores frames
+   * older than the newest it was asked for).
    */
-  async show(png: Uint8Array, tree: UITree, testIdAttribute: string): Promise<true | string> {
+  async show(
+    png: Uint8Array,
+    tree: UITree,
+    testIdAttribute: string,
+    cancelled: () => boolean = () => false,
+  ): Promise<true | string> {
     if (this.closed) return 'the mirror page is closed';
+    if (cancelled()) return 'cancelled';
     const viewport = mirrorViewport(tree, png);
     const current = this.page.viewportSize();
     if (current?.width !== viewport.width || current.height !== viewport.height) {
       await this.page.setViewportSize(viewport);
     }
+    if (this.closed) return 'the mirror page is closed';
+    if (cancelled()) return 'cancelled';
     this.host.viewport = viewport;
     const n = this.host.nextFrame();
-    this.server.put(`/frames/${n}.png`, 'image/png', png);
-    this.server.put(
-      `/frames/${n}.html`,
-      'text/html; charset=utf-8',
-      mirrorTree(tree, testIdAttribute),
-    );
+    this.server.putFrame(n, png, mirrorTree(tree, testIdAttribute));
+    this.served.add(n);
     try {
       const result: unknown = await this.page.evaluate(`toetsMirror(${n})`);
       return result === true ? true : String(result);
     } finally {
-      // Playwright has the frame by now (the trace keeps it as a resource): only the newest
-      // stays served, for a page that loads again.
-      if (this.last !== null) {
-        this.server.drop(`/frames/${this.last}.png`);
-        this.server.drop(`/frames/${this.last}.html`);
-      }
-      this.last = n;
+      // Playwright has the frame by now (the trace keeps it as a resource): older ones are
+      // dropped, the newest stays served for a page that loads again. A closed page keeps none.
+      this.dropFrames((m) => m < n || this.closed);
     }
   }
 
   /**
-   * Closes the page, then its context. The page goes first so Playwright's teardown finds no
-   * page to screenshot (`screenshot: 'only-on-failure'`) or to put in `error-context.md`: the
-   * failure dump already has the screen, in toets terms.
+   * Closes the page, then its context, within `timeoutMs` (see {@link mirrorCloseBudget}):
+   * closing the context writes its trace chunk. The page goes first so Playwright finds no page
+   * for the page snapshot in `error-context.md`: the failure dump has the screen, in toets terms.
    */
-  async close(): Promise<void> {
+  async close(timeoutMs: number = CLOSE_MAX_MS): Promise<void> {
     if (this.closed) return;
     this.closed = true;
     const closing = (async () => {
       await this.page.close().catch(() => {});
       await this.context.close().catch(() => {});
     })();
-    await withTimeout(closing, CLOSE_TIMEOUT_MS, undefined);
-    if (this.last !== null) {
-      this.server.drop(`/frames/${this.last}.png`);
-      this.server.drop(`/frames/${this.last}.html`);
+    await withTimeout(closing, timeoutMs, undefined);
+    this.dropFrames(() => true);
+  }
+
+  private dropFrames(which: (n: number) => boolean): void {
+    for (const n of this.served) {
+      if (!which(n)) continue;
+      this.served.delete(n);
+      this.server.dropFrame(n);
     }
   }
 }
+
+/** What an update of the mirror page came to. */
+interface SyncOutcome {
+  /** The screenshot shown, or `null`. */
+  readonly png: Uint8Array | null;
+  /** Why it could not be shown, or `null`. */
+  readonly problem: string | null;
+}
+
+const TIMED_OUT = Symbol('timed out');
 
 /**
  * A test's mirror: keeps its page in step with the device. Updates never fail a test; the first
@@ -384,11 +473,32 @@ export class Mirror {
 
   /**
    * Shows the current screen. Resolves to the screenshot it showed (reused for step
-   * attachments), or `null`. Updates run one at a time.
+   * attachments), or `null`. Updates run one at a time; each resolves within `timeoutMs` of the
+   * call, waiting for the one before included, and one that times out is cancelled: it shows
+   * nothing once it gets its screenshot.
    */
   sync(reason: 'step' | 'failure', timeoutMs = SYNC_TIMEOUT_MS): Promise<Uint8Array | null> {
-    const run = this.queue.then(() => this.update(reason, timeoutMs));
-    this.queue = run.catch(() => {});
+    const token = { cancelled: false };
+    const work = this.queue.then(() => this.update(token));
+    const run = withTimeout(work, timeoutMs, TIMED_OUT)
+      .catch((e: unknown): SyncOutcome => ({ png: null, problem: firstLine(e) }))
+      .then((result) => {
+        let outcome: SyncOutcome;
+        if (result === TIMED_OUT) {
+          token.cancelled = true;
+          outcome = { png: null, problem: `it took longer than ${timeoutMs}ms` };
+        } else {
+          outcome = result;
+        }
+        if (outcome.problem !== null && !this.page.isClosed && !this.warned) {
+          this.warned = true;
+          this.warn(`trace: the mirror page could not show the screen: ${outcome.problem}`);
+        }
+        this.failureShown = reason === 'failure' && outcome.png !== null;
+        return outcome.png;
+      });
+    // Never rejects; the next update waits for this one at most `timeoutMs`.
+    this.queue = run;
     return run;
   }
 
@@ -397,36 +507,21 @@ export class Mirror {
     if (!this.failureShown) await this.sync('failure', timeoutMs);
   }
 
-  close(): Promise<void> {
-    return this.page.close();
+  /** Closes the page within `timeoutMs` (see {@link mirrorCloseBudget}). */
+  close(timeoutMs?: number): Promise<void> {
+    return this.page.close(timeoutMs);
   }
 
-  private async update(reason: 'step' | 'failure', timeoutMs: number): Promise<Uint8Array | null> {
-    if (this.page.isClosed) return null;
-    const work = (async () => {
-      const [png, tree] = await Promise.all([
-        this.runtime.driver.screenshot(),
-        this.runtime.target.tree(),
-      ]);
-      if (this.page.isClosed) return { png: null, problem: null };
-      const shown = await this.page.show(png, tree, this.testIdAttribute);
-      return shown === true ? { png, problem: null } : { png: null, problem: shown };
-    })();
-    let outcome: { png: Uint8Array | null; problem: string | null };
-    try {
-      outcome = await withTimeout(work, timeoutMs, {
-        png: null,
-        problem: `it took longer than ${timeoutMs}ms`,
-      });
-    } catch (e) {
-      outcome = { png: null, problem: firstLine(e) };
-    }
-    if (outcome.problem !== null && !this.page.isClosed && !this.warned) {
-      this.warned = true;
-      this.warn(`trace: the mirror page could not show the screen: ${outcome.problem}`);
-    }
-    this.failureShown = reason === 'failure' && outcome.png !== null;
-    return outcome.png;
+  private async update(token: { readonly cancelled: boolean }): Promise<SyncOutcome> {
+    const skipped = { png: null, problem: null };
+    if (this.page.isClosed || token.cancelled) return skipped;
+    const [png, tree] = await Promise.all([
+      this.runtime.driver.screenshot(),
+      this.runtime.target.tree(),
+    ]);
+    if (this.page.isClosed || token.cancelled) return skipped;
+    const shown = await this.page.show(png, tree, this.testIdAttribute, () => token.cancelled);
+    return shown === true ? { png, problem: null } : { png: null, problem: shown };
   }
 }
 
@@ -450,7 +545,7 @@ export async function syncMirrorOnFailure(testInfo: TestInfo | null): Promise<vo
 /** Why the mirror page could not open, for the `warning` annotation. */
 export function mirrorUnavailable(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
-  if (/Executable doesn't exist|playwright install/i.test(message)) {
+  if (chromiumMissing(error)) {
     return "trace: no mirror page, Playwright's Chromium is not installed (run `npx playwright install chromium`); the trace has steps and attachments only";
   }
   return `trace: no mirror page (${firstLine(message)}); the trace has steps and attachments only`;

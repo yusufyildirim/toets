@@ -18,6 +18,7 @@ import { explainForRunner, withExplainedErrors } from './errors.js';
 import {
   inspectorActive,
   Mirror,
+  mirrorCloseBudget,
   MirrorHost,
   mirrorUnavailable,
   setMirror,
@@ -124,8 +125,9 @@ function notAToetsProject(project: string): ToetsError {
 
 /**
  * Turns every action into a boxed `test.step`, with optional per-step artifacts. With a mirror
- * page (a native trace), the screen after each top-level action is shown on it: nested actions
- * (the keys of a `fill`) show their parent's.
+ * page (a native trace), the screen after each top-level toets action is shown on it: actions
+ * toets runs inside another (the keys of a `fill`, the presses of `pressUntilFocused`) show their
+ * parent's. Depth counts toets actions only: actions in a `test.step` each show their own.
  */
 function stepHooks(
   runtime: AppRuntime,
@@ -246,7 +248,9 @@ const MIRROR_FAILURE_MAX_MS = 10_000;
 
 /**
  * The test's mirror page, when Playwright records a trace of a native test (see `mirror.ts`).
- * Chromium that can not start leaves the trace without one and adds a `warning`.
+ * Chromium that can not start leaves the trace without one and adds a `warning`. A test that
+ * continues a serial group starts on the screen the previous test left, so that is shown at
+ * once; any other test starts with a black page until its first action (`launch`).
  */
 async function openMirror(
   host: MirrorHost,
@@ -256,6 +260,7 @@ async function openMirror(
     readonly testIdAttribute: string;
     readonly contextOptions: object | undefined;
     readonly testInfo: TestInfo;
+    readonly continued: boolean;
     readonly warn: (message: string) => void;
   },
 ): Promise<Mirror | undefined> {
@@ -265,7 +270,9 @@ async function openMirror(
   if (!traceRecords(opts.trace, opts.testInfo) || inspectorActive()) return undefined;
   try {
     const page = await host.open(platform, Object.keys(opts.contextOptions ?? {}));
-    return new Mirror(page, runtime, opts.testIdAttribute, opts.warn);
+    const mirror = new Mirror(page, runtime, opts.testIdAttribute, opts.warn);
+    if (opts.continued) await mirror.sync('step');
+    return mirror;
   } catch (e) {
     opts.warn(mirrorUnavailable(e));
     return undefined;
@@ -385,7 +392,8 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
       const options = worker.config.options;
 
       const group = serialGroupOf(testInfo);
-      if (group === null || group !== worker.lastGroup) {
+      const continued = group !== null && group === worker.lastGroup;
+      if (!continued) {
         await runtime.isolate();
       } else {
         // Same serial group: keep the app, its SDK session and mock handlers.
@@ -410,6 +418,7 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
           testIdAttribute,
           contextOptions,
           testInfo,
+          continued,
           warn,
         });
         setMirror(testInfo, mirror);
@@ -431,7 +440,7 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
           await mirror.syncFailure(Math.min(failureDumpBudget(testInfo), MIRROR_FAILURE_MAX_MS));
         }
         setMirror(testInfo, undefined);
-        await mirror?.close();
+        await mirror?.close(mirrorCloseBudget(testInfo));
         if (failed) await attachFailure(runtime, testInfo, warn);
         const logs = await runtime.takeLogs();
         if (logs.length)
@@ -442,7 +451,7 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
         await attachNetwork(runtime, testInfo);
       } finally {
         setMirror(testInfo, undefined);
-        await mirror?.close();
+        await mirror?.close(mirrorCloseBudget(testInfo));
         await recording?.finish(testInfo);
       }
     },

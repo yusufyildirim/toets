@@ -7,10 +7,14 @@ import {
   type UINode,
   type UITree,
 } from '@toets/core';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { mirrorShell, mirrorTree, ownText } from '../../src/mirror-html.js';
 import {
   inspectorActive,
+  Mirror,
+  mirrorCloseBudget,
+  MirrorHost,
+  MirrorPage,
   mirrorUnavailable,
   mirrorViewport,
   pngSize,
@@ -18,6 +22,16 @@ import {
 } from '../../src/mirror.js';
 
 let refs = 0;
+
+/** The first 24 bytes of a PNG of the given size. */
+function pngHeader(width: number, height: number): Uint8Array {
+  const png = new Uint8Array(24);
+  png.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const view = new DataView(png.buffer);
+  view.setUint32(16, width);
+  view.setUint32(20, height);
+  return png;
+}
 
 /** A UI tree node: visible, enabled, text as drivers report it (own text plus children's). */
 function node(
@@ -171,17 +185,26 @@ describe('mirror page gating', () => {
   });
 
   it('sizes the page in tree units, falling back to the screenshot', () => {
-    const png = new Uint8Array(24);
-    const view = new DataView(png.buffer);
-    view.setUint32(16, 3840);
-    view.setUint32(20, 2160);
+    const png = pngHeader(3840, 2160);
     expect(pngSize(png)).toEqual({ width: 3840, height: 2160 });
+    // Not a PNG (a JPEG, an error page): no size.
+    const notPng = png.slice();
+    notPng[1] = 0;
+    expect(pngSize(notPng)).toBeNull();
     const tree = home();
     expect(mirrorViewport(tree, png)).toEqual({ width: 1920, height: 1080 });
     expect(mirrorViewport({ ...tree, viewport: { width: 0, height: 0 } }, png)).toEqual({
       width: 3840,
       height: 2160,
     });
+  });
+
+  it('bounds closing the page only for a stopped or timed-out test', () => {
+    expect(mirrorCloseBudget({ status: 'passed', timeout: 30_000 })).toBe(30_000);
+    expect(mirrorCloseBudget({ status: 'failed', timeout: 1_000 })).toBe(30_000);
+    expect(mirrorCloseBudget({ status: 'interrupted', timeout: 0 })).toBe(5_000);
+    expect(mirrorCloseBudget({ status: 'timedOut', timeout: 8_000 })).toBe(2_000);
+    expect(mirrorCloseBudget({ status: 'timedOut', timeout: 1_000 })).toBe(500);
   });
 
   it('explains a missing Chromium', () => {
@@ -231,6 +254,19 @@ describe('mirror page in Chromium', () => {
       chain: [{ kind: 'text', value: '2025 · Comedy', exact: true }],
       locate: (p) => p.getByText('2025 · Comedy', { exact: true }),
     },
+    // Text across children: the DOM joins them with spaces, as the tree does.
+    {
+      chain: [{ kind: 'text', value: 'Paper Planes 2025 · Comedy', exact: true }],
+      locate: (p) => p.getByText('Paper Planes 2025 · Comedy', { exact: true }),
+    },
+    {
+      chain: [{ kind: 'text', value: 'Planes 2025' }],
+      locate: (p) => p.getByText('Planes 2025'),
+    },
+    {
+      chain: [{ kind: 'text', value: 'Home Settings', exact: true }],
+      locate: (p) => p.getByText('Home Settings', { exact: true }),
+    },
     { chain: [{ kind: 'text', value: /^Home$/ }], locate: (p) => p.getByText(/^Home$/) },
     {
       chain: [
@@ -267,5 +303,213 @@ describe('mirror page in Chromium', () => {
       return el?.closest('[data-testid]')?.getAttribute('data-testid');
     });
     expect(hit).toBe('card_2');
+  });
+});
+
+describe('mirror page text in Chromium', () => {
+  it("joins a node's own text and its children's with spaces, as the tree does", async () => {
+    const tree: UITree = {
+      root: node(rect(0, 0, 400, 100), { testId: 'row', text: 'Continue Card A Card B' }, [
+        node(rect(0, 50, 200, 50), { testId: 'a', text: 'Card A' }),
+        node(rect(200, 50, 200, 50), { testId: 'b', text: 'Card B' }),
+      ]),
+      viewport: { width: 400, height: 100 },
+    };
+    expect(ownText(tree.root)).toBe('Continue');
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage({ viewport: tree.viewport });
+      await page.setContent(mirrorShell('test'));
+      await page.evaluate(
+        (html) => {
+          const layer = document.querySelector('.toets-tree');
+          if (layer) layer.innerHTML = html;
+        },
+        mirrorTree(tree, 'data-testid'),
+      );
+      for (const value of ['Continue Card A', 'Card A Card B', 'Continue Card A Card B']) {
+        const expected = evaluateChain(tree, [{ kind: 'text', value }]);
+        expect(await page.getByText(value).count(), value).toBe(expected.length);
+        expect(expected.length, value).toBeGreaterThan(0);
+      }
+    } finally {
+      await browser.close();
+    }
+  }, 60_000);
+
+  it('never paints a frame older than the newest one asked for', async () => {
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage({ viewport: { width: 10, height: 10 } });
+      // Frame 1 loads slowly; frame 2 is asked for while it loads.
+      let release: () => void = () => {};
+      const slow = new Promise<void>((r) => (release = r));
+      const png = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+        'base64',
+      );
+      await page.route('http://mirror.test/**', async (route) => {
+        const path = new URL(route.request().url()).pathname;
+        if (path === '/mirror/x')
+          return route.fulfill({ contentType: 'text/html', body: mirrorShell('x') });
+        const frame = /^\/frames\/(\d+)\.(png|html)$/.exec(path);
+        if (!frame) return route.fulfill({ status: 404 });
+        if (frame[1] === '1') await slow;
+        return frame[2] === 'png'
+          ? route.fulfill({ contentType: 'image/png', body: png })
+          : route.fulfill({ contentType: 'text/html', body: `<i>frame ${frame[1]}</i>` });
+      });
+      await page.goto('http://mirror.test/mirror/x');
+      const first = page.evaluate('toetsMirror(1)');
+      await page.waitForTimeout(100);
+      expect(await page.evaluate('toetsMirror(2)')).toBe(true);
+      release();
+      expect(await first).toBe('a newer frame is shown');
+      expect(await page.evaluate('toetsMirror(1)')).toBe('a newer frame is shown');
+      expect(await page.locator('.toets-tree').innerHTML()).toBe('<i>frame 2</i>');
+    } finally {
+      await browser.close();
+    }
+  }, 60_000);
+});
+
+/** A promise and the functions that settle it. */
+function deferred<T>(): { promise: Promise<T>; resolve: (v: T) => void } {
+  let resolve: (v: T) => void = () => {};
+  const promise = new Promise<T>((r) => (resolve = r));
+  return { promise, resolve };
+}
+
+const smallTree: UITree = {
+  root: node(rect(0, 0, 10, 10), { testId: 'x' }),
+  viewport: { width: 10, height: 10 },
+};
+
+/** A MirrorPage over fakes: the frame server's frames and the page's `toetsMirror` calls. */
+function fakePage(evaluate: (n: number) => Promise<unknown> = () => Promise.resolve(true)) {
+  const served = new Set<number>();
+  const calls: number[] = [];
+  const server = {
+    putFrame: (n: number) => served.add(n),
+    dropFrame: (n: number) => served.delete(n),
+  };
+  const page = {
+    viewportSize: () => ({ width: 10, height: 10 }),
+    setViewportSize: () => Promise.resolve(),
+    evaluate: (expression: string) => {
+      const n = Number(/toetsMirror\((\d+)\)/.exec(expression)?.[1]);
+      calls.push(n);
+      return evaluate(n);
+    },
+    close: () => Promise.resolve(),
+  };
+  const context = { close: () => Promise.resolve() };
+  let frames = 0;
+  const host = { viewport: { width: 10, height: 10 }, nextFrame: () => ++frames };
+  const mirrorPage = new MirrorPage(
+    host as unknown as MirrorHost,
+    server as never,
+    context as never,
+    page as never,
+  );
+  return { mirrorPage, served, calls };
+}
+
+describe('mirror page updates', () => {
+  it('keeps only the newest frame served, and none once closed mid-update', async () => {
+    const pending = deferred<unknown>();
+    const { mirrorPage, served } = fakePage((n) =>
+      n === 2 ? pending.promise : Promise.resolve(true),
+    );
+    expect(await mirrorPage.show(pngHeader(10, 10), smallTree, 'data-testid')).toBe(true);
+    expect([...served]).toEqual([1]);
+    const showing = mirrorPage.show(pngHeader(10, 10), smallTree, 'data-testid');
+    await vi.waitFor(() => expect([...served]).toEqual([1, 2]));
+    await mirrorPage.close();
+    pending.resolve(true);
+    await showing;
+    expect([...served]).toEqual([]);
+  });
+
+  it('bounds an update by its timeout, waiting for the one before included', async () => {
+    const screenshot = deferred<Uint8Array>();
+    const shots = [screenshot.promise, Promise.resolve(pngHeader(10, 10))];
+    const runtime = {
+      driver: { screenshot: () => shots.shift() ?? Promise.resolve(pngHeader(10, 10)) },
+      target: { tree: () => Promise.resolve(smallTree) },
+    };
+    const warnings: string[] = [];
+    const { mirrorPage, calls } = fakePage();
+    const mirror = new Mirror(mirrorPage, runtime as never, 'data-testid', (m) => warnings.push(m));
+    // A step update whose screenshot hangs past its timeout.
+    const stuck = mirror.sync('step', 200);
+    const started = Date.now();
+    // The failure update queued behind it resolves within its own budget all the same.
+    await mirror.syncFailure(100);
+    expect(Date.now() - started).toBeLessThan(180);
+    expect(await stuck).toBeNull();
+    expect(warnings).toEqual([
+      'trace: the mirror page could not show the screen: it took longer than 100ms',
+    ]);
+    // The timed-out update shows nothing once its screenshot arrives; the next one does.
+    screenshot.resolve(pngHeader(10, 10));
+    expect(await mirror.sync('step', 1_000)).not.toBeNull();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(calls).toEqual([1]);
+  });
+});
+
+describe('mirror browser', () => {
+  /** A MirrorHost over a fake `playwright` whose launches play out `outcomes`. */
+  function fakeHost(outcomes: (Error | 'ok')[]) {
+    let launches = 0;
+    const browsers: { emit: () => void }[] = [];
+    const playwright = {
+      chromium: {
+        launch: () => {
+          launches++;
+          const outcome = outcomes.shift() ?? 'ok';
+          if (outcome instanceof Error) return Promise.reject(outcome);
+          let onDisconnected = () => {};
+          const browser = {
+            on: (_event: string, listener: () => void) => (onDisconnected = listener),
+            newContext: () =>
+              Promise.resolve({
+                newPage: () => Promise.resolve({ goto: () => Promise.resolve() }),
+                close: () => Promise.resolve(),
+              }),
+            close: () => Promise.resolve(),
+          };
+          browsers.push({ emit: () => onDisconnected() });
+          return Promise.resolve(browser);
+        },
+      },
+    };
+    const host = new MirrorHost(playwright as never);
+    return { host, browsers, launches: () => launches };
+  }
+
+  it('launches again after a crash or a failed start, not after a missing Chromium', async () => {
+    const { host, browsers, launches } = fakeHost([new Error('Timeout 30000ms exceeded')]);
+    try {
+      await expect(host.open('tvos', [])).rejects.toThrow(/Timeout/);
+      await host.open('tvos', []);
+      await host.open('tvos', []);
+      expect(launches()).toBe(2);
+      browsers[0]?.emit();
+      await host.open('tvos', []);
+      expect(launches()).toBe(3);
+    } finally {
+      await host.close();
+    }
+
+    const missing = fakeHost([new Error("browserType.launch: Executable doesn't exist at /x")]);
+    try {
+      await expect(missing.host.open('tvos', [])).rejects.toThrow(/Executable/);
+      await expect(missing.host.open('tvos', [])).rejects.toThrow(/Executable/);
+      expect(missing.launches()).toBe(1);
+    } finally {
+      await missing.host.close();
+    }
   });
 });

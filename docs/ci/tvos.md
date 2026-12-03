@@ -31,6 +31,8 @@ jobs:
           cp -R build/xcode/Build/Products/Debug-appletvsimulator/Example.app build/
 
       - run: npm ci
+      # Traces (`trace: 'on-first-retry'`, ...) show the device through Playwright's Chromium.
+      - run: npx playwright install chromium
       - run: npx playwright test --project=tvos
 
       - uses: actions/upload-artifact@v4
@@ -48,6 +50,7 @@ jobs:
 - **Pin Xcode** and the tvOS runtime together; match `osVersion` in your config. Runner images change their default Xcode over time.
 - **Managed mode** creates and boots Apple TV simulators and shuts each down when its worker is done: on CI (`CI` set) the reuse policy is `never`, so no run inherits a warm simulator. On 3-4 vCPU Apple Silicon runners, 1 worker per job sharded across jobs (`--shard=1/3`) avoids CPU contention.
 - **Build once, for the runner's architecture.** Compile only `arm64` on Apple Silicon runners (`ARCHS=arm64 ONLY_ACTIVE_ARCH=YES`) to cut build time, and pass the `.app` bundle (as a tar archive to preserve symlinks and permissions) as an artifact to E2E jobs.
+- **Traces need Playwright's Chromium.** A native trace shows the device on a page in Playwright's headless Chromium ([native traces](../reference/test/docs/reporting.md#native-traces-the-mirror-page)). Without it the tests still run, and their traces have steps and attachments only, with a `warning` annotation. Drop the install step if you never record traces.
 - **Cache** WebDriverAgent and Appium drivers; see [Caching](./caching.md).
 
 ## Traps

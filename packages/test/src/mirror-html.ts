@@ -10,8 +10,10 @@ export const NODE_TAG = 'toets-node';
 /**
  * The mirror page itself, loaded once per test. `toetsMirror(n)` shows frame `n`: it loads the
  * frame's screenshot and pseudo-DOM, swaps both in and resolves once they are painted, so the
- * snapshot Playwright takes after the call shows the new screen. It never rejects: it resolves
- * to `true`, or to why the frame could not be shown.
+ * snapshot Playwright takes after the call shows the new screen. Frames are numbered in the order
+ * they are taken: a frame older than the newest one asked for is never painted, so a late update
+ * can not paint over a newer screen. It never rejects: it resolves to `true`, or to why the frame
+ * could not be shown.
  */
 export function mirrorShell(title: string): string {
   return `<!doctype html>
@@ -33,7 +35,10 @@ ${NODE_TAG}[data-toets-focused] { outline: 2px solid rgba(255, 0, 255, 0.85); ou
 <img class="toets-screen" alt="">
 <div class="toets-tree"></div>
 <script>
+let newest = 0;
 window.toetsMirror = async (n) => {
+  if (n <= newest) return 'a newer frame is shown';
+  newest = n;
   const show = async () => {
     const image = new Image();
     image.className = 'toets-screen';
@@ -43,6 +48,7 @@ window.toetsMirror = async (n) => {
       fetch('/frames/' + n + '.html').then((r) => (r.ok ? r.text() : Promise.reject(new Error('HTTP ' + r.status)))),
       image.decode(),
     ]);
+    if (n !== newest) return 'a newer frame is shown';
     const tree = document.createElement('div');
     tree.className = 'toets-tree';
     tree.innerHTML = html;
@@ -85,6 +91,10 @@ const round = (n: number): number => Math.round(n * 100) / 100;
  * toets selects by becomes something Playwright's locator generator uses: the test ID (in
  * `testIdAttribute`) and the node's own text. State goes in `data-toets-*` attributes, which no
  * generated locator uses; no roles or labels (VISION decision 6).
+ *
+ * A space separates a node's own text from its children and the children from each other:
+ * Playwright's element text concatenates descendants as they are, while a UI tree node's text
+ * joins them with spaces, so `getByText('Paper Planes 2025')` finds a card in both.
  * @internal
  */
 export function mirrorTree(tree: UITree, testIdAttribute: string): string {
@@ -108,7 +118,10 @@ export function mirrorTree(tree: UITree, testIdAttribute: string): string {
     out.push(`<${NODE_TAG} ${attrs.join(' ')}>`);
     const text = ownText(node);
     if (text) out.push(escapeHtml(text));
-    for (const child of node.children) render(child, b);
+    node.children.forEach((child, i) => {
+      if (text || i > 0) out.push(' ');
+      render(child, b);
+    });
     out.push(`</${NODE_TAG}>`);
   };
   render(tree.root, { x: 0, y: 0 });
