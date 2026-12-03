@@ -62,7 +62,11 @@ export interface AndroidTvDriverOptions {
   readonly remote?: RemoteProfile;
   /** Which logcat lines `drainLogs()` returns, or `false` to not collect. Default `app`. */
   readonly logcat?: LogcatScope | false;
-  readonly video?: VideoOptions;
+  /**
+   * Screen recording settings. Whether a test records is Playwright's `video` option
+   * (`use: { video: 'retain-on-failure' }`), not this.
+   */
+  readonly recording?: ScreenRecordOptions;
   /** Settings for the `managed` device provider. */
   readonly managed?: ManagedDeviceOptions;
 }
@@ -81,7 +85,8 @@ export interface AppiumOptions {
   readonly settings?: Readonly<Record<string, unknown>>;
 }
 
-export interface VideoOptions {
+/** Settings of `screenrecord` recordings (`recording`). */
+export interface ScreenRecordOptions {
   /** Bit rate in bits per second. Default 4 000 000. */
   readonly bitRate?: number;
   /** `ffmpeg` binary used to join recordings longer than 180 s. Default: none. */

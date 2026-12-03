@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -19,6 +19,7 @@ import {
   type PlatformEvent,
   type PressOptions,
   type Rect,
+  type RecordingOptions,
   type Selector,
   type SelectorChain,
   type UITree,
@@ -46,7 +47,9 @@ import { LogBuffer, consoleLevel } from './logs.js';
 import { resolveOptions, type ResolvedWebOptions, type WebDriverOptions } from './options.js';
 
 /** Context for {@link createWebDriver}; the toets runner passes a full `DriverCreateContext`. */
-export type WebDriverContext = Partial<Pick<DriverCreateContext, 'app' | 'artifactsDir' | 'log'>>;
+export type WebDriverContext = Partial<
+  Pick<DriverCreateContext, 'app' | 'artifactsDir' | 'headless' | 'log'>
+>;
 
 interface Session {
   readonly page: Page;
@@ -118,6 +121,7 @@ export class WebDriver implements Driver {
   readonly #opts: ResolvedWebOptions;
   readonly #agentConfig: AgentConfig;
   readonly #artifactsDir: string;
+  readonly #headless: boolean | undefined;
   readonly #log: (message: string) => void;
   readonly #logs = new LogBuffer();
   readonly #origins = new Set<string>();
@@ -132,6 +136,7 @@ export class WebDriver implements Driver {
       testIdAttribute: options.testIdAttribute,
     };
     this.#artifactsDir = ctx.artifactsDir ?? join(tmpdir(), 'toets-driver-web');
+    this.#headless = ctx.headless;
     this.#log = ctx.log ?? (() => {});
     this.capabilities = new Set([...keyCapabilities(options.keys), ...BASE_CAPABILITIES]);
   }
@@ -360,8 +365,11 @@ export class WebDriver implements Driver {
     }
   }
 
-  /** Starts recording the page (Playwright screencast, WebM) into the artifacts directory. */
-  async startRecording(): Promise<void> {
+  /**
+   * Starts recording the page (Playwright screencast, WebM) into the artifacts directory, at
+   * `opts.size` or the viewport size, and `opts.fps` or Playwright's default rate.
+   */
+  async startRecording(opts: RecordingOptions = {}): Promise<void> {
     const { page } = this.#require();
     if (this.#recording !== null) {
       throw new ToetsError('WEB_RECORDING_ACTIVE', 'A recording is already running.', {
@@ -370,8 +378,12 @@ export class WebDriver implements Driver {
     }
     await mkdir(this.#artifactsDir, { recursive: true });
     const path = join(this.#artifactsDir, `web-${randomUUID()}.webm`);
-    const size = page.viewportSize();
-    await page.screencast.start(size ? { path, size } : { path });
+    const size = opts.size ?? page.viewportSize();
+    await page.screencast.start({
+      path,
+      ...(size ? { size } : {}),
+      ...(opts.fps ? { fps: opts.fps } : {}),
+    });
     this.#recording = path;
   }
 
@@ -385,7 +397,12 @@ export class WebDriver implements Driver {
       });
     }
     this.#recording = null;
-    await page.screencast.stop();
+    try {
+      await page.screencast.stop();
+    } catch (error) {
+      await rm(path, { force: true });
+      throw error;
+    }
     return path;
   }
 
@@ -428,7 +445,11 @@ export class WebDriver implements Driver {
           break;
         }
         case 'launch': {
-          const browser = await chromium.launch(source.launchOptions);
+          // `launchOptions.headless` (driver option) wins over the runner's `headless`.
+          const browser = await chromium.launch({
+            ...(this.#headless === undefined ? {} : { headless: this.#headless }),
+            ...source.launchOptions,
+          });
           close = () => browser.close();
           const context = await browser
             .newContext(source.contextOptions)

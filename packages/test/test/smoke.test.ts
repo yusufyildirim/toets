@@ -4,13 +4,14 @@
  * fixture, steps, requires skipping, serial sharing, SDK and mock wiring, matchers, snapshot
  * baselines, failure dumps and the parity matrix.
  */
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { ParityMatrix } from '../src/reporter.js';
+import type { ResultStatus, StepAttachments } from './e2e/smoke-reporter.js';
 
 const here = dirname(new URL(import.meta.url).pathname);
 const config = join(here, 'e2e', 'playwright.config.ts');
@@ -48,6 +49,41 @@ function playwright(dir: string, args: string[], env: Record<string, string> = {
   };
 }
 
+/** Runs Playwright and stops it like Ctrl+C once the running test writes `started`. */
+async function playwrightStopped(
+  dir: string,
+  args: string[],
+  env: Record<string, string>,
+): Promise<RunResult> {
+  const out = join(root, dir);
+  const child = spawn(process.execPath, [cli, 'test', '-c', config, ...args], {
+    cwd: here,
+    env: {
+      ...process.env,
+      NODE_OPTIONS: '--conditions=@toets/source',
+      TOETS_SMOKE_DIR: out,
+      CI: '',
+      ...env,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  child.stdout.on('data', (d: Buffer) => (output += d.toString()));
+  child.stderr.on('data', (d: Buffer) => (output += d.toString()));
+  const exited = new Promise<number | null>((resolve) => child.once('exit', resolve));
+  const deadline = Date.now() + 60_000;
+  while (!existsSync(join(out, 'started')) && Date.now() < deadline && child.exitCode === null) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  if (!existsSync(join(out, 'started'))) {
+    child.kill('SIGKILL');
+    await exited;
+    throw new Error(`The test never started (exit code ${child.exitCode}):\n${output}`);
+  }
+  child.kill('SIGINT');
+  return { status: await exited, output, dir: out };
+}
+
 interface JsonAttachment {
   name: string;
   contentType: string;
@@ -57,6 +93,7 @@ interface JsonAttachment {
 interface JsonResult {
   status: string;
   attachments: JsonAttachment[];
+  annotations: { type: string; description?: string }[];
   errors: { message?: string }[];
   steps?: JsonStep[];
 }
@@ -107,6 +144,18 @@ function tests(
 const stepTitles = (steps: JsonStep[] = []): string[] =>
   steps.flatMap((s) => [s.title, ...stepTitles(s.steps)]);
 
+const stepAttachments = (dir: string): StepAttachments[] =>
+  JSON.parse(readFileSync(join(dir, 'steps.json'), 'utf8')) as StepAttachments[];
+
+/** Every file under `dir` whose name matches, recursively (hidden folders included). */
+function filesMatching(dir: string, pattern: RegExp): string[] {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { recursive: true, encoding: 'utf8' }).filter((f) => pattern.test(f));
+}
+
+const driverContext = (dir: string, platform: string): unknown =>
+  JSON.parse(readFileSync(join(dir, `${platform}-driver-context.json`), 'utf8'));
+
 describe('@toets/test end to end', () => {
   let first: RunResult;
   beforeAll(() => {
@@ -150,7 +199,53 @@ describe('@toets/test end to end', () => {
     expect(titles).toContain('launch');
     expect(titles).toContain("pressUntilFocused RIGHT getByTestId('card_2')");
     expect(titles).toContain('press SELECT');
-    expect(web?.result.attachments.some((a) => a.name === 'step-snapshot')).toBe(true);
+    // On the step itself (Playwright lists step attachments on the test as well), from a file,
+    // and no temporary files left behind.
+    const select = stepAttachments(first.dir).find(
+      (s) =>
+        s.project === 'web' &&
+        s.test === 'opens details from the rail' &&
+        s.step === 'press SELECT',
+    );
+    expect(select?.attachments).toEqual([
+      { name: 'screenshot', contentType: 'image/png', path: expect.stringMatching(/\.png$/) },
+      { name: 'snapshot', contentType: 'text/yaml', path: expect.stringMatching(/\.yaml$/) },
+    ]);
+    const [png, yaml] = select?.attachments ?? [];
+    expect(
+      readFileSync(png?.path ?? '')
+        .subarray(1, 4)
+        .toString(),
+    ).toBe('PNG');
+    expect(readFileSync(yaml?.path ?? '', 'utf8')).toContain('details_title');
+    expect(filesMatching(join(first.dir, 'test-results'), /\.toets-step-/)).toEqual([]);
+  });
+
+  it("follows Playwright's video and headless options", () => {
+    // `retain-on-failure`: every test passed, so no video is kept and none is left behind.
+    const videos = tests(first.dir).filter((t) =>
+      t.result.attachments.some((a) => a.name === 'video'),
+    );
+    expect(videos).toEqual([]);
+    expect(filesMatching(join(first.dir, 'test-results'), /\.mp4$/)).toEqual([]);
+    // Playwright's default `headless: true` reaches the driver.
+    expect(driverContext(first.dir, 'web')).toEqual({ headless: true });
+  });
+
+  it('never fails a test over a broken recording, and says so', () => {
+    // The fake tvOS recorder fails every stop; its tests still pass, with a warning.
+    const tvos = tests(first.dir).filter(
+      (t) => t.project === 'tvos' && t.result.status === 'passed',
+    );
+    expect(tvos.length).toBeGreaterThan(0);
+    for (const t of tvos) {
+      expect(t.result.annotations).toContainEqual({
+        type: 'warning',
+        description: expect.stringMatching(
+          /^video: the recording could not be stopped: The recording at .* is empty\.$/,
+        ),
+      });
+    }
   });
 
   it('attaches the mock server traffic as a HAR', () => {
@@ -193,7 +288,7 @@ describe('@toets/test end to end', () => {
   });
 
   it('attaches a failure dump and explains the failure', { timeout: 150_000 }, () => {
-    const failed = playwright('fail', ['--project=web'], { TOETS_SMOKE_MODE: 'fail' });
+    const failed = playwright('fail', ['--project=web', '--headed'], { TOETS_SMOKE_MODE: 'fail' });
     expect(failed.status).toBe(1);
     const [t, thrown] = tests(failed.dir);
     expect(t?.result.status).toBe('failed');
@@ -206,6 +301,17 @@ describe('@toets/test end to end', () => {
     expect(text).toContain('- card_1 "Movie 1" [focused]');
     expect(t?.result.attachments.map((a) => a.name)).toContain('toets-screenshot');
 
+    // `retain-on-failure` keeps the failed test's recording, moved next to its results.
+    const video = t?.result.attachments.find((a) => a.name === 'video');
+    expect(video).toMatchObject({
+      contentType: 'video/mp4',
+      path: expect.stringMatching(/\/video\.mp4$/),
+    });
+    expect(readFileSync(video?.path ?? '', 'utf8')).toBe('fake video');
+    expect(filesMatching(join(failed.dir, 'test-results', '.toets'), /\.mp4$/)).toEqual([]);
+    // `--headed` reaches the driver.
+    expect(driverContext(failed.dir, 'web')).toEqual({ headless: false });
+
     const message = thrown?.result.errors[0]?.message ?? '';
     expect(message).toContain(
       "ToetsError: [ELEMENT_NOT_FOUND] getByTestId('no_such_element') matched no element",
@@ -214,5 +320,24 @@ describe('@toets/test end to end', () => {
     expect(message).toMatch(
       /\nDocs: reference\/core\/docs\/focus-navigation \(offline: \S*core\/docs\/focus-navigation\.md\)/,
     );
+  });
+
+  it('does no failure work for a stopped run', { timeout: 150_000 }, async () => {
+    const stopped = await playwrightStopped('interrupt', ['--project=web'], {
+      TOETS_SMOKE_MODE: 'interrupt',
+    });
+    expect(stopped.status, stopped.output).not.toBe(0);
+    const statuses = JSON.parse(
+      readFileSync(join(stopped.dir, 'statuses.json'), 'utf8'),
+    ) as ResultStatus[];
+    expect(statuses).toHaveLength(1);
+    expect(statuses[0]?.status).toBe('interrupted');
+    const names = statuses[0]?.attachments;
+    expect(names).not.toContain('toets-failure');
+    expect(names).not.toContain('toets-screenshot');
+    // Like Playwright, `retain-on-failure` keeps the video of a stopped test: it shows what the
+    // app was doing when the run was stopped.
+    expect(names).toContain('video');
+    expect(filesMatching(join(stopped.dir, 'test-results'), /video\.mp4$/)).toHaveLength(1);
   });
 });

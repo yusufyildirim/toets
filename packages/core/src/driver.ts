@@ -103,9 +103,17 @@ export interface Driver {
   /** Emits an OS-level lifecycle or environment event (`platform.events`). */
   emit?(event: PlatformEvent): Promise<void>;
 
-  /** Starts screen recording (`video`). */
-  startRecording?(): Promise<void>;
-  /** Stops recording and returns the file path of the video. */
+  /**
+   * Starts screen recording (`video`) into the worker's artifacts directory. Throws when it can
+   * not start; the runner then runs the test without a video.
+   */
+  startRecording?(opts?: RecordingOptions): Promise<void>;
+  /**
+   * Stops recording and returns the file path of the video. The caller owns the file from then
+   * on: it moves it next to the test's results or deletes it. When it throws (no usable video),
+   * the recording is over all the same: the driver has removed what it recorded and can record
+   * again.
+   */
   stopRecording?(): Promise<string>;
 
   /**
@@ -161,6 +169,20 @@ export interface DriverTextInput {
  */
 export type DeepLinkMapper<T> = (link: URL) => T;
 
+/** Options of {@link Driver.startRecording}. */
+export interface RecordingOptions {
+  /**
+   * Frame size, from Playwright's `video: { mode, size }`. Drivers that record a device screen
+   * at its own resolution ignore it.
+   */
+  readonly size?: { readonly width: number; readonly height: number };
+  /**
+   * Frames per second, from Playwright's `video: { mode, fps }`. Drivers that record at the
+   * device's own rate ignore it.
+   */
+  readonly fps?: number;
+}
+
 /** Per-platform app config from the user's toets config. */
 export interface AppTargetConfig {
   readonly [key: string]: unknown;
@@ -175,7 +197,22 @@ export interface DriverCreateContext {
   readonly workerIndex: number;
   /** Directory for this worker's artifacts (videos, logs). */
   readonly artifactsDir: string;
+  /**
+   * Whether the target runs without a visible window: Playwright's `headless` in the test
+   * runner (`--headed` sets `false`). `undefined` means the driver's default. Drivers apply it
+   * where the platform can and ignore it elsewhere (their docs say which).
+   */
+  readonly headless?: boolean;
   readonly log: (message: string) => void;
+}
+
+/** What {@link DriverModule.createDeviceProvider} receives besides the driver options. */
+export interface DeviceProviderContext {
+  /**
+   * Whether devices boot without a window (Playwright's `headless`). `undefined` means the
+   * provider's default. Applies to devices the provider boots; running devices keep theirs.
+   */
+  readonly headless?: boolean;
 }
 
 /**
@@ -186,5 +223,5 @@ export interface DriverModule<Options = Record<string, unknown>> {
   readonly platform: Platform;
   createDriver(options: Options, ctx: DriverCreateContext): Promise<Driver>;
   /** Device-backed platforms provide a provider for the `managed` device mode. */
-  createDeviceProvider?(options: Options): DeviceProvider;
+  createDeviceProvider?(options: Options, ctx?: DeviceProviderContext): DeviceProvider;
 }

@@ -24,7 +24,7 @@ export default defineConfig({
 
 ## Principles
 
-- **Everything Playwright stays Playwright.** `workers`, `retries`, `reporter`, `grep`, `expect.timeout`, UI mode and sharding work unchanged.
+- **Everything Playwright stays Playwright.** `workers`, `retries`, `reporter`, `grep`, `expect.timeout`, UI mode and sharding work unchanged. So do the `use` options `video` and `headless` (`--headed`), on every platform where the device can ([reporting](./reporting.md#playwright-options-on-every-platform)).
 - **One project per platform.** A project name defaults to the platform (`web`, `android-tv`, `tvos`); add more projects for more devices of one platform.
 - **Drivers load lazily by package name**: `@toets/driver-web`, `@toets/driver-android-tv`, `@toets/driver-tvos`. Install only the ones you use. `driver` overrides the module (a package or a path relative to the config file).
 - **One flat options object per project.** `platforms.androidTV({ ... })` takes Playwright project fields (`name`, `retries`, `use`, ...), toets's keys (`driver`, `app`, `model`, `osVersion`, `devices`, `toets`) and the driver's options (e.g. `remote: 'fire-tv'`), typed by the driver package. A custom driver passes its type: `platforms.web<MyOptions>({ driver: './my-driver.ts', ... })`.
@@ -45,8 +45,7 @@ export default defineConfig({
 | `timeouts`     | `actionMs`, `sdkConnectMs`, `navigationSettleMs`. Assertions use `expect.timeout`.   |
 | `remote`       | `intervalMs` between `repeat`/`sequence` presses (100), `longPressMs` (1000).        |
 | `idle`         | `quietMs`, `budgetMs`: how long assertions wait for idle before polling.             |
-| `steps`        | Attach a screenshot and/or text snapshot after every action (costly on devices).     |
-| `video`        | `off`, `on`, `retain-on-failure`, where the driver supports `video`.                 |
+| `steps`        | Attach a screenshot and/or text snapshot to every action step (costly on devices).   |
 
 ## TV trap: one worker per device
 

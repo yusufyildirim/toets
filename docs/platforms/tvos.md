@@ -23,7 +23,7 @@ export default defineConfig({
 | Focus     | the element with focus, or the SDK's focus when connected                               |
 | Keys      | Siri Remote buttons only                                                                |
 | Launch    | launch payload as the `-__toets` launch argument; the simulator shares the host network |
-| Artifacts | simulator logs, screen recording (`toets.video`)                                        |
+| Artifacts | simulator logs, screen recording (Playwright's `video`)                                 |
 
 `osVersion` is a tvOS version prefix (`18` matches 18.x); `model` an Apple TV device type name. Options: [tvOS setup](../reference/driver-tvos/docs/setup.md) and [simulators](../reference/driver-tvos/docs/simulators.md).
 

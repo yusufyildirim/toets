@@ -3,7 +3,16 @@
  * a rail of cards; SELECT on a card opens its details; BACK returns home; PLAY_PAUSE toggles
  * media in the fake SDK. Each launch records `GET <mockUrl>/api/home` on the fake mock server.
  */
-import type { Capability, DriverCreateContext, DriverLaunchOptions, Platform } from '@toets/core';
+import { writeFileSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import type {
+  Capability,
+  DriverCreateContext,
+  DriverLaunchOptions,
+  Platform,
+  RecordingOptions,
+} from '@toets/core';
 import type { FakeMockServer, FakeSdkHost } from '@toets/core/testing';
 import { FakeDriver, type FakeScreen } from '@toets/core/testing';
 
@@ -87,6 +96,14 @@ export class FakeTvApp extends FakeDriver {
     readonly ctx: DriverCreateContext,
   ) {
     super(home(), capabilities, { platform });
+    // What the runner handed the driver, for the smoke to check (`--headed`).
+    const out = process.env.TOETS_SMOKE_DIR;
+    if (out) {
+      writeFileSync(
+        join(out, `${platform}-driver-context.json`),
+        JSON.stringify({ headless: ctx.headless ?? null }),
+      );
+    }
     this.keyHandlers.set('SELECT', (focused, d) => {
       if (focused?.startsWith('card_')) d.setScreen(details(`Movie ${focused.slice(5)}`));
     });
@@ -105,6 +122,28 @@ export class FakeTvApp extends FakeDriver {
     });
   }
 
+  #recording: string | undefined;
+  #recordings = 0;
+
+  /**
+   * A fake screen recording: a file in the worker's artifacts dir, written on stop. On tvOS the
+   * stop fails like an empty `simctl` recording, so the smoke sees that a broken recorder never
+   * fails a passing test.
+   */
+  async startRecording(_opts?: RecordingOptions): Promise<void> {
+    if (this.#recording) throw new Error('already recording');
+    this.#recording = join(this.ctx.artifactsDir, `fake-${++this.#recordings}.mp4`);
+  }
+
+  async stopRecording(): Promise<string> {
+    const path = this.#recording;
+    if (!path) throw new Error('not recording');
+    this.#recording = undefined;
+    if (this.platform === 'tvos') throw new Error(`The recording at ${path} is empty.`);
+    await writeFile(path, 'fake video');
+    return path;
+  }
+
   override async launch(opts: DriverLaunchOptions): Promise<void> {
     await super.launch(opts);
     this.setScreen(opts.payload.state === 'details' ? details('Movie 1') : home());
@@ -121,6 +160,7 @@ export const WEB_CAPABILITIES: Capability[] = [
   'key.color',
   'key.longpress',
   'platform.events',
+  'video',
 ];
 
 /** Like a real tvOS remote: no color, numeric or discrete media keys. */
@@ -129,4 +169,5 @@ export const TVOS_CAPABILITIES: Capability[] = [
   'key.home',
   'key.media.toggle',
   'key.longpress',
+  'video',
 ];

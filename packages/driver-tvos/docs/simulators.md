@@ -13,7 +13,7 @@ toets creates one Apple TV simulator per worker, named `toets-<model>-<os>-w<wor
 
 A missing runtime fails with `TVOS_RUNTIME_MISSING` and the install command.
 
-The XCUITest driver wants a simulator window: a session on a simulator booted without one restarts it with the window visible (opening the Simulator app), which costs one extra boot per run. toets lets it, because the alternative (headless mode) quits the Simulator app, and with it the windows of every other simulator on the machine.
+The XCUITest driver wants a simulator window: a session on a simulator booted without one restarts it with the window visible (opening the Simulator app), which costs one extra boot per run. toets lets it, because the alternative (headless mode) quits the Simulator app, and with it the windows of every other simulator on the machine. For the same reason Playwright's `headless` (and `--headed`) has no effect on tvOS: the window always shows.
 
 toets never deletes simulators. Remove them with `xcrun simctl delete <udid>`; `xcrun simctl list devices | grep toets-` lists them.
 

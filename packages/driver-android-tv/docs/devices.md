@@ -11,6 +11,7 @@ toets creates, boots, snapshots and resets emulators itself.
 - **Workers** boot `-read-only` instances from `toets_clean`: several run at once, none can change the snapshot, and boots take seconds instead of minutes.
 - **Reset**: restoring `toets_clean` (`adb emu avd snapshot load`) returns the whole device to a known state; released emulators are reused this way. Emulator versions that refuse snapshot loads on `-read-only` instances ("Snapshot load is disabled because "-read-only" was specified") are restarted from `toets_clean` instead, on the same port. An emulator that can not be reset is stopped and replaced by a fresh one.
 - **Reuse across runs**: with `reuse: true`, emulators stay up after the run and the next run adopts them.
+- **Window**: emulators boot without a window (`-no-window`) unless Playwright's `headless` is off: `npx playwright test --headed`, or `use: { headless: false }` in the config or project. An emulator that is already running keeps its window mode: an adopted one (`reuse`) shows a window only if it was started with one, so stop it to switch.
 
 ```ts
 import { platforms } from '@toets/test';
@@ -26,7 +27,6 @@ platforms.androidTV({
 | ---------------- | ------------------------------ |
 | `imageTag`       | `android-tv` (or `google-tv`)  |
 | `abi`            | host architecture              |
-| `headless`       | `true`                         |
 | `reuse`          | `false`                        |
 | `bootTimeoutMs`  | `300000`                       |
 | `basePort`       | `5554` (worker `n` from `+2n`) |

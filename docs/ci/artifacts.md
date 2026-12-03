@@ -4,7 +4,7 @@ description: Keep the Playwright report and test results from every CI run, merg
 
 # Artifacts and reports
 
-toets reports through Playwright: each action is a `test.step`, and each test carries device logs, its network log (with mocking) and, on failure, a failure dump and screenshot as attachments; per-step screenshots and video are opt-in (`toets.steps`, `toets.video`). The parity matrix is written to `toets-report/`. In CI, keep all of it, especially when the job fails.
+toets reports through Playwright: each action is a `test.step`, and each test carries device logs, its network log (with mocking) and, on failure, a failure dump and screenshot as attachments; per-step screenshots and video are opt-in (`toets.steps`, and Playwright's `use.video`). The parity matrix is written to `toets-report/`. In CI, keep all of it, especially when the job fails.
 
 ## Upload always
 

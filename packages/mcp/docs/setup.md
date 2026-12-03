@@ -47,7 +47,7 @@ A target: `driver` (package, path or module), `platform`, `options` (driver opti
 
 Relative paths resolve against the config file's folder. Without any config the server still starts and `docs_search` works.
 
-Limits of reading the test config: it is imported by Node, not by Playwright, so a TypeScript config must use erasable syntax only and relative imports need their file extension (use `toets.mcp.config.*` otherwise). `webServer` is not started; start the app yourself. Test-only options (`steps`, `video`) are ignored.
+Limits of reading the test config: it is imported by Node, not by Playwright, so a TypeScript config must use erasable syntax only and relative imports need their file extension (use `toets.mcp.config.*` otherwise). `webServer` is not started; start the app yourself. The test-only `steps` option and Playwright's `use` options (`video`, `headless`) are ignored: MCP targets keep their drivers' defaults.
 
 ## Add it to your MCP client
 

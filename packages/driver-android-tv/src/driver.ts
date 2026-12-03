@@ -139,8 +139,8 @@ export class AndroidTvDriver implements Driver {
       outputDir: ctx.artifactsDir,
       runner: this.runner,
       log: (m) => this.note('info', m),
-      ...(options.video?.bitRate ? { bitRate: options.video.bitRate } : {}),
-      ...(options.video?.ffmpeg ? { ffmpeg: options.video.ffmpeg } : {}),
+      ...(options.recording?.bitRate ? { bitRate: options.recording.bitRate } : {}),
+      ...(options.recording?.ffmpeg ? { ffmpeg: options.recording.ffmpeg } : {}),
     });
     this.keyHolder = new KeyHolder(this.adb);
   }

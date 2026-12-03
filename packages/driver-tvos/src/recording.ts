@@ -1,5 +1,5 @@
 import type { ChildProcess } from 'node:child_process';
-import { stat } from 'node:fs/promises';
+import { rm, stat } from 'node:fs/promises';
 import { DOCS, TvosErrorCode, tvosError } from './errors.js';
 import type { Simctl } from './simctl.js';
 
@@ -73,7 +73,10 @@ export class ScreenRecorder {
     }
   }
 
-  /** Stops the recording and returns the MP4 path. */
+  /**
+   * Stops the recording and returns the MP4 path. When it throws (an empty recording), the
+   * file is removed and the next {@link start} records afresh.
+   */
   async stop(): Promise<string> {
     const child = this.child;
     const path = this.path;
@@ -96,6 +99,7 @@ export class ScreenRecorder {
       () => 0,
     );
     if (size === 0) {
+      await rm(path, { force: true });
       throw tvosError(TvosErrorCode.RECORDING_FAILED, `The recording at ${path} is empty.`, {
         hint: 'The recorder was probably killed before it could finalize the file.',
         docs: DOCS.capabilities,

@@ -11,6 +11,8 @@ export interface WorkerContext {
   readonly configDir: string;
   /** This worker's artifacts directory. */
   readonly artifactsDir: string;
+  /** Playwright's `headless` (`--headed` sets `false`): whether the device shows a window. */
+  readonly headless?: boolean;
   readonly log: (message: string) => void;
 }
 
@@ -46,6 +48,7 @@ export class ToetsWorker {
         device: config.device,
         ...(config.devices === undefined ? {} : { devices: config.devices }),
         options: config.options,
+        ...(ctx.headless === undefined ? {} : { headless: ctx.headless }),
       },
       { ...ctx, createMockServer: mockServerFactory },
     );

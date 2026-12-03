@@ -16,8 +16,9 @@ const androidTv: DriverModule<AndroidTvDriverOptions> = {
   async createDriver(options, ctx) {
     return createAndroidTvDriver(options, ctx);
   },
-  createDeviceProvider(options) {
-    return new ManagedDeviceProvider(options.managed, options.sdkRoot);
+  createDeviceProvider(options, ctx) {
+    const headless = ctx?.headless === undefined ? {} : { headless: ctx.headless };
+    return new ManagedDeviceProvider({ ...options.managed, ...headless }, options.sdkRoot);
   },
 };
 
@@ -35,7 +36,7 @@ export type {
   AndroidTvAppConfig,
   AndroidTvDriverOptions,
   AppiumOptions,
-  VideoOptions,
+  ScreenRecordOptions,
 } from './options.js';
 export type { AndroidDeepLink } from './deep-link.js';
 export {
@@ -51,6 +52,7 @@ export {
   CLEAN_SNAPSHOT,
   avdName,
   type ManagedDeviceOptions,
+  type ManagedProviderOptions,
   type ManagedDeviceDeps,
 } from './devices/managed.js';
 export {

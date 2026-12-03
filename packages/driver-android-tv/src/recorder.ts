@@ -1,4 +1,4 @@
-import { writeFile } from 'node:fs/promises';
+import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Adb } from './adb.js';
 import type { CommandRunner, SpawnedProcess } from './command.js';
@@ -66,23 +66,33 @@ export class ScreenRecorder {
     this.startSegment(session);
   }
 
-  /** Stops recording, pulls the video to the host and returns its path. */
+  /**
+   * Stops recording, pulls the video to the host and returns its path. When it throws, the
+   * recording is over all the same: nothing is left on the device or the host, and the next
+   * {@link start} records afresh.
+   */
   async stop(): Promise<string> {
     const session = this.session;
     if (!session) {
       throw androidError('ANDROID_RECORDING_FAILED', 'stopRecording() called without a recording.');
     }
-    session.stopping = true;
-    // SIGINT makes screenrecord finalize the MP4; killing the local adb would truncate it.
-    // The device is leased to this worker, so its only screenrecord is ours.
-    await this.adb.run(['shell', 'pkill', '-INT', '-x', 'screenrecord']);
-    const proc = session.proc;
-    const exited = await Promise.race([
-      proc ? proc.exited.then(() => true) : true,
-      new Promise<false>((r) => setTimeout(() => r(false), 15_000)),
-    ]);
-    if (!exited) proc?.kill('SIGKILL');
+    // Ends the session first, so a failing device can not leave this recorder stuck.
     this.session = undefined;
+    session.stopping = true;
+    const proc = session.proc;
+    try {
+      // SIGINT makes screenrecord finalize the MP4; killing the local adb would truncate it.
+      // The device is leased to this worker, so its only screenrecord is ours.
+      await this.adb.run(['shell', 'pkill', '-INT', '-x', 'screenrecord']);
+      const exited = await Promise.race([
+        proc ? proc.exited.then(() => true) : true,
+        new Promise<false>((r) => setTimeout(() => r(false), 15_000)),
+      ]);
+      if (!exited) proc?.kill('SIGKILL');
+    } catch (e) {
+      session.failure ??= (e as Error).message;
+      proc?.kill('SIGKILL');
+    }
 
     const local: string[] = [];
     for (const remote of session.segments) {
@@ -92,8 +102,9 @@ export class ScreenRecorder {
         local.push(file);
       } catch (e) {
         session.failure ??= (e as Error).message;
+        await rm(file, { force: true });
       }
-      await this.adb.run(['shell', 'rm', '-f', remote]);
+      await this.adb.run(['shell', 'rm', '-f', remote]).catch(() => {});
     }
     if (local.length === 0) {
       throw androidError(
@@ -146,12 +157,17 @@ export class ScreenRecorder {
       const list = join(this.opts.outputDir, `${id}.txt`);
       const out = join(this.opts.outputDir, `${id}.mp4`);
       await writeFile(list, files.map((f) => `file '${f.replace(/'/g, `'\\''`)}'`).join('\n'));
-      const res = await this.opts.runner.run(
-        ffmpeg,
-        ['-y', '-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', out],
-        { timeoutMs: 300_000 },
-      );
-      if (res.exitCode === 0) return out;
+      const res = await this.opts.runner
+        .run(ffmpeg, ['-y', '-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', out], {
+          timeoutMs: 300_000,
+        })
+        .catch((e: unknown) => ({ exitCode: 1, stdout: '', stderr: (e as Error).message }))
+        .finally(() => rm(list, { force: true }));
+      if (res.exitCode === 0) {
+        // The caller owns the joined file only: drop the segments it was made of.
+        await Promise.all(files.map((f) => rm(f, { force: true })));
+        return out;
+      }
       this.opts.log?.(`video: ffmpeg could not join segments: ${res.stderr.trim().slice(-500)}`);
     }
     this.opts.log?.(

@@ -1,6 +1,6 @@
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { Adb } from '../src/adb.js';
 import { LogcatCollector, parseLogcatLine } from '../src/logcat.js';
@@ -133,6 +133,12 @@ describe('ScreenRecorder', () => {
       log: (m) => logs.push(m),
       minSegmentMs: 0,
     });
+    // Pulls and ffmpeg write their output files, like the real commands.
+    const writeLast = (args: readonly string[]) => {
+      writeFileSync(args[args.length - 1]!, 'mp4');
+      return '';
+    };
+    runner.on(' pull ', writeLast).on('ffmpeg', writeLast);
     await recorder.start();
     runner.processes[0]!.exit(0); // time limit reached
     await new Promise((r) => setTimeout(r, 0));
@@ -149,6 +155,8 @@ describe('ScreenRecorder', () => {
       runner.lines('run').filter((l) => l.startsWith('adb -s emulator-5554 pull')),
     ).toHaveLength(2);
     expect(runner.lines('run').at(-1)).toContain('ffmpeg -y -f concat -safe 0');
+    // Only the joined file stays; the segments and the concat list are gone.
+    expect(readdirSync(outputDir)).toEqual([basename(file)]);
 
     // Without ffmpeg the last segment is returned and the split is logged.
     runner.on('ffmpeg', { exitCode: 1, stderr: 'nope' });
@@ -161,6 +169,35 @@ describe('ScreenRecorder', () => {
     });
     expect(await recorder.stop()).toMatch(/-1\.mp4$/);
     expect(logs.join('\n')).toContain('split into 2 segments');
+  });
+
+  it('ends the recording when the device fails to stop it, so the next one starts afresh', async () => {
+    const runner = new FakeRunner();
+    const outputDir = mkdtempSync(join(tmpdir(), 'toets-rec-'));
+    const recorder = new ScreenRecorder(new Adb(runner, 'adb', 'emulator-5554', {}), {
+      outputDir,
+      runner,
+    });
+    await recorder.start();
+    runner.on('pkill', () => {
+      throw new Error('device offline');
+    });
+    runner.on(' pull ', () => {
+      throw new Error('device offline');
+    });
+    runner.on(' rm -f ', () => {
+      throw new Error('device offline');
+    });
+    const err = await recorder.stop().catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: 'ANDROID_RECORDING_FAILED' });
+    expect((err as Error).message).toContain('device offline');
+    expect(runner.processes[0]!.signals).toEqual(['SIGKILL']);
+    expect(recorder.recording).toBe(false);
+    expect(readdirSync(outputDir)).toEqual([]);
+
+    await recorder.start();
+    expect(recorder.recording).toBe(true);
+    expect(runner.lines('spawn')).toHaveLength(2);
   });
 
   it('does not restart a failing screenrecord and explains the failure', async () => {

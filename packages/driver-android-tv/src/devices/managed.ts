@@ -16,8 +16,6 @@ export interface ManagedDeviceOptions {
   readonly imageTag?: 'android-tv' | 'google-tv';
   /** Image ABI. Default: `arm64-v8a` on arm64 hosts; `x86_64`, then `x86` otherwise. */
   readonly abi?: string;
-  /** Run emulators without a window. Default `true`. */
-  readonly headless?: boolean;
   /**
    * Leave emulators running after the run and adopt them in the next one (restored to the
    * clean snapshot), which skips the boot entirely. Default `false`.
@@ -31,6 +29,19 @@ export interface ManagedDeviceOptions {
   readonly emulatorArgs?: readonly string[];
   /** AVD directory. Default: `ANDROID_AVD_HOME`, then `~/.android/avd`. */
   readonly avdHome?: string;
+}
+
+/**
+ * Settings of a {@link ManagedDeviceProvider}: the user's `managed` options plus what the
+ * runner decides.
+ */
+export interface ManagedProviderOptions extends ManagedDeviceOptions {
+  /**
+   * Boot emulators without a window (`-no-window`). Default `true`. The test runner passes
+   * Playwright's `headless` (`--headed` shows the window). Adopted emulators (`reuse`) keep the
+   * window mode they were started with.
+   */
+  readonly headless?: boolean;
 }
 
 /** Name of the snapshot every managed emulator boots from and is reset to. */
@@ -81,7 +92,7 @@ export class ManagedDeviceProvider implements DeviceProvider {
   private snapshotLoadRefused = false;
 
   constructor(
-    private readonly options: ManagedDeviceOptions = {},
+    private readonly options: ManagedProviderOptions = {},
     private readonly sdkRoot?: string,
     private readonly deps: ManagedDeviceDeps = {},
   ) {

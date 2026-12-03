@@ -17,13 +17,13 @@ export default defineConfig({
 
 The app must already be served at `url`; start it with Playwright's [`webServer`](https://playwright.dev/docs/test-webserver) option or in your CI job.
 
-| Aspect    | Web                                                                       |
-| --------- | ------------------------------------------------------------------------- |
-| Test ID   | `data-testid`                                                             |
-| Focus     | `document.activeElement`, or the SDK's focus when connected               |
-| Keys      | `KeyboardEvent`s; the key mapping is configurable for TV web keycodes     |
-| Launch    | navigates to `url` with the launch payload as a `__toets` query parameter |
-| Artifacts | Playwright trace (`--trace on`), video, console logs                      |
+| Aspect    | Web                                                                         |
+| --------- | --------------------------------------------------------------------------- |
+| Test ID   | `data-testid`                                                               |
+| Focus     | `document.activeElement`, or the SDK's focus when connected                 |
+| Keys      | `KeyboardEvent`s; the key mapping is configurable for TV web keycodes       |
+| Launch    | navigates to `url` with the launch payload as a `__toets` query parameter   |
+| Artifacts | Playwright trace (`--trace on`), video (Playwright's `video`), console logs |
 
 Options (test ID attribute, key map, viewport, launch transport): [web driver options](../reference/driver-web/docs/options.md).
 

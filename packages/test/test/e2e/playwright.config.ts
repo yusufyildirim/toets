@@ -13,8 +13,17 @@ export default defineConfig({
   workers: 1,
   retries: 0,
   expect: { timeout: 1000 },
-  ...(mode === 'fail' ? { grep: /@failing/ } : { grepInvert: /@failing/ }),
-  reporter: [['json', { outputFile: join(out, 'report.json') }]],
+  ...(mode === 'fail'
+    ? { grep: /@failing/ }
+    : mode === 'interrupt'
+      ? { grep: /@interrupted/ }
+      : { grepInvert: /@failing|@interrupted/ }),
+  reporter: [
+    ['json', { outputFile: join(out, 'report.json') }],
+    ['./smoke-reporter.ts', { outputDir: out }],
+  ],
+  // Playwright's own option: kept for failed tests only.
+  use: { video: 'retain-on-failure' },
   parityReport: { outputFile: join(out, 'parity.md'), summary: false },
   app: { web: { url: 'http://localhost:3000' }, tvOS: { bundleId: 'com.example.tv' } },
   toets: {
@@ -25,7 +34,7 @@ export default defineConfig({
     platforms.web({
       driver: './fake-web-driver.ts',
       toets: {
-        steps: { snapshot: true },
+        steps: { snapshot: true, screenshot: true },
         mock: { createServer: async () => (registry.mock = new FakeMockServer()) },
         sdk: {
           createHost: async () => {

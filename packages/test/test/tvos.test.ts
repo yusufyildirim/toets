@@ -51,7 +51,7 @@ describe.skipIf(!enabled)('@toets/test on a tvOS simulator', () => {
     const report = readFileSync(join(out, 'report.json'), 'utf8');
     const stats = (JSON.parse(report) as { stats: Record<string, number> }).stats;
     expect(stats).toMatchObject({ expected: 3, skipped: 1, unexpected: 0 });
-    // `video: 'on'`: every test that ran attaches its screen recording.
-    expect(report.match(/"name": "toets-video"/g)).toHaveLength(3);
+    // Playwright's `video: 'on'`: every test that ran attaches its screen recording.
+    expect(report.match(/"name": "video"/g)).toHaveLength(3);
   });
 });
