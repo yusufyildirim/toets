@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import type { AppRuntime, Driver } from '@toets/core';
-import { RunningTarget } from '@toets/core/runner';
+import { RunningTarget, type TargetStopOptions } from '@toets/core/runner';
 import { mockServerFactory } from '@toets/mock';
 import type { ToetsProjectConfig } from './config.js';
 
@@ -14,6 +14,10 @@ export interface WorkerContext {
   /** Playwright's `headless` (`--headed` sets `false`): whether the device shows a window. */
   readonly headless?: boolean;
   readonly log: (message: string) => void;
+  /** Aborts the start (the run was stopped): what already started is stopped again. */
+  readonly signal?: AbortSignal;
+  /** How long stopping what a failed or aborted start brought up may take. */
+  readonly stopTimeoutMs?: number;
 }
 
 /**
@@ -55,8 +59,9 @@ export class ToetsWorker {
     return new ToetsWorker(config, target);
   }
 
-  async stop(log: (message: string) => void): Promise<void> {
-    await this.target.stop(log);
+  /** Tears the target down within `opts.timeoutMs` (see `RunningTarget.stop`). */
+  async stop(log: (message: string) => void, opts: TargetStopOptions = {}): Promise<void> {
+    await this.target.stop(log, opts);
   }
 }
 

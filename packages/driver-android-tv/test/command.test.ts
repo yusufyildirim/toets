@@ -12,7 +12,7 @@ describe('nodeCommandRunner.spawn with a log file', () => {
     const logFile = join(dir, 'emulator.log');
     writeFileSync(logFile, 'output of an earlier emulator\n');
     const [file, args] = node('console.log("out"); console.error("err"); process.exit(3)');
-    const proc = nodeCommandRunner.spawn(file, args, { logFile, detached: true });
+    const proc = nodeCommandRunner.spawn(file, args, { logFile, keep: true });
     expect(proc.pid).toBeGreaterThan(0);
     expect(await proc.exited).toBe(3);
     expect(readFileSync(logFile, 'utf8')).toBe('out\nerr\n');
@@ -27,10 +27,11 @@ describe('nodeCommandRunner.spawn with a log file', () => {
     proc.kill('SIGKILL');
   });
 
-  it('throws when the log file can not be opened', () => {
-    const [file, args] = node('');
-    expect(() =>
-      nodeCommandRunner.spawn(file, args, { logFile: join(dir, 'missing', 'x.log') }),
-    ).toThrow(/ENOENT/);
+  it('creates the directory of its log file', async () => {
+    const [file, args] = node('process.stdout.write("ok")');
+    const logFile = join(dir, 'missing', 'x.log');
+    const proc = nodeCommandRunner.spawn(file, args, { logFile });
+    expect(await proc.exited).toBe(0);
+    expect(readFileSync(logFile, 'utf8')).toBe('ok');
   });
 });

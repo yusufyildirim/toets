@@ -6,6 +6,7 @@ import {
   ToetsError,
   formatFailureDump,
   screenshotPng,
+  withTimeout,
   type ActionHooks,
   type App,
   type AppRuntime,
@@ -31,6 +32,36 @@ export interface ToetsWorkerHandle {
  * Set above WDA's 15-minute build timeout so driver-specific errors surface first.
  */
 const COLD_START_TIMEOUT_MS = 20 * 60_000;
+
+/** Upper bound of a worker's teardown (stopping the driver, Appium, logs, the device lease). */
+const WORKER_STOP_MAX_MS = 20_000;
+
+/**
+ * How long a worker's teardown may take: {@link WORKER_STOP_MAX_MS}, less when Playwright gives
+ * worker teardown less (it shares the project `timeout`), with a margin so it ends before
+ * Playwright gives up on the worker. Whatever is still running then is left to the process
+ * reaper.
+ * @internal
+ */
+export function workerStopBudget(projectTimeout: number): number {
+  if (projectTimeout <= 0) return WORKER_STOP_MAX_MS;
+  return Math.max(1_000, Math.min(WORKER_STOP_MAX_MS, projectTimeout - 5_000));
+}
+
+/** Longest time the failure dump of a timed-out or stopped test may take. */
+const FAILURE_DUMP_MAX_MS = 10_000;
+
+/**
+ * How long the failure dump may take: unbounded after a test that failed on its own, else
+ * {@link FAILURE_DUMP_MAX_MS} or a quarter of the test's timeout when that is shorter (the
+ * device may be what stopped answering).
+ * @internal
+ */
+export function failureDumpBudget(testInfo: Pick<TestInfo, 'status' | 'timeout'>): number {
+  if (testInfo.status !== 'timedOut') return Infinity;
+  if (!(testInfo.timeout > 0)) return FAILURE_DUMP_MAX_MS;
+  return Math.max(500, Math.min(FAILURE_DUMP_MAX_MS, Math.round(testInfo.timeout / 4)));
+}
 
 /** @internal */
 export async function acquireWorker(
@@ -143,8 +174,19 @@ const formatLogs = (logs: readonly LogEntry[]): string =>
  * The failure dump and screenshot as files in the test's output dir, so the console reporter
  * prints their paths (it truncates inline text) and agents can read them from `test-results/`.
  */
-async function attachFailure(runtime: AppRuntime, testInfo: TestInfo): Promise<void> {
-  const dump = await runtime.failureDump();
+async function attachFailure(
+  runtime: AppRuntime,
+  testInfo: TestInfo,
+  warn: (message: string) => void,
+): Promise<void> {
+  const budget = failureDumpBudget(testInfo);
+  const dumping = runtime.failureDump();
+  const dump = Number.isFinite(budget) ? await withTimeout(dumping, budget, null) : await dumping;
+  if (!dump) {
+    dumping.catch(() => {});
+    warn(`toets: the failure dump did not finish within ${budget}ms and was left out`);
+    return;
+  }
   const dumpPath = testInfo.outputPath('toets-failure.md');
   await writeFile(dumpPath, formatFailureDump(dump));
   await testInfo.attach('toets-failure', { path: dumpPath, contentType: 'text/markdown' });
@@ -189,6 +231,10 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
         started: null,
         ready: false,
       };
+      // Aborted when the worker is torn down while still starting (UI mode Stop, Ctrl+C, a
+      // closed window): the device boot, WebDriverAgent build and Appium start stop at once.
+      const abort = new AbortController();
+      const budget = workerStopBudget(workerInfo.project.timeout);
       await use({
         get ready() {
           return state.ready;
@@ -209,6 +255,8 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
               ),
               headless,
               log,
+              signal: abort.signal,
+              stopTimeoutMs: budget,
             }),
           ).then((worker) => {
             state.ready = true;
@@ -217,8 +265,20 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
           return state.started;
         },
       });
-      const worker = await state.started?.catch(() => null);
-      await worker?.stop(log);
+      const deadline = Date.now() + budget;
+      if (state.started && !state.ready) {
+        log('stopping a worker that is still starting');
+        abort.abort();
+      }
+      const started = state.started?.catch(() => null) ?? Promise.resolve(null);
+      const worker = await withTimeout(started, budget, null);
+      if (worker) {
+        await worker.stop(log, { timeoutMs: Math.max(1_000, deadline - Date.now()) });
+      } else {
+        // A start that finishes after all is stopped then, not left running (if the worker
+        // exits first, the process reaper stops what it started).
+        void started.then((late) => late?.stop(log, { timeoutMs: budget })).catch(() => {});
+      }
     },
     { scope: 'worker', box: true },
   ],
@@ -256,13 +316,15 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
       }
       worker.lastGroup = group;
 
+      /** Report artifacts that could not be made: a `warning` annotation, never a failure. */
+      const warn = (description: string) => {
+        debug(testInfo.workerIndex)(description);
+        testInfo.annotations.push({ type: 'warning', description });
+      };
       // Playwright's `video` option, with Playwright's modes, on every platform with `video`.
       const driver = runtime.driver;
       const recording = runtime.capabilities.has('video')
-        ? await startVideo(driver, video, testInfo, (description) => {
-            debug(testInfo.workerIndex)(description);
-            testInfo.annotations.push({ type: 'warning', description });
-          })
+        ? await startVideo(driver, video, testInfo, warn)
         : undefined;
       try {
         runtime.setKeyboards(keyboards);
@@ -278,7 +340,7 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
         // dump. Its video follows Playwright's modes (`retain-on-failure` keeps it).
         const failed =
           testInfo.status !== testInfo.expectedStatus && testInfo.status !== 'interrupted';
-        if (failed) await attachFailure(runtime, testInfo);
+        if (failed) await attachFailure(runtime, testInfo, warn);
         const logs = await runtime.takeLogs();
         if (logs.length)
           await testInfo.attach('toets-logs', {

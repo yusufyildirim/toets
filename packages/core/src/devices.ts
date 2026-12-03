@@ -41,6 +41,12 @@ export interface DeviceAcquireOptions {
    * an exclusive device (e.g. the n-th address or AVD) without cross-process coordination.
    */
   readonly parallelIndex: number;
+  /**
+   * Aborted when the run is stopped while the device is still being acquired (UI mode Stop,
+   * Ctrl+C, a closed window). Stop waiting and booting, leave nothing half booted behind and
+   * reject with the abort reason.
+   */
+  readonly signal?: AbortSignal;
 }
 
 /**

@@ -1,6 +1,7 @@
-import { exec } from 'node:child_process';
 import type { DeviceLease, DeviceProvider, DeviceSpec } from '../devices.js';
 import { ToetsError, packageDocsLink } from '../errors.js';
+import { processReaper } from '../process/reaper.js';
+import { runProcess } from '../process/spawn.js';
 
 export interface CommandDevicesOptions {
   /**
@@ -12,7 +13,9 @@ export interface CommandDevicesOptions {
   readonly acquire: string;
   /**
    * Shell command that returns the device. Receives the acquire variables plus `TOETS_DEVICE_ID`,
-   * `TOETS_DEVICE_ADDRESS` and `TOETS_DEVICE_META` (JSON).
+   * `TOETS_DEVICE_ADDRESS` and `TOETS_DEVICE_META` (JSON). Runs at least once per lease, even
+   * when the worker is killed: then toets's process reaper runs it. A worker that dies while
+   * it runs gets it run again, so make it idempotent.
    */
   readonly release?: string;
   /** Default 600000 (booting a device can take minutes). */
@@ -22,22 +25,31 @@ export interface CommandDevicesOptions {
   readonly cwd?: string;
 }
 
-function run(
+/**
+ * Runs a shell command in its own process group: a timeout or an abort stops the shell with
+ * everything it started.
+ */
+async function run(
   command: string,
   env: Record<string, string>,
   timeoutMs: number,
   cwd: string | undefined,
+  signal?: AbortSignal,
 ): Promise<string> {
-  return new Promise((resolve, reject) => {
-    exec(
-      command,
-      { env: { ...process.env, ...env }, timeout: timeoutMs, cwd, maxBuffer: 16 * 1024 * 1024 },
-      (error, stdout, stderr) => {
-        if (error) reject(Object.assign(error, { stderr: String(stderr).trim() }));
-        else resolve(String(stdout));
-      },
-    );
+  const res = await runProcess(command, [], {
+    shell: true,
+    env: { ...process.env, ...env },
+    timeoutMs,
+    ...(cwd ? { cwd } : {}),
+    ...(signal ? { signal } : {}),
   });
+  if (res.exitCode === 0) return res.stdout;
+  throw Object.assign(
+    new Error(
+      res.timedOut ? `timed out after ${timeoutMs}ms` : `exit ${res.exitCode ?? res.signal}`,
+    ),
+    { stderr: res.stderr.trim() },
+  );
 }
 
 function parseLease(stdout: string): {
@@ -92,7 +104,7 @@ const commandError = (what: string, command: string, cause: unknown): ToetsError
   const stderr = (cause as { stderr?: string }).stderr;
   return new ToetsError(
     'DEVICE_COMMAND_FAILED',
-    `The device ${what} command failed: ${command}${stderr ? `\n${stderr}` : ''}`,
+    `The device ${what} command failed (${(cause as Error).message}): ${command}${stderr ? `\n${stderr}` : ''}`,
     {
       hint: 'Run the command by hand with the same TOETS_* variables to debug it.',
       docs: packageDocsLink('test', 'devices'),
@@ -103,12 +115,13 @@ const commandError = (what: string, command: string, cause: unknown): ToetsError
 
 /**
  * `command` device mode: shell commands lease and release devices. Integrates device farms and
- * lease brokers without toets knowing them.
+ * lease brokers without toets knowing them. Each command runs in its own process group, so a
+ * timeout or an aborted acquire (a stopped run) stops what the command started too.
  */
 export function createCommandDeviceProvider(opts: CommandDevicesOptions): DeviceProvider {
   const leases = new Set<DeviceLease>();
   return {
-    async acquire(spec: DeviceSpec, { workerIndex, parallelIndex }): Promise<DeviceLease> {
+    async acquire(spec: DeviceSpec, { workerIndex, parallelIndex, signal }): Promise<DeviceLease> {
       const baseEnv = {
         TOETS_PLATFORM: spec.platform,
         TOETS_WORKER_INDEX: String(workerIndex),
@@ -117,35 +130,57 @@ export function createCommandDeviceProvider(opts: CommandDevicesOptions): Device
       };
       let stdout: string;
       try {
-        stdout = await run(opts.acquire, baseEnv, opts.acquireTimeoutMs ?? 600_000, opts.cwd);
+        stdout = await run(
+          opts.acquire,
+          baseEnv,
+          opts.acquireTimeoutMs ?? 600_000,
+          opts.cwd,
+          signal,
+        );
       } catch (cause) {
+        if (signal?.aborted) throw cause;
         throw commandError('acquire', opts.acquire, cause);
       }
       const parsed = parseLease(stdout);
       const meta = parsed.meta ?? {};
-      let released = false;
+      const id = parsed.id ?? parsed.address;
+      const releaseCommand = opts.release;
+      const releaseTimeoutMs = opts.releaseTimeoutMs ?? 120_000;
+      const releaseEnv = {
+        ...baseEnv,
+        TOETS_DEVICE_ID: id,
+        TOETS_DEVICE_ADDRESS: parsed.address,
+        TOETS_DEVICE_META: JSON.stringify(meta),
+      };
+      // Released by the process reaper when this process dies holding the lease.
+      const reaped = releaseCommand
+        ? processReaper().track({
+            kind: 'run',
+            command: releaseCommand,
+            shell: true,
+            env: releaseEnv,
+            timeoutMs: releaseTimeoutMs,
+            ...(opts.cwd ? { cwd: opts.cwd } : {}),
+          })
+        : undefined;
+      let released: Promise<void> | undefined;
       const lease: DeviceLease = {
-        id: parsed.id ?? parsed.address,
+        id,
         platform: spec.platform,
         address: parsed.address,
         meta,
-        release: async () => {
-          if (released) return;
-          released = true;
-          leases.delete(lease);
-          if (!opts.release) return;
-          const env = {
-            ...baseEnv,
-            TOETS_DEVICE_ID: lease.id,
-            TOETS_DEVICE_ADDRESS: lease.address,
-            TOETS_DEVICE_META: JSON.stringify(meta),
-          };
-          try {
-            await run(opts.release, env, opts.releaseTimeoutMs ?? 120_000, opts.cwd);
-          } catch (cause) {
-            throw commandError('release', opts.release, cause);
-          }
-        },
+        release: () =>
+          (released ??= (async () => {
+            leases.delete(lease);
+            if (!releaseCommand) return;
+            try {
+              await run(releaseCommand, releaseEnv, releaseTimeoutMs, opts.cwd);
+            } catch (cause) {
+              throw commandError('release', releaseCommand, cause);
+            } finally {
+              reaped?.done();
+            }
+          })()),
       };
       leases.add(lease);
       return lease;

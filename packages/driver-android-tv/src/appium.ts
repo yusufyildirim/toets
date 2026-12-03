@@ -1,10 +1,7 @@
-import { createHash } from 'node:crypto';
-import { mkdirSync, readlinkSync, realpathSync, symlinkSync, unlinkSync } from 'node:fs';
+import { appiumHome, freePort, startLocalAppiumServer, type AppiumStartFailure } from '@toets/core';
 import { createRequire } from 'node:module';
-import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import type { CommandRunner, SpawnedProcess } from './command.js';
+import type { CommandRunner } from './command.js';
 import { DOCS, androidError } from './errors.js';
 
 const require = createRequire(import.meta.url);
@@ -13,8 +10,11 @@ const require = createRequire(import.meta.url);
 export interface AppiumServer {
   readonly hostname: string;
   readonly port: number;
-  /** Stops the server if the driver started it. Safe to call twice. */
-  stop(): Promise<void>;
+  /**
+   * Stops the server (with its process group) if the driver started it: `SIGTERM`, `SIGKILL`
+   * after 3 s, or at once when `signal` is aborted. Safe to call twice.
+   */
+  stop(signal?: AbortSignal): Promise<void>;
 }
 
 export interface StartAppiumOptions {
@@ -27,57 +27,40 @@ export interface StartAppiumOptions {
   readonly logFile?: string;
   readonly startTimeoutMs?: number;
   readonly log?: (message: string) => void;
+  /** Stops the server and rejects with the abort reason when aborted during startup. */
+  readonly signal?: AbortSignal;
 }
 
 /**
  * Starts the Appium server pinned in this package's dependencies with the pinned UiAutomator2
- * driver. Nothing global is used or modified: the server runs with a private `APPIUM_HOME`
- * whose `node_modules` links to the bundled driver.
+ * driver (`startLocalAppiumServer` from `@toets/core`, shared with tvOS). Nothing global is
+ * used or modified: the server runs with a private `APPIUM_HOME` whose `node_modules` links to
+ * the bundled driver.
  */
 export async function startAppiumServer(opts: StartAppiumOptions): Promise<AppiumServer> {
-  const hostname = '127.0.0.1';
-  const port = opts.port ?? (await freePort());
-  const appiumMain = join(dirname(require.resolve('appium/package.json')), 'index.js');
-  const env = { ...opts.env, APPIUM_HOME: ensureAppiumHome() };
-  const lines: string[] = [];
-  const proc = opts.runner.spawn(
-    process.execPath,
-    [
-      appiumMain,
-      'server',
-      '--address',
-      hostname,
-      '--port',
-      String(port),
-      '--log-no-colors',
-      '--log-timestamp',
-    ],
-    {
-      env,
-      ...(opts.logFile ? { logFile: opts.logFile } : {}),
-      onLine: (line) => {
-        lines.push(line);
-        if (lines.length > 50) lines.shift();
-      },
-    },
-  );
+  let server;
   try {
-    await waitForReady(`http://${hostname}:${port}/status`, proc, opts.startTimeoutMs ?? 60_000);
+    server = await startLocalAppiumServer({
+      main: join(dirname(require.resolve('appium/package.json')), 'index.js'),
+      home: ensureAppiumHome(),
+      env: opts.env,
+      spawn: (command, args, spawnOpts) => opts.runner.spawn(command, args, spawnOpts),
+      ...(opts.port ? { port: opts.port } : {}),
+      ...(opts.logFile ? { logFile: opts.logFile } : {}),
+      ...(opts.startTimeoutMs ? { startTimeoutMs: opts.startTimeoutMs } : {}),
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    });
   } catch (e) {
-    proc.kill('SIGKILL');
-    throw androidError('ANDROID_APPIUM_START_FAILED', `Appium did not start on port ${port}.`, {
-      hint: `Last server output:\n${lines.slice(-15).join('\n') || '(none)'}`,
+    if (opts.signal?.aborted) throw e;
+    const output = (e as Partial<AppiumStartFailure>).output?.split('\n').slice(-15).join('\n');
+    throw androidError('ANDROID_APPIUM_START_FAILED', (e as Error).message, {
+      hint: `Last server output:\n${output || '(none)'}`,
       docs: DOCS.setup,
       cause: e,
     });
   }
-  opts.log?.(`appium: listening on ${hostname}:${port}`);
-  let stopping: Promise<void> | undefined;
-  return {
-    hostname,
-    port,
-    stop: () => (stopping ??= stopProcess(proc)),
-  };
+  opts.log?.(`appium: listening on ${server.hostname}:${server.port}`);
+  return { hostname: server.hostname, port: server.port, stop: (signal) => server.stop(signal) };
 }
 
 /** An externally managed server (`appium.url` option). `stop()` leaves it running. */
@@ -92,81 +75,13 @@ export function externalAppiumServer(url: string): AppiumServer {
 
 /**
  * A private Appium home: `<tmp>/toets-appium/<hash>/node_modules/appium-uiautomator2-driver`
- * linking to the driver resolved from this package. Keyed by the driver's real path, so
- * different installs never share (or fight over) one manifest.
+ * linking to the driver resolved from this package (see `appiumHome` in `@toets/core`).
  */
 export function ensureAppiumHome(): string {
-  const driverDir = realpathSync(
+  return appiumHome(
+    'appium-uiautomator2-driver',
     dirname(require.resolve('appium-uiautomator2-driver/package.json')),
   );
-  const hash = createHash('sha256').update(driverDir).digest('hex').slice(0, 12);
-  const home = join(tmpdir(), 'toets-appium', hash);
-  const modules = join(home, 'node_modules');
-  const link = join(modules, 'appium-uiautomator2-driver');
-  mkdirSync(modules, { recursive: true });
-  const current = readLink(link);
-  if (current !== driverDir) {
-    if (current !== null) unlinkSync(link);
-    try {
-      symlinkSync(driverDir, link, 'junction');
-    } catch (e) {
-      // Another worker created it at the same moment.
-      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-    }
-  }
-  return home;
 }
 
-function readLink(path: string): string | null {
-  try {
-    return readlinkSync(path);
-  } catch {
-    return null;
-  }
-}
-
-/** Asks the OS for a free TCP port on localhost. */
-export function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.unref();
-    server.on('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address();
-      const port = typeof address === 'object' && address ? address.port : 0;
-      server.close(() => resolve(port));
-    });
-  });
-}
-
-async function waitForReady(url: string, proc: SpawnedProcess, timeoutMs: number): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  let exited = false;
-  void proc.exited.then(() => (exited = true));
-  while (Date.now() < deadline) {
-    if (exited) throw new Error('Appium exited during startup.');
-    try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(2000) });
-      if (res.ok) {
-        const body = (await res.json()) as { value?: { ready?: boolean } };
-        if (body.value?.ready !== false) return;
-      }
-    } catch {
-      // not listening yet
-    }
-    await new Promise((r) => setTimeout(r, 250));
-  }
-  throw new Error(`Timed out after ${timeoutMs}ms.`);
-}
-
-async function stopProcess(proc: SpawnedProcess): Promise<void> {
-  proc.kill('SIGTERM');
-  const killed = await Promise.race([
-    proc.exited.then(() => true),
-    new Promise<false>((r) => setTimeout(() => r(false), 10_000)),
-  ]);
-  if (!killed) {
-    proc.kill('SIGKILL');
-    await proc.exited;
-  }
-}
+export { freePort };

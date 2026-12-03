@@ -40,6 +40,7 @@ describe('the toets device session (global setup)', () => {
       stop: { command: 'true', args: [] },
       meta: {},
     });
+    await pool.markReady('tvos:UDID');
     expect(await pool.release('tvos:UDID')).toBe('keep');
 
     await teardown!();

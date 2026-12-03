@@ -792,6 +792,166 @@ describe('TvosDriver', () => {
     expect(requests).toHaveLength(0);
   });
 
+  it('fails fast: a failed WebDriverAgent build stops an Appium start still in progress', async () => {
+    let aborted = false;
+    deps.startAppium = (opts) =>
+      new Promise((_, reject) => {
+        opts.signal?.addEventListener('abort', () => {
+          aborted = true;
+          reject(opts.signal!.reason as Error);
+        });
+      });
+    deps.ensureWda = async () => {
+      throw new Error('xcodebuild exit 65');
+    };
+    const t0 = Date.now();
+    await expect(new TvosDriver({}, ctx(), deps).start()).rejects.toThrow('exit 65');
+    expect(Date.now() - t0).toBeLessThan(1_000);
+    expect(aborted).toBe(true);
+  });
+
+  it('stops a start in progress: the WebDriverAgent build is aborted and Appium stopped', async () => {
+    let wdaSignal: AbortSignal | undefined;
+    deps.ensureWda = (opts) =>
+      new Promise((_, reject) => {
+        wdaSignal = opts.signal;
+        opts.signal?.addEventListener('abort', () => reject(opts.signal!.reason as Error));
+      });
+    const driver = new TvosDriver({}, ctx(), deps);
+    const starting = driver.start().catch((e: unknown) => e);
+    await vi.waitFor(() => expect(wdaSignal).toBeDefined());
+    const t0 = Date.now();
+    await driver.stop();
+    expect(Date.now() - t0).toBeLessThan(1_000);
+    expect(await starting).toMatchObject({ code: 'RUN_STOPPED' });
+    expect(wdaSignal?.aborted).toBe(true);
+    expect(appiumStops).toBe(1);
+    expect(requests).toHaveLength(0);
+  });
+
+  it('closes a session that opens after the start was stopped', async () => {
+    let open!: (s: TvosSession) => void;
+    deps.createSession = () => new Promise((r) => (open = r));
+    const driver = new TvosDriver({}, ctx(), deps);
+    const starting = driver.start().catch((e: unknown) => e);
+    await vi.waitFor(() => expect(open).toBeDefined());
+    await driver.stop();
+    expect(await starting).toMatchObject({ code: 'RUN_STOPPED' });
+    expect(appiumStops).toBe(1);
+    open(session);
+    await vi.waitFor(() => expect(session.deleted).toBe(1));
+  });
+
+  it('discards an active recording on stop without finalizing it', async () => {
+    const driver = await started({ logs: { enabled: false } });
+    const recording = driver.startRecording();
+    const rec = runner.spawned.at(-1)!;
+    rec.child.stderr.write('Recording started\n');
+    await recording;
+    const path = rec.args.at(-1)!;
+    await writeFile(path, 'half');
+    await driver.stop();
+    expect(rec.child.signals).toEqual(['SIGKILL']);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it('discards at once when stopping the recording is aborted while it finalizes', async () => {
+    const driver = await started({ logs: { enabled: false } });
+    const recording = driver.startRecording();
+    const rec = runner.spawned.at(-1)!;
+    rec.child.ignoreSignals = ['SIGINT'];
+    rec.child.stderr.write('Recording started\n');
+    await recording;
+    const path = rec.args.at(-1)!;
+    await writeFile(path, 'half');
+    const t0 = Date.now();
+    await expect(driver.stopRecording({ signal: AbortSignal.timeout(50) })).rejects.toMatchObject({
+      code: 'TVOS_RECORDING_FAILED',
+      message: expect.stringContaining('discarded'),
+    });
+    expect(Date.now() - t0).toBeLessThan(1_000);
+    expect(rec.child.signals).toEqual(['SIGINT', 'SIGKILL']);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it('discards without finalizing when the budget is already spent', async () => {
+    const driver = await started({ logs: { enabled: false } });
+    const recording = driver.startRecording();
+    const rec = runner.spawned.at(-1)!;
+    rec.child.stderr.write('Recording started\n');
+    await recording;
+    const path = rec.args.at(-1)!;
+    await writeFile(path, 'half');
+    await expect(driver.stopRecording({ signal: AbortSignal.abort() })).rejects.toMatchObject({
+      code: 'TVOS_RECORDING_FAILED',
+    });
+    expect(rec.child.signals).toEqual(['SIGKILL']);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it('stops the log stream when the start is stopped right after it started', async () => {
+    const driver = new TvosDriver({}, ctx(), deps);
+    const spawn = runner.spawn.bind(runner);
+    let stopping: Promise<void> | undefined;
+    runner.spawn = (command, args, opts) => {
+      const child = spawn(command, args, opts);
+      if (args.includes('stream')) stopping = driver.stop();
+      return child;
+    };
+    await expect(driver.start()).rejects.toMatchObject({ code: 'RUN_STOPPED' });
+    await stopping;
+    expect(runner.spawned[0]!.child.signals).toEqual(['SIGTERM']);
+    expect(session.deleted).toBe(1);
+    expect(appiumStops).toBe(1);
+  });
+
+  it('stops within its budget: a hung session is left, Appium is still stopped', async () => {
+    let appiumSignal: AbortSignal | undefined;
+    deps.startAppium = async (opts) => ({
+      url: 'http://127.0.0.1:4999/',
+      logFile: opts.logFile,
+      stop: async (signal) => {
+        appiumSignal = signal;
+        appiumStops++;
+      },
+    });
+    const driver = await started();
+    session.deleteSession = () => new Promise(() => {});
+    const t0 = Date.now();
+    await driver.stop({ signal: AbortSignal.timeout(200) });
+    expect(Date.now() - t0).toBeLessThan(1_500);
+    await vi.waitFor(() => expect(appiumStops).toBe(1));
+    expect(appiumSignal?.aborted).toBe(true);
+    expect(runner.spawned[0]!.child.signals).toEqual(['SIGTERM']);
+    expect(logs).toContainEqual(
+      expect.stringContaining('out of time, not waited for: stopping Appium'),
+    );
+  });
+
+  it('kills the host tools a start runs when it is stopped', async () => {
+    let plutilSignal: AbortSignal | undefined;
+    deps.runner = {
+      run: (command, args, opts) => {
+        if (command === 'plutil') {
+          plutilSignal = opts?.signal;
+          return new Promise((_, reject) =>
+            opts?.signal?.addEventListener('abort', () => reject(opts.signal!.reason as Error)),
+          );
+        }
+        return runner.run(command, args, opts);
+      },
+      spawn: (command, args, opts) => runner.spawn(command, args, opts),
+    };
+    const driver = new TvosDriver({}, ctx(), deps);
+    const starting = driver.start().catch((e: unknown) => e);
+    await vi.waitFor(() => expect(plutilSignal).toBeDefined());
+    await driver.stop();
+    expect(await starting).toMatchObject({ code: 'RUN_STOPPED' });
+    expect(plutilSignal?.aborted).toBe(true);
+    expect(session.deleted).toBe(1);
+    expect(appiumStops).toBe(1);
+  });
+
   it('cleans up the server when the session can not open', async () => {
     deps.createSession = async () => {
       throw new Error('xcodebuild failed with code 65');

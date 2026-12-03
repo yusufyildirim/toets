@@ -111,11 +111,32 @@ async function move(from: string, to: string): Promise<void> {
 
 /** A running test recording; {@link VideoRecording.finish} never throws. */
 export interface VideoRecording {
-  /** Stops the recording, then keeps it (attached as `video`) or deletes it, by the mode. */
+  /**
+   * Keeps the recording (attached as `video`) or discards it, by the mode. One that is not kept
+   * is discarded without being saved. Saving the video of a stopped (`interrupted`) or
+   * timed-out test is bounded by {@link videoSaveBudget}: past that it is discarded with a
+   * warning, so stopping a run stays fast.
+   */
   finish(testInfo: TestInfo): Promise<void>;
 }
 
-type Recorder = Pick<Driver, 'startRecording' | 'stopRecording'>;
+/** Longest time saving the video of a stopped or timed-out test may take. */
+export const STOPPED_SAVE_MS = 8_000;
+
+/**
+ * How long saving the video may take before it is discarded: `undefined` (no limit of its own)
+ * for a test that finished, else {@link STOPPED_SAVE_MS}, or a quarter of the test's timeout
+ * when that is shorter, so a short `timeout` also bounds the teardown that follows it.
+ */
+export function videoSaveBudget(
+  testInfo: Pick<TestInfo, 'status' | 'timeout'>,
+): number | undefined {
+  if (testInfo.status !== 'interrupted' && testInfo.status !== 'timedOut') return undefined;
+  if (!(testInfo.timeout > 0)) return STOPPED_SAVE_MS;
+  return Math.max(500, Math.min(STOPPED_SAVE_MS, Math.round(testInfo.timeout / 4)));
+}
+
+type Recorder = Pick<Driver, 'startRecording' | 'stopRecording' | 'discardRecording'>;
 
 /**
  * Starts the test's recording when the mode records this attempt. Video is a report artifact:
@@ -138,17 +159,26 @@ export async function startVideo(
     return;
   }
   const stop = driver.stopRecording.bind(driver);
+  const discard = driver.discardRecording?.bind(driver);
   return {
     async finish(info) {
+      const keep = shouldKeep(mode, info);
+      if (!keep && discard) {
+        await discard().catch((error: unknown) =>
+          warn(`video: the recording could not be discarded: ${message(error)}`),
+        );
+        return;
+      }
       let path: string;
       try {
-        path = await stop();
+        const budget = videoSaveBudget(info);
+        path = await stop(budget === undefined ? {} : { signal: AbortSignal.timeout(budget) });
       } catch (error) {
         warn(`video: the recording could not be stopped: ${message(error)}`);
         return;
       }
       try {
-        if (shouldKeep(mode, info)) await attachVideo(path, info);
+        if (keep) await attachVideo(path, info);
         else await rm(path, { force: true });
       } catch (error) {
         warn(`video: the recording at ${path} could not be kept: ${message(error)}`);

@@ -1,9 +1,11 @@
-import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ToetsError, packageDocsLink } from '../errors.js';
 import type { Platform } from '../platform.js';
+import { stopProcessGroups, type ProcessGroupRef } from '../process/groups.js';
+import { processReaper, type ReaperHandle } from '../process/reaper.js';
+import { runProcess } from '../process/spawn.js';
 import { tryLock, type FileLock } from './lock.js';
 import {
   devicePaths,
@@ -31,8 +33,6 @@ const REUSE_VALUES: readonly DeviceReuse[] = ['never', 'session', 'always'];
 
 /** Default time limit of one stop command (see {@link runStopCommand}). */
 const STOP_TIMEOUT_MS = 20_000;
-/** How long a killed device process gets to exit. */
-const KILL_WAIT_MS = 5_000;
 
 /**
  * The reuse policy in effect: `TOETS_REUSE`, else the configured one, else `never` on CI
@@ -92,22 +92,34 @@ export interface WarmDevice {
   readonly session: string | null;
   readonly stop: DeviceStopCommand;
   /**
-   * The device's host process (an emulator), when it has one. When the stop command fails, it
-   * is killed with its process group; once it is gone, so is the device.
+   * The process group of the device's host process (an emulator), when it has one: its
+   * `SpawnedProcess.group`. When the stop command fails, the group is killed, if it is
+   * provably still that process (its pid and start time, see `stopProcessGroups`); once it is
+   * gone, so is the device.
    */
-  readonly pid?: number;
+  readonly process?: ProcessGroupRef;
   /**
    * Stopping the device discards every change made to it (an emulator booted read-only from a
    * snapshot), so its journal goes with it. Install records always do.
    */
   readonly resetsOnStop?: boolean;
+  /**
+   * `false` from {@link DevicePool.register} until the provider calls
+   * {@link DevicePool.markReady} once the device finished booting. A device that is not ready
+   * is never kept or adopted: whoever gets its lock next stops it, so no half-booted device is
+   * left behind. Records without the field (older toets) count as ready.
+   */
+  readonly ready?: boolean;
   /** Driver data, e.g. the AVD name and console port. */
   readonly meta: Readonly<Record<string, unknown>>;
   readonly bootedAt: number;
 }
 
 /** What a provider records when it boots a device; the pool adds the policy and session. */
-export type NewWarmDevice = Omit<WarmDevice, 'reuse' | 'session' | 'bootedAt' | 'platform'>;
+export type NewWarmDevice = Omit<
+  WarmDevice,
+  'reuse' | 'session' | 'bootedAt' | 'platform' | 'ready'
+>;
 
 /**
  * Runs a device's stop command. Resolves `true` when the device is stopped (exit 0 or one of
@@ -143,9 +155,14 @@ export interface DevicePoolOptions {
  * - {@link endDeviceSession} stops the session's devices, and orphans of sessions that are
  *   over, except `always` ones.
  *
- * Providers: lease with {@link adopt}; else {@link lock} a device, {@link register} it and
- * boot it. On release, {@link release} says whether to stop it; after stopping it,
- * {@link forget} it (or {@link unlock} it when the stop failed, so a later session retries).
+ * - Every lock this pool holds is registered with the process reaper: when this process dies
+ *   without releasing it (a hard kill, a teardown timeout), the reaper releases it the same way
+ *   {@link release} would, stopping the device unless its policy keeps it.
+ *
+ * Providers: lease with {@link adopt}; else {@link lock} a device, {@link register} it, boot
+ * it and {@link markReady} it. On release, {@link release} says whether to stop it; after
+ * stopping it, {@link forget} it (or {@link unlock} it when the stop failed, so a later
+ * session retries).
  */
 export class DevicePool {
   readonly platform: Platform;
@@ -154,7 +171,7 @@ export class DevicePool {
   readonly session: string | null;
   readonly stateDir: string;
   private readonly runStop: DeviceStopRunner;
-  private readonly held = new Map<string, FileLock>();
+  private readonly held = new Map<string, { lock: FileLock; reaped: ReaperHandle }>();
 
   constructor(opts: DevicePoolOptions) {
     this.platform = opts.platform;
@@ -180,16 +197,18 @@ export class DevicePool {
       await lock.release();
       return false;
     }
-    this.held.set(key, lock);
+    const reaped = processReaper().track({ kind: 'release-device', stateDir: this.stateDir, key });
+    this.held.set(key, { lock, reaped });
     return true;
   }
 
   /** Releases the lease lock of `key`, if this pool holds it. */
   async unlock(key: string): Promise<void> {
-    const lock = this.held.get(key);
-    if (!lock) return;
+    const held = this.held.get(key);
+    if (!held) return;
     this.held.delete(key);
-    await lock.release();
+    await held.lock.release();
+    held.reaped.done();
   }
 
   /** Whether this pool holds the lease lock of `key`. */
@@ -238,8 +257,9 @@ export class DevicePool {
         await this.unlock(candidate.key);
         continue;
       }
-      if (!(await isAlive(device).catch(() => false))) {
-        // Half dead (an emulator adb lost): make sure nothing is left running.
+      if (device.ready === false || !(await isAlive(device).catch(() => false))) {
+        // Half booted (its worker died while booting it) or half dead (an emulator adb lost):
+        // make sure nothing is left running.
         if (await stopDevice(device, this.runStop)) await this.forget(device.key);
         else await this.unlock(device.key);
         continue;
@@ -275,10 +295,21 @@ export class DevicePool {
       platform: this.platform,
       reuse: this.reuse,
       session: this.session,
+      ready: false,
       bootedAt: Date.now(),
     };
     await writeJson(devicePaths(this.stateDir, device.key).record, record);
     return record;
+  }
+
+  /**
+   * Marks a device this worker registered as booted: from now on it may be kept warm and
+   * adopted. The caller holds its lock.
+   */
+  async markReady(key: string): Promise<void> {
+    const record = await this.get(key);
+    if (!record || record.ready !== false) return;
+    await writeJson(devicePaths(this.stateDir, key).record, { ...record, ready: true });
   }
 
   /**
@@ -288,16 +319,9 @@ export class DevicePool {
    * while the session is open.
    */
   async release(key: string): Promise<'stop' | 'keep'> {
-    if (!(await this.keeps(await this.get(key)))) return 'stop';
+    if (!(await keeps(this.stateDir, await this.get(key)))) return 'stop';
     await this.unlock(key);
     return 'keep';
-  }
-
-  private async keeps(device: WarmDevice | undefined): Promise<boolean> {
-    if (!device) return false;
-    if (device.reuse === 'always') return true;
-    if (device.reuse !== 'session' || device.session === null) return false;
-    return isSessionOpen(this.stateDir, device.session);
   }
 
   /**
@@ -308,6 +332,14 @@ export class DevicePool {
     await forgetDevice(this.stateDir, (await this.get(key)) ?? { key });
     await this.unlock(key);
   }
+}
+
+/** Whether a released device stays up: ready, and `always` or `session` while it is open. */
+async function keeps(stateDir: string, device: WarmDevice | undefined): Promise<boolean> {
+  if (!device || device.ready === false) return false;
+  if (device.reuse === 'always') return true;
+  if (device.reuse !== 'session' || device.session === null) return false;
+  return isSessionOpen(stateDir, device.session);
 }
 
 function lockPath(stateDir: string, key: string): string {
@@ -364,37 +396,14 @@ async function isSessionOpen(stateDir: string, id: string): Promise<boolean> {
 }
 
 /**
- * Stops a recorded device: its stop command, and when that fails, its host process (with its
- * process group). Resolves whether the device is gone.
+ * Stops a recorded device: its stop command, and when that fails, its host process group, if
+ * it is provably still the one recorded (a pid is reused once its process is gone). Resolves
+ * whether the device is gone.
  */
 async function stopDevice(device: WarmDevice, runStop: DeviceStopRunner): Promise<boolean> {
   if (await runStop(device.stop).catch(() => false)) return true;
-  const pid = device.pid;
-  if (!pid) return false;
-  if (!isProcessAlive(pid)) return true;
-  killTree(pid, 'SIGKILL');
-  const deadline = Date.now() + KILL_WAIT_MS;
-  while (isProcessAlive(pid) && Date.now() < deadline) await delay(100);
-  return !isProcessAlive(pid);
-}
-
-/** Signals a process group (detached devices lead their own), else the process alone. */
-function killTree(pid: number, signal: NodeJS.Signals): void {
-  try {
-    process.kill(-pid, signal);
-    return;
-  } catch {
-    // Not a group leader: signal the process.
-  }
-  try {
-    process.kill(pid, signal);
-  } catch {
-    // Already gone.
-  }
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
+  if (!device.process) return false;
+  return stopProcessGroups([device.process], { signal: 'SIGKILL' });
 }
 
 /** A device session: what `@toets/test`'s global setup opens and its teardown ends. */
@@ -409,11 +418,19 @@ export interface DeviceSessionOptions {
   readonly log?: (message: string) => void;
   /** Runs stop commands. Default {@link runStopCommand} (20 s limit each, all at once). */
   readonly runStop?: DeviceStopRunner;
+  /**
+   * Stop orphans of other sessions right away instead of handing them to the process reaper,
+   * which stops them once this process exits. Default `false`: a session's end only waits for
+   * its own devices, never for an orphan that is slow to stop.
+   */
+  readonly stopOrphansNow?: boolean;
 }
 
 /**
  * Opens a device session owned by this process. Workers learn its id from `TOETS_SESSION`,
  * which the caller sets; their `session` devices stay warm until {@link DeviceSession.end}.
+ * When this process exits without ending it (killed, or a VS Code disconnect, which skips
+ * global teardown), the process reaper ends it.
  */
 export async function startDeviceSession(opts: DeviceSessionOptions = {}): Promise<DeviceSession> {
   const stateDir = opts.stateDir ?? toetsStateDir();
@@ -422,7 +439,15 @@ export async function startDeviceSession(opts: DeviceSessionOptions = {}): Promi
     pid: process.pid,
     startedAt: Date.now(),
   } satisfies SessionFile);
-  return { id, end: () => endDeviceSession(id, opts) };
+  const reaped = processReaper().track({ kind: 'end-session', stateDir, id });
+  let ended: Promise<void> | undefined;
+  return {
+    id,
+    end: () =>
+      (ended ??= endDeviceSession(id, opts).finally(() => {
+        reaped.done();
+      })),
+  };
 }
 
 /**
@@ -430,14 +455,16 @@ export async function startDeviceSession(opts: DeviceSessionOptions = {}): Promi
  *
  * 1. Marks it as ending, so its workers still running (UI mode closed mid-run) stop their
  *    devices when they release them, and nobody adopts them for it anymore.
- * 2. When the session used devices, stops every device nobody holds that it used last, plus
- *    orphans of sessions that are over (a hard-killed run skips its teardown), except
- *    `always` ones. Each is locked and its record re-read first, so a device another session
- *    adopted meanwhile is left alone. Stops run at once, each bounded by its time limit; a
- *    device that does not stop stays in the registry for the next session to retry.
- * 3. Removes the session.
+ * 2. Stops every device nobody holds that it used last, except `always` ones. Each is locked
+ *    and its record re-read first, so a device another session adopted meanwhile is left
+ *    alone. Stops run at once, each bounded by its time limit; a device that does not stop
+ *    stays in the registry for the next session to retry.
+ * 3. Orphans of sessions that are over (their runner and its reaper were killed) are handed to
+ *    this process's reaper, which stops them once this process exits: the session's end never
+ *    waits for them (unless `stopOrphansNow`).
+ * 4. Removes the session.
  *
- * A session without devices (a web-only run) ends at once. Failures are logged, never thrown.
+ * A session without devices ends at once. Failures are logged, never thrown.
  */
 export async function endDeviceSession(id: string, opts: DeviceSessionOptions = {}): Promise<void> {
   const stateDir = opts.stateDir ?? toetsStateDir();
@@ -451,10 +478,19 @@ export async function endDeviceSession(id: string, opts: DeviceSessionOptions = 
       startedAt: session?.startedAt ?? Date.now(),
       ending: true,
     } satisfies SessionFile);
-    const devices = await listDevices(stateDir);
-    if (devices.some((d) => d.session === id && d.reuse !== 'always')) {
-      await Promise.all(devices.map((d) => endSessionDevice(stateDir, id, d.key, runStop, log)));
+    const devices = (await listDevices(stateDir)).filter((d) => d.reuse !== 'always');
+    const own = devices.filter((d) => d.session === id);
+    const orphans = devices.filter((d) => d.session !== id);
+    if (opts.stopOrphansNow) own.push(...orphans);
+    else {
+      const reaper = processReaper();
+      for (const d of orphans) {
+        // A cheap check only: whether it is really an orphan is decided under its lock.
+        if (d.session !== null && (await isSessionOpen(stateDir, d.session))) continue;
+        reaper.track({ kind: 'end-session-device', stateDir, id, key: d.key });
+      }
     }
+    await Promise.all(own.map((d) => endSessionDevice(stateDir, id, d.key, runStop, log)));
   } catch (e) {
     log(`ending device session ${id} failed: ${String(e)}`);
   } finally {
@@ -499,6 +535,33 @@ export async function endSessionDevice(
   }
 }
 
+/**
+ * Releases the lock of `key` left by a process that died holding it (what the process reaper
+ * does): keeps the device when its policy says so, as {@link DevicePool.release} would, and
+ * stops it otherwise. A lock held by a live process is left alone. Never throws.
+ */
+export async function releaseOrphanedLock(
+  stateDir: string,
+  key: string,
+  runStop: DeviceStopRunner = (stop) => runStopCommand(stop),
+  log: (message: string) => void = () => {},
+): Promise<void> {
+  const lock = await tryLock(lockPath(stateDir, key)).catch(() => undefined);
+  if (!lock) return;
+  try {
+    const device = await readRecord(stateDir, key);
+    if (!device || (await keeps(stateDir, device))) return;
+    log(`stopping ${device.platform} device ${device.address} (its worker is gone)`);
+    if (await stopDevice(device, runStop)) await forgetDevice(stateDir, device);
+    else
+      log(`could not stop ${device.platform} device ${device.address}; the next session retries`);
+  } catch (e) {
+    log(`releasing ${key} failed: ${String(e)}`);
+  } finally {
+    await lock.release();
+  }
+}
+
 /** Removes session files of processes that are gone. */
 async function pruneSessions(stateDir: string): Promise<void> {
   const dir = join(stateDir, 'sessions');
@@ -513,29 +576,20 @@ async function pruneSessions(stateDir: string): Promise<void> {
  * Spawns a stop command and waits for it, killing it after `timeoutMs` (default 20 s). Resolves
  * `true` when it exits with 0 or one of `goneExitCodes`. Never rejects.
  */
-export function runStopCommand(
+export async function runStopCommand(
   stop: DeviceStopCommand,
   timeoutMs = STOP_TIMEOUT_MS,
 ): Promise<boolean> {
-  return new Promise((resolve) => {
-    let timedOut = false;
-    const child = spawn(stop.command, [...stop.args], {
+  try {
+    const res = await runProcess(stop.command, stop.args, {
       env: { ...process.env, ...stop.env },
-      stdio: 'ignore',
+      timeoutMs,
     });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGKILL');
-    }, timeoutMs);
-    child.once('error', () => {
-      clearTimeout(timer);
-      resolve(false);
-    });
-    child.once('close', (code) => {
-      clearTimeout(timer);
-      resolve(
-        !timedOut && code !== null && (code === 0 || (stop.goneExitCodes ?? []).includes(code)),
-      );
-    });
-  });
+    const code = res.exitCode;
+    return (
+      !res.timedOut && code !== null && (code === 0 || (stop.goneExitCodes ?? []).includes(code))
+    );
+  } catch {
+    return false;
+  }
 }

@@ -32,7 +32,7 @@ describe('parseLogLine', () => {
 });
 
 describe('AppLogStream', () => {
-  it('streams the app process log and drains buffered entries across chunk boundaries', () => {
+  it('streams the app process log and drains buffered entries across chunk boundaries', async () => {
     const runner = new FakeRunner();
     const stream = new AppLogStream(new Simctl('/set', runner), 'UDID', 'My "App"');
     stream.start();
@@ -58,11 +58,11 @@ describe('AppLogStream', () => {
     child.stdout.write(text.slice(40));
     expect(stream.drain().map((e) => e.message)).toEqual(['one', 'two']);
     expect(stream.drain()).toEqual([]);
-    stream.stop();
+    await stream.stop();
     expect(child.signals).toEqual(['SIGTERM']);
   });
 
-  it('reports an unexpected end of the stream and dropped entries', () => {
+  it('reports an unexpected end of the stream and dropped entries', async () => {
     const runner = new FakeRunner();
     const stream = new AppLogStream(new Simctl(undefined, runner), 'UDID', 'App');
     stream.start();
@@ -71,6 +71,8 @@ describe('AppLogStream', () => {
       Array.from({ length: 5002 }, (_, i) => line({ eventMessage: `m${i}` })).join('\n') + '\n',
     );
     child.exit(1);
+    await child.exited;
+    await Promise.resolve();
     const drained = stream.drain();
     expect(drained[0]).toMatchObject({
       level: 'warn',

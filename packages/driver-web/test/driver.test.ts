@@ -1,4 +1,4 @@
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -394,6 +394,19 @@ describe('web driver on the fixture app', () => {
     expect(path.endsWith('.webm')).toBe(true);
     expect(existsSync(path) && statSync(path).size).toBeGreaterThan(0);
     await expectToetsError(driver.stopRecording(), 'WEB_NOT_RECORDING');
+  });
+
+  it('discards the video when stopping it is aborted', async () => {
+    const files = () => readdirSync(artifactsDir).filter((f) => f.endsWith('.webm'));
+    const before = files();
+    await driver.startRecording();
+    await driver.press(Key.RIGHT);
+    await expect(driver.stopRecording({ signal: AbortSignal.abort() })).rejects.toMatchObject({
+      code: 'RUN_STOPPED',
+    });
+    await vi.waitFor(() => expect(files()).toEqual(before));
+    await driver.startRecording();
+    expect(await driver.stopRecording()).toMatch(/\.webm$/);
   });
 
   it('emits network and lifecycle events', async () => {

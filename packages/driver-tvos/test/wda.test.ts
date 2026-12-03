@@ -195,7 +195,7 @@ describe('ensurePrebuiltWda', () => {
     expect(existsSync(join(cacheDir, 'wda-custom-xcode-27B52.lock'))).toBe(false);
   });
 
-  it('breaks a stale lock left by a crashed build', async () => {
+  it('takes over a lock directory an older toets left behind', async () => {
     const builds = { count: 0 };
     const lock = join(cacheDir, 'wda-custom-xcode-27B52.lock');
     await mkdir(lock, { recursive: true });
@@ -215,8 +215,8 @@ describe('ensurePrebuiltWda', () => {
   it('breaks a lock whose owner process is gone', async () => {
     const builds = { count: 0 };
     const lock = join(cacheDir, 'wda-custom-xcode-27B52.lock');
-    await mkdir(lock, { recursive: true });
-    await writeFile(join(lock, 'owner'), '999999');
+    await mkdir(cacheDir, { recursive: true });
+    await writeFile(lock, JSON.stringify({ pid: 2_147_483_000, token: 'crashed' }));
     const path = await ensurePrebuiltWda({
       cacheDir,
       runner: buildingRunner(builds),
@@ -225,6 +225,42 @@ describe('ensurePrebuiltWda', () => {
     });
     expect(builds.count).toBe(1);
     expect(path.endsWith(PRODUCT)).toBe(true);
+  });
+
+  it("stops waiting for another worker's build when aborted", async () => {
+    const builds = { count: 0 };
+    const lock = join(cacheDir, 'wda-custom-xcode-27B52.lock');
+    await mkdir(cacheDir, { recursive: true });
+    // A live owner: this test process.
+    await writeFile(lock, JSON.stringify({ pid: process.pid, token: 'building' }));
+    const abort = new AbortController();
+    const waiting = ensurePrebuiltWda({
+      cacheDir,
+      runner: buildingRunner(builds),
+      projectDir: '/wda',
+      signal: abort.signal,
+    });
+    setTimeout(() => abort.abort(), 50);
+    await expect(waiting).rejects.toMatchObject({ code: 'RUN_STOPPED' });
+    expect(builds.count).toBe(0);
+  });
+
+  it('kills xcodebuild when aborted mid-build and leaves no completed build', async () => {
+    const abort = new AbortController();
+    let signal: AbortSignal | undefined;
+    const runner = new FakeRunner().on('xcodebuild -version', XCODE);
+    runner.run = async (command, args, opts) => {
+      runner.calls.push({ command, args, opts });
+      if (args.includes('-version')) return { stdout: XCODE.stdout ?? '', stderr: '', exitCode: 0 };
+      signal = opts?.signal;
+      abort.abort();
+      throw new Error('killed');
+    };
+    await expect(
+      ensurePrebuiltWda({ cacheDir, runner, projectDir: '/wda', signal: abort.signal }),
+    ).rejects.toThrow();
+    expect(signal?.aborted).toBe(true);
+    expect(existsSync(join(cacheDir, 'wda-custom-xcode-27B52.lock'))).toBe(false);
   });
 
   it('requires a readable Xcode version', async () => {

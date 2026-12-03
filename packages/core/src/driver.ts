@@ -66,16 +66,34 @@ export interface DriverDeepLinks {
  *   movement and to find a located element in the tree.
  * - `press` sends real platform input (no synthetic in-app events).
  * - Throw `ToetsError` with a precise `hint` for anything the user can fix.
+ * - Start processes with `spawnProcess` / `runProcess` (never `node:child_process` directly):
+ *   they run in their own process group and die with the worker, however it dies.
+ * - Register what stops each resource the moment it is up in a `Teardown`, and run it from
+ *   both a failed start and `stop`: nothing that started is left out, however far the start
+ *   got.
+ * - Stopping is always fast: `start` is abortable, `stop` aborts a start in flight, and every
+ *   teardown step is bounded (the runner gives a worker's whole teardown about 20 s).
  */
 export interface Driver {
   readonly platform: Platform;
   /** Static capabilities of this driver on this target (SDK capabilities are added by the core). */
   readonly capabilities: ReadonlySet<Capability>;
 
-  /** Opens the automation session (browser page, Appium session). Called once per worker. */
-  start(): Promise<void>;
-  /** Closes the session and frees resources. Must be safe to call twice. */
-  stop(): Promise<void>;
+  /**
+   * Opens the automation session (browser page, Appium session). Called once per worker. When
+   * `opts.signal` aborts (the run was stopped), stop every wait and child process, clean up
+   * what already started and reject with the abort reason; see `settleAllOrAbort` for parallel
+   * steps.
+   */
+  start(opts?: DriverStartOptions): Promise<void>;
+  /**
+   * Closes the session and frees resources, in a few seconds at most: each step is bounded,
+   * and an active recording is discarded (never finalized or pulled). Aborts a `start` still
+   * in flight and waits for it to clean up. When `opts.signal` aborts (the teardown budget is
+   * spent), stop waiting: kill what is left locally and return. `Teardown` runs such steps.
+   * Must be safe to call twice.
+   */
+  stop(opts?: DriverStopOptions): Promise<void>;
 
   /**
    * Terminates the app if running, then launches it with the payload, from `opts.deepLink` when
@@ -113,9 +131,16 @@ export interface Driver {
    * Stops recording and returns the file path of the video. The caller owns the file from then
    * on: it moves it next to the test's results or deletes it. When it throws (no usable video),
    * the recording is over all the same: the driver has removed what it recorded and can record
-   * again.
+   * again. When `opts.signal` aborts (saving would exceed the teardown budget), stop
+   * finalizing and copying, discard the recording and throw.
    */
-  stopRecording?(): Promise<string>;
+  stopRecording?(opts?: { readonly signal?: AbortSignal }): Promise<string>;
+  /**
+   * Stops recording and deletes the video without finalizing or copying it: what the runner
+   * calls when the video will not be kept (a passing test under `retain-on-failure`). Without
+   * it, the runner calls `stopRecording` and deletes the file.
+   */
+  discardRecording?(): Promise<void>;
 
   /**
    * Deep links. Present when the driver declares `deeplink.launch`; `open` present exactly when
@@ -169,6 +194,18 @@ export interface DriverTextInput {
  * the platform (a URL or path string, an Android intent).
  */
 export type DeepLinkMapper<T> = (link: URL) => T;
+
+/** Options of {@link Driver.start}. */
+export interface DriverStartOptions {
+  /** Aborted when the run is stopped while the driver is still starting. */
+  readonly signal?: AbortSignal;
+}
+
+/** Options of {@link Driver.stop}. */
+export interface DriverStopOptions {
+  /** Aborted when the teardown is out of time: what is still running is killed, not awaited. */
+  readonly signal?: AbortSignal;
+}
 
 /** Options of {@link Driver.startRecording}. */
 export interface RecordingOptions {

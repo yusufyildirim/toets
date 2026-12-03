@@ -21,6 +21,7 @@ import { ToetsError, packageDocsLink, fromProtocolError } from '../errors.js';
 import type { Key, PressOptions } from '../keys.js';
 import type { MockServerLike } from '../mock.js';
 import type { Platform } from '../platform.js';
+import { withTimeout } from '../process/abort.js';
 import type { LogEntry, Rect } from '../snapshot.js';
 import type { CapturedScreen, KeyLogEntry, RuntimeContext } from './context.js';
 import { MediaImpl, NetworkImpl, PlatformInfoImpl } from './domains.js';
@@ -51,6 +52,8 @@ const KEY_LOG_SIZE = 20;
 const LOG_BUFFER_SIZE = 1000;
 const DUMP_LOGS = 50;
 const DUMP_REQUESTS = 20;
+/** Time limit of each step of {@link AppRuntime.dispose}. */
+const DISPOSE_STEP_MS = 5_000;
 
 const DEEP_LINK_DOCS = packageDocsLink('core', 'deep-links');
 
@@ -571,15 +574,26 @@ export class AppRuntime implements RuntimeContext {
     };
   }
 
-  /** Terminates the app and closes the SDK session. The driver itself is the runner's to stop. */
+  /**
+   * Terminates the app and closes the SDK session, within a few seconds: a device that does not
+   * answer must not hold up the teardown (stopping the driver ends the app's session anyway).
+   * The driver itself is the runner's to stop.
+   */
   async dispose(): Promise<void> {
-    await this.closeSession();
+    await withTimeout(this.closeSession(), DISPOSE_STEP_MS, undefined);
     if (this.mayBeRunning) {
       this.launched = false;
       this.mayBeRunning = false;
-      await this.driver
-        .terminate()
-        .catch((e: unknown) => this.log(`terminate failed: ${String(e)}`));
+      const terminated = this.driver.terminate().then(
+        () => true,
+        (e: unknown) => {
+          this.log(`terminate failed: ${String(e)}`);
+          return true;
+        },
+      );
+      if (!(await withTimeout(terminated, DISPOSE_STEP_MS, false))) {
+        this.log(`terminate did not finish within ${DISPOSE_STEP_MS}ms; moving on`);
+      }
     }
   }
 }

@@ -15,10 +15,12 @@ export { importUserModule, loadDriverModule } from './load.js';
 export {
   mergeRuntimeConfig,
   RunningTarget,
+  TARGET_STOP_TIMEOUT_MS,
   type MockServerFactory,
   type RuntimeConfig,
   type TargetConfig,
   type TargetContext,
+  type TargetStopOptions,
 } from './target.js';
 export { settleFocus } from '../runtime/focus.js';
 export { jsString } from '../runtime/locator.js';

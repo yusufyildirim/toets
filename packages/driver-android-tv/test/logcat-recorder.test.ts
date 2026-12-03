@@ -122,6 +122,47 @@ describe('ScreenRecorder', () => {
     await expect(recorder.stop()).rejects.toMatchObject({ code: 'ANDROID_RECORDING_FAILED' });
   });
 
+  it('discards at once when saving is aborted while screenrecord finalizes', async () => {
+    const runner = new FakeRunner();
+    const outputDir = mkdtempSync(join(tmpdir(), 'toets-rec-'));
+    const recorder = new ScreenRecorder(new Adb(runner, 'adb', 'emulator-5554', {}), {
+      outputDir,
+      runner,
+    });
+    await recorder.start();
+    const remote = runner.lines('spawn')[0]!.split(' ').pop()!;
+    // The device never finishes the file.
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(), 50);
+    const started = Date.now();
+    await expect(recorder.stop({ signal: abort.signal })).rejects.toMatchObject({
+      code: 'ANDROID_RECORDING_FAILED',
+      message: expect.stringContaining('discarded'),
+    });
+    expect(Date.now() - started).toBeLessThan(1_000);
+    await recorder.cleanedUp;
+    expect(runner.processes[0]!.signals).toContain('SIGKILL');
+    expect(runner.lines('run').some((l) => l.includes(' pull '))).toBe(false);
+    expect(runner.lines('run')).toContain(`adb -s emulator-5554 shell rm -f ${remote}`);
+    expect(recorder.recording).toBe(false);
+  });
+
+  it('discards without saving when the budget is already spent', async () => {
+    const runner = new FakeRunner();
+    const outputDir = mkdtempSync(join(tmpdir(), 'toets-rec-'));
+    const recorder = new ScreenRecorder(new Adb(runner, 'adb', 'emulator-5554', {}), {
+      outputDir,
+      runner,
+    });
+    await recorder.start();
+    await expect(recorder.stop({ signal: AbortSignal.abort() })).rejects.toMatchObject({
+      code: 'ANDROID_RECORDING_FAILED',
+    });
+    await recorder.cleanedUp;
+    expect(runner.lines('run').some((l) => l.includes('pkill -INT'))).toBe(false);
+    expect(runner.lines('run').some((l) => l.includes('pkill -KILL'))).toBe(true);
+  });
+
   it('continues in a new segment at the 180 s limit and joins segments with ffmpeg', async () => {
     const runner = new FakeRunner();
     const outputDir = mkdtempSync(join(tmpdir(), 'toets-rec-'));

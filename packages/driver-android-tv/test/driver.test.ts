@@ -10,7 +10,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PNG } from 'pngjs';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AppiumServer } from '../src/appium.js';
 import {
   createAndroidTvDriver,
@@ -528,6 +528,108 @@ describe('AndroidTvDriver start failures', () => {
     );
     expect(failing.serial).toBe('emulator-5556');
     await expect(failing.start()).rejects.toMatchObject({ code: 'ANDROID_SESSION_FAILED' });
+  });
+
+  it('stops a start that hangs opening the session, and closes the session if it opens late', async () => {
+    const t = setup();
+    let open!: (s: FakeSession) => void;
+    const late = new FakeSession();
+    let deleted = false;
+    late.deleteSession = async () => {
+      deleted = true;
+    };
+    const hanging = createAndroidTvDriver(
+      { sdkRoot: t.sdkRoot },
+      {
+        app: { package: 'tv.toets.fixture' },
+        device: {
+          id: 'd',
+          platform: 'android-tv',
+          address: 'emulator-5554',
+          meta: {},
+          release: async () => {},
+        },
+        workerIndex: 0,
+        artifactsDir: tmpdir(),
+        log: () => {},
+      },
+      {
+        runner: t.runner,
+        stateDir: t.stateDir,
+        env: {},
+        startServer: async () => ({ hostname: 'h', port: 1, stop: async () => void stops++ }),
+        createSession: () => new Promise((r) => (open = r)),
+      },
+    );
+    let stops = 0;
+    const starting = hanging.start().catch((e: unknown) => e);
+    await vi.waitFor(() => expect(open).toBeDefined());
+    const started = Date.now();
+    await hanging.stop();
+    expect(await starting).toMatchObject({ code: 'RUN_STOPPED' });
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(stops).toBe(1);
+    open(late);
+    await vi.waitFor(() => expect(deleted).toBe(true));
+  });
+
+  it('stops Appium when the device side hangs after Appium came up', async () => {
+    const t = setup();
+    // The app check never answers (a wedged device), Appium is up.
+    t.runner.on('pm path', () => undefined);
+    const hang = t.runner.run.bind(t.runner);
+    t.runner.run = (file, args, opts) =>
+      args.join(' ').includes('pm path')
+        ? new Promise(() => {}) // ignores its signal, like a stuck call
+        : hang(file, args, opts);
+    const starting = t.driver.start().catch((e: unknown) => e);
+    await vi.waitFor(() => expect(t.servers).toHaveLength(1));
+    const started = Date.now();
+    await t.driver.stop({ signal: AbortSignal.timeout(500) });
+    expect(Date.now() - started).toBeLessThan(1_500);
+    expect(t.servers[0]!.stopped).toBe(1);
+    void starting;
+  });
+
+  it('fails fast when the app check fails while Appium is still starting', async () => {
+    const t = setup();
+    t.runner.on('pm path', { exitCode: 1 });
+    let aborted = false;
+    const failing = createAndroidTvDriver(
+      { sdkRoot: t.sdkRoot },
+      {
+        app: { package: 'tv.toets.fixture' },
+        device: {
+          id: 'd',
+          platform: 'android-tv',
+          address: 'emulator-5554',
+          meta: {},
+          release: async () => {},
+        },
+        workerIndex: 0,
+        artifactsDir: tmpdir(),
+        log: () => {},
+      },
+      {
+        runner: t.runner,
+        stateDir: t.stateDir,
+        env: {},
+        // Appium that takes a minute to start, unless aborted.
+        startServer: (opts) =>
+          new Promise((_, reject) => {
+            const timer = setTimeout(() => reject(new Error('too late')), 60_000);
+            opts.signal?.addEventListener('abort', () => {
+              aborted = true;
+              clearTimeout(timer);
+              reject(opts.signal!.reason as Error);
+            });
+          }),
+      },
+    );
+    const started = Date.now();
+    await expect(failing.start()).rejects.toMatchObject({ code: 'ANDROID_APP_NOT_INSTALLED' });
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(aborted).toBe(true);
   });
 
   it('requires a device', () => {

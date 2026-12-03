@@ -1,9 +1,10 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { cp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { defaultRunner, tail, type CommandRunner } from './command.js';
+import { throwIfAborted, withFileLock } from '@toets/core';
+import { defaultRunner, tail, withSignal, type CommandRunner } from './command.js';
 import { DOCS, TvosErrorCode, tvosError } from './errors.js';
 
 export interface PrebuiltWdaOptions {
@@ -15,6 +16,11 @@ export interface PrebuiltWdaOptions {
   readonly log?: (message: string) => void;
   /** WebDriverAgent sources. Default: the copy bundled with the pinned XCUITest driver. */
   readonly projectDir?: string;
+  /**
+   * Stops waiting for another worker's build, or kills what this one runs (`xcodebuild`,
+   * `codesign`), when aborted.
+   */
+  readonly signal?: AbortSignal;
 }
 
 const PRODUCT = join(
@@ -32,6 +38,8 @@ const XCTEST_EXECUTABLE = join(
   'WebDriverAgentRunner_tvOS',
 );
 const POLL_MS = 1000;
+/** Time limit of a quick host tool call (`xcodebuild -version`, `otool`, `codesign`). */
+const TOOL_TIMEOUT_MS = 60_000;
 
 export function defaultWdaCacheDir(): string {
   return join(homedir(), 'Library', 'Caches', 'toets', 'tvos-wda');
@@ -51,26 +59,30 @@ export function bundledWda(): { readonly dir: string; readonly version: string }
  * Xcode build, and returns the runner `.app`. Sessions install this bundle instead of running
  * `xcodebuild test` per session: faster, and it works for simulators in custom device sets,
  * which `xcodebuild -destination id=` cannot see. Parallel workers share one build through a
- * lock directory.
+ * file lock (taken over when its owner died). A build cut short by an abort leaves no
+ * completion marker, so the next run builds again.
  */
 export async function ensurePrebuiltWda(opts: PrebuiltWdaOptions = {}): Promise<string> {
-  const runner = opts.runner ?? defaultRunner;
+  const { signal } = opts;
+  const runner = withSignal(opts.runner ?? defaultRunner, signal);
   const log = opts.log ?? (() => {});
   const buildTimeoutMs = opts.buildTimeoutMs ?? 900_000;
   const wda = opts.projectDir ? { dir: opts.projectDir, version: 'custom' } : bundledWda();
   const xcode = await xcodeBuildVersion(runner);
   const dir = join(opts.cacheDir ?? defaultWdaCacheDir(), `wda-${wda.version}-xcode-${xcode}`);
   const app = join(dir, PRODUCT);
-  const lock = `${dir}.lock`;
   const done = () => existsSync(join(dir, MARKER)) && existsSync(app);
-
+  if (done()) return app;
   await mkdir(dirname(dir), { recursive: true });
-  for (;;) {
-    if (done()) return app;
-    if (await tryLock(lock, buildTimeoutMs)) break;
-    await new Promise((r) => setTimeout(r, POLL_MS));
-  }
-  try {
+  return withFileLock(`${dir}.lock`, () => build(), {
+    // Another worker's build: wait as long as a build may take, plus copying and signing.
+    timeoutMs: buildTimeoutMs + 120_000,
+    staleMs: buildTimeoutMs + 120_000,
+    pollMs: POLL_MS,
+    ...(signal ? { signal } : {}),
+  });
+
+  async function build(): Promise<string> {
     if (done()) return app;
     log(`Building WebDriverAgent ${wda.version} for tvOS Simulator (one time, cached in ${dir})`);
     await rm(dir, { recursive: true, force: true });
@@ -104,11 +116,10 @@ export async function ensurePrebuiltWda(opts: PrebuiltWdaOptions = {}): Promise<
         },
       );
     }
-    await embedXctestFrameworks(app, runner);
+    await embedXctestFrameworks(app, runner, signal);
+    throwIfAborted(signal);
     await writeFile(join(dir, MARKER), new Date().toISOString());
     return app;
-  } finally {
-    await rm(lock, { recursive: true, force: true });
   }
 }
 
@@ -120,13 +131,19 @@ export async function ensurePrebuiltWda(opts: PrebuiltWdaOptions = {}): Promise<
  * (`simctl launch`), so without them dyld fails on `@rpath/XCTest.framework` and WDA never
  * starts. Only the runner's transitive `@rpath` dependencies are copied: some of the platform's
  * overlay frameworks share a bundle identifier and the simulator refuses to install them together.
+ * Aborting `signal` stops it between copies and kills the tool it runs.
  */
-export async function embedXctestFrameworks(app: string, runner: CommandRunner): Promise<void> {
-  const platform = await runner.run('xcrun', [
-    '--sdk',
-    'appletvsimulator',
-    '--show-sdk-platform-path',
-  ]);
+export async function embedXctestFrameworks(
+  app: string,
+  runner: CommandRunner,
+  signal?: AbortSignal,
+): Promise<void> {
+  runner = withSignal(runner, signal);
+  const platform = await runner.run(
+    'xcrun',
+    ['--sdk', 'appletvsimulator', '--show-sdk-platform-path'],
+    { timeoutMs: TOOL_TIMEOUT_MS },
+  );
   const platformDir = platform.stdout.trim();
   if (platform.exitCode !== 0 || !platformDir) {
     throw wdaError(`Could not locate the tvOS Simulator platform: ${tail(platform.stderr)}`);
@@ -150,6 +167,7 @@ export async function embedXctestFrameworks(app: string, runner: CommandRunner):
       const source = searchDirs.map((d) => join(d, bundle)).find((p) => existsSync(p));
       // Not a platform library: shipped inside the bundle (e.g. WebDriverAgentLib).
       if (!source) continue;
+      throwIfAborted(signal);
       await cp(source, join(frameworksDir, bundle), { recursive: true, verbatimSymlinks: true });
       queue.push(join(frameworksDir, dep));
     }
@@ -158,7 +176,10 @@ export async function embedXctestFrameworks(app: string, runner: CommandRunner):
     throw wdaError(`${app} does not link XCTest; is it a WebDriverAgent runner?`);
   }
 
-  const sign = await runner.run('codesign', ['--force', '--sign', '-', '--timestamp=none', app]);
+  throwIfAborted(signal);
+  const sign = await runner.run('codesign', ['--force', '--sign', '-', '--timestamp=none', app], {
+    timeoutMs: TOOL_TIMEOUT_MS,
+  });
   if (sign.exitCode !== 0) {
     throw wdaError(`Signing ${app} failed: ${tail(sign.stderr || sign.stdout)}`);
   }
@@ -166,7 +187,7 @@ export async function embedXctestFrameworks(app: string, runner: CommandRunner):
 
 /** `@rpath/...` install names a Mach-O binary links, e.g. `XCTest.framework/XCTest`. */
 async function rpathDependencies(binary: string, runner: CommandRunner): Promise<string[]> {
-  const res = await runner.run('xcrun', ['otool', '-L', binary]);
+  const res = await runner.run('xcrun', ['otool', '-L', binary], { timeoutMs: TOOL_TIMEOUT_MS });
   if (res.exitCode !== 0) throw wdaError(`otool -L ${binary} failed: ${tail(res.stderr)}`);
   const deps = new Set<string>();
   for (const line of res.stdout.split('\n')) {
@@ -185,7 +206,7 @@ function wdaError(message: string) {
 
 /** `Build version 27B52` -> `27B52`. */
 export async function xcodeBuildVersion(runner: CommandRunner): Promise<string> {
-  const res = await runner.run('xcodebuild', ['-version']);
+  const res = await runner.run('xcodebuild', ['-version'], { timeoutMs: TOOL_TIMEOUT_MS });
   const build = /Build version\s+(\S+)/.exec(res.stdout)?.[1];
   if (res.exitCode !== 0 || !build) {
     throw tvosError(TvosErrorCode.WDA_BUILD_FAILED, 'Could not read the Xcode version.', {
@@ -194,36 +215,4 @@ export async function xcodeBuildVersion(runner: CommandRunner): Promise<string> 
     });
   }
   return build;
-}
-
-/** Takes the lock directory; breaks a lock whose owner process died or is older than `staleAfterMs`. */
-async function tryLock(lock: string, staleAfterMs: number): Promise<boolean> {
-  try {
-    await mkdir(lock);
-    await writeFile(join(lock, 'owner'), String(process.pid));
-    return true;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-    if (await isStaleLock(lock, staleAfterMs)) {
-      await rm(lock, { recursive: true, force: true });
-    }
-    return false;
-  }
-}
-
-async function isStaleLock(lock: string, staleAfterMs: number): Promise<boolean> {
-  try {
-    const info = await stat(lock);
-    if (Date.now() - info.mtimeMs > staleAfterMs) return true;
-    const pid = Number(await readFile(join(lock, 'owner'), 'utf8').catch(() => ''));
-    if (!pid) return false;
-    try {
-      process.kill(pid, 0);
-      return false;
-    } catch (err) {
-      return (err as NodeJS.ErrnoException).code === 'ESRCH';
-    }
-  } catch {
-    return false;
-  }
 }
