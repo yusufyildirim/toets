@@ -1,5 +1,11 @@
-import type { ChildProcess } from 'node:child_process';
-import { defaultRunner, tail, type CommandResult, type CommandRunner } from './command.js';
+import {
+  defaultRunner,
+  tail,
+  type CommandResult,
+  type CommandRunner,
+  type SpawnedProcess,
+  type SpawnOptions,
+} from './command.js';
 import { DOCS, TvosErrorCode, tvosError } from './errors.js';
 
 export interface SimDevice {
@@ -27,6 +33,9 @@ export interface SimRuntime {
   readonly supportedDeviceTypeIds: readonly string[] | undefined;
 }
 
+/** How long `simctl shutdown` may take before it is killed (a wedged simulator). */
+export const SHUTDOWN_TIMEOUT_MS = 15_000;
+
 /**
  * Thin, typed wrapper over `xcrun simctl`. `deviceSet` targets a custom CoreSimulator device
  * set (`simctl --set <path>`) such as one owned by a lease broker.
@@ -42,12 +51,12 @@ export class Simctl {
     return ['simctl', ...(this.deviceSet ? ['--set', this.deviceSet] : []), ...subcommand];
   }
 
-  async exec(subcommand: readonly string[], timeoutMs?: number): Promise<string> {
-    const res = await this.runner.run(
-      'xcrun',
-      this.args(subcommand),
-      timeoutMs === undefined ? {} : { timeoutMs },
-    );
+  async exec(
+    subcommand: readonly string[],
+    timeoutMs?: number,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const res = await this.run(subcommand, timeoutMs, signal);
     if (res.exitCode !== 0) {
       throw tvosError(
         TvosErrorCode.SIMCTL_FAILED,
@@ -111,22 +120,29 @@ export class Simctl {
     return (await this.exec(['create', name, deviceTypeId, runtimeId])).trim();
   }
 
-  /** Boots the simulator if needed and waits until it finished booting. */
-  async bootAndWait(udid: string, timeoutMs: number): Promise<void> {
-    await this.exec(['bootstatus', udid, '-b'], timeoutMs);
+  /**
+   * Boots the simulator if needed and waits until it finished booting. Aborting `signal`
+   * stops waiting (the simulator keeps booting: shut it down).
+   */
+  async bootAndWait(udid: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+    await this.exec(['bootstatus', udid, '-b'], timeoutMs, signal);
   }
 
+  /** Shuts the simulator down, killing `simctl` after {@link SHUTDOWN_TIMEOUT_MS}. */
   async shutdown(udid: string): Promise<void> {
-    await this.exec(['shutdown', udid]);
+    await this.exec(['shutdown', udid], SHUTDOWN_TIMEOUT_MS);
   }
 
   /** Runs `simctl <subcommand>` and returns the raw result; a non-zero exit is not thrown. */
-  run(subcommand: readonly string[], timeoutMs?: number): Promise<CommandResult> {
-    return this.runner.run(
-      'xcrun',
-      this.args(subcommand),
-      timeoutMs === undefined ? {} : { timeoutMs },
-    );
+  run(
+    subcommand: readonly string[],
+    timeoutMs?: number,
+    signal?: AbortSignal,
+  ): Promise<CommandResult> {
+    return this.runner.run('xcrun', this.args(subcommand), {
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      ...(signal ? { signal } : {}),
+    });
   }
 
   /** Path of an installed app's bundle, or `null` when the app is not installed. */
@@ -152,8 +168,8 @@ export class Simctl {
   }
 
   /** Starts a long-running `simctl` process (log stream, screen recording). */
-  spawn(subcommand: readonly string[]): ChildProcess {
-    return this.runner.spawn('xcrun', this.args(subcommand));
+  spawn(subcommand: readonly string[], opts?: SpawnOptions): SpawnedProcess {
+    return this.runner.spawn('xcrun', this.args(subcommand), opts);
   }
 }
 

@@ -42,6 +42,19 @@ export class FakeProcess implements SpawnedProcess {
     this.signals.push(signal);
     if (this.exitOnSignal) this.resolveExit(null);
   }
+
+  /** Like the real one: `signal`, then `SIGKILL`, which always ends it. */
+  async stop(opts: { signal?: NodeJS.Signals; graceMs?: number } = {}): Promise<boolean> {
+    this.kill(opts.signal ?? 'SIGTERM');
+    const exited = await Promise.race([
+      this.exited.then(() => true),
+      new Promise<boolean>((r) => setTimeout(() => r(false), 0)),
+    ]);
+    if (exited) return true;
+    this.signals.push('SIGKILL');
+    this.resolveExit(null);
+    return true;
+  }
 }
 
 type Responder = (

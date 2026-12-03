@@ -2,7 +2,13 @@ import { mkdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   DeviceJournal,
+  abortError,
+  abortable,
   evaluateChain,
+  firstFailure,
+  settleAllOrAbort,
+  throwIfAborted,
+  withTimeout,
   findNode,
   focusedIn,
   installAppIfChanged,
@@ -11,6 +17,7 @@ import {
   type DriverCreateContext,
   type DriverDeepLinks,
   type DriverLaunchOptions,
+  type DriverStartOptions,
   type DriverTextInput,
   type ElementRef,
   type ElementSnapshot,
@@ -70,6 +77,11 @@ const DEFAULT_DEPS: TvosDriverDeps = {
 const launchPayloadEntry = (bundleId: string) => `launch-payload:${bundleId}`;
 const LAUNCH_PAYLOAD_PREFIX = 'launch-payload:';
 
+/** Each stop step (a defaults delete, ending the session, stopping Appium) gets this long. */
+const STOP_STEP_MS = 5_000;
+/** How long {@link TvosDriver.stop} waits for an aborted start to unwind. */
+const ABORTED_START_MS = 5_000;
+
 /** Folders a fresh app data container has, relative to its root. */
 const CONTAINER_FOLDERS = ['Documents', 'Library/Caches', 'Library/Preferences', 'tmp'];
 
@@ -95,6 +107,7 @@ export class TvosDriver implements Driver {
   private readonly app: TvosAppConfig;
   private readonly deps: TvosDriverDeps;
   private started: Started | undefined;
+  private starting: { readonly abort: AbortController; readonly done: Promise<void> } | undefined;
   private stopping: Promise<void> | undefined;
   /** The launch payload sits in the app's user defaults (a deep link launch). */
   private payloadInDefaults = false;
@@ -109,9 +122,29 @@ export class TvosDriver implements Driver {
     this.deps = { ...DEFAULT_DEPS, ...deps };
   }
 
-  async start(): Promise<void> {
-    if (this.started) return;
+  /**
+   * Prepares the simulator, then builds or finds WebDriverAgent, starts Appium and installs the
+   * app at once (the first to fail stops the others), and opens the session. Aborting
+   * `opts.signal`, or calling {@link stop}, stops whatever is still starting.
+   */
+  start(opts: DriverStartOptions = {}): Promise<void> {
+    if (this.started) return Promise.resolve();
+    if (this.starting) return this.starting.done;
     this.stopping = undefined;
+    const abort = new AbortController();
+    const signal = opts.signal ? AbortSignal.any([opts.signal, abort.signal]) : abort.signal;
+    const done = this.doStart(signal)
+      .catch((e: unknown) => {
+        throw signal.aborted ? abortError(signal) : e;
+      })
+      .finally(() => {
+        this.starting = undefined;
+      });
+    this.starting = { abort, done };
+    return done;
+  }
+
+  private async doStart(signal: AbortSignal): Promise<void> {
     const { options, ctx, deps } = this;
     const udid = ctx.device?.address ?? options.udid;
     if (!udid) {
@@ -123,25 +156,23 @@ export class TvosDriver implements Driver {
     const deviceSet = options.deviceSet ?? deviceSetFromLease(ctx.device);
     const simctl = new Simctl(deviceSet, deps.runner);
     const t0 = performance.now();
-    const simulator = await deps.prepareSimulator(udid, { deviceSet, runner: deps.runner });
+    const simulator = await deps.prepareSimulator(udid, { deviceSet, runner: deps.runner, signal });
     const journal = new DeviceJournal(`tvos:${simulator.udid}`, deps.stateDir);
     await mkdir(ctx.artifactsDir, { recursive: true });
 
     let appium: AppiumServer | undefined;
     let session: TvosSession | undefined;
     try {
-      // Build/locate WDA while Appium boots and the app installs; keep the server handle even
-      // if another step fails.
-      const serverStart = options.appium?.url ? undefined : this.startServer();
-      const [wda, server, prepared] = await Promise.allSettled([
-        this.wdaPath(),
-        serverStart,
-        this.prepareApp(simctl, simulator, journal),
+      // Build/locate WDA while Appium boots and the app installs; the first to fail stops the
+      // others. Keep the server handle even if another step fails.
+      const [wda, server, prepared] = await settleAllOrAbort(signal, [
+        (s) => this.wdaPath(s),
+        (s) => (options.appium?.url ? Promise.resolve(undefined) : this.startServer(s)),
+        (s) => this.prepareApp(simctl, simulator, journal, s),
       ]);
       if (server.status === 'fulfilled') appium = server.value;
-      if (server.status === 'rejected') throw server.reason;
-      if (wda.status === 'rejected') throw wda.reason;
-      if (prepared.status === 'rejected') throw prepared.reason;
+      const failed = firstFailure([server, wda, prepared]);
+      if (failed !== undefined || wda.status === 'rejected') throw failed;
       const wdaPath = wda.value;
       const serverUrl = options.appium?.url ?? appium?.url ?? '';
       const capabilities = buildCapabilities({
@@ -152,8 +183,10 @@ export class TvosDriver implements Driver {
         extra: options.capabilities,
       });
       const t1 = performance.now();
-      session = await this.openSession(serverUrl, capabilities, appium);
+      throwIfAborted(signal);
+      session = await this.openSession(serverUrl, capabilities, appium, signal);
       const logs = await this.startLogs(simctl, simulator);
+      throwIfAborted(signal);
       ctx.log(
         `tvOS ${simulator.name} (${simulator.osVersion}) ready in ${Math.round(performance.now() - t0)}ms (simulator, app and Appium ${Math.round(t1 - t0)}ms, session ${Math.round(performance.now() - t1)}ms)`,
       );
@@ -167,7 +200,7 @@ export class TvosDriver implements Driver {
         recorder: new ScreenRecorder(simctl, simulator.udid),
       };
     } catch (err) {
-      await session?.deleteSession().catch(() => {});
+      if (session) await withTimeout(session.deleteSession(), STOP_STEP_MS, null).catch(() => {});
       await appium?.stop().catch(() => {});
       throw err;
     }
@@ -181,6 +214,7 @@ export class TvosDriver implements Driver {
     simctl: Simctl,
     simulator: TvosSimulator,
     journal: DeviceJournal,
+    signal: AbortSignal,
   ): Promise<void> {
     const { bundleId, app } = this.app;
     for (const entry of Object.keys(await journal.pending())) {
@@ -188,8 +222,9 @@ export class TvosDriver implements Driver {
       const owner = entry.slice(LAUNCH_PAYLOAD_PREFIX.length);
       // Fails when the key is already gone (the app was reinstalled or cleared): fine.
       await simctl
-        .run(['spawn', simulator.udid, 'defaults', 'delete', owner, LAUNCH_PARAM], 30_000)
+        .run(['spawn', simulator.udid, 'defaults', 'delete', owner, LAUNCH_PARAM], 30_000, signal)
         .catch(() => null);
+      throwIfAborted(signal);
       await journal.clear(entry);
     }
     if (!app) return;
@@ -199,15 +234,31 @@ export class TvosDriver implements Driver {
       artifact: app,
       identity: () => simctl.appBundlePath(simulator.udid, bundleId),
       install: async () => {
-        await simctl.exec(['install', simulator.udid, app]);
+        await simctl.exec(['install', simulator.udid, app], undefined, signal);
       },
       log: (m) => this.ctx.log(`tvOS: ${m}`),
       ...(this.deps.stateDir ? { stateDir: this.deps.stateDir } : {}),
     });
   }
 
+  /**
+   * Stops a start in flight, then cleans up: discards an active recording (never finalized),
+   * stops the log stream, removes a launch payload, ends the session and stops Appium. Every
+   * step is bounded, so this takes seconds even on a simulator that stopped answering.
+   */
   stop(): Promise<void> {
-    this.stopping ??= this.doStop();
+    this.stopping ??= (async () => {
+      const starting = this.starting;
+      if (starting) {
+        starting.abort.abort();
+        await withTimeout(
+          starting.done.catch(() => {}),
+          ABORTED_START_MS,
+          undefined,
+        );
+      }
+      await this.doStop();
+    })();
     return this.stopping;
   }
 
@@ -438,8 +489,12 @@ export class TvosDriver implements Driver {
     );
   }
 
-  async stopRecording(): Promise<string> {
-    return this.require().recorder.stop();
+  async stopRecording(opts: { readonly signal?: AbortSignal } = {}): Promise<string> {
+    return this.require().recorder.stop(opts);
+  }
+
+  async discardRecording(): Promise<void> {
+    await this.started?.recorder.discard();
   }
 
   /**
@@ -620,24 +675,41 @@ export class TvosDriver implements Driver {
     this.started = undefined;
     this.urlSchemes = undefined;
     if (!started) return;
-    if (started.recorder.recording) await started.recorder.stop().catch(() => {});
-    started.logs?.stop();
+    const errors: string[] = [];
+    const attempt = async (what: string, fn: () => Promise<unknown>) => {
+      try {
+        if (
+          (await withTimeout(
+            fn().then(() => true),
+            STOP_STEP_MS,
+            false,
+          )) === false
+        ) {
+          errors.push(`${what} did not finish within ${STOP_STEP_MS}ms`);
+        }
+      } catch (e) {
+        errors.push(`${what}: ${errorMessage(e)}`);
+      }
+    };
+    // A video nobody asked to keep: never finalized.
+    await started.recorder.discard();
+    await started.logs?.stop();
     if (this.payloadInDefaults) {
       this.payloadInDefaults = false;
-      await started.simctl
-        .run([
-          'spawn',
-          started.simulator.udid,
-          'defaults',
-          'delete',
-          this.app.bundleId,
-          LAUNCH_PARAM,
-        ])
-        .catch(() => {});
-      await started.journal.clear(launchPayloadEntry(this.app.bundleId)).catch(() => {});
+      // Left in the journal when it does not finish: the next start removes it.
+      await attempt('removing the launch payload', async () => {
+        const res = await started.simctl.run(
+          ['spawn', started.simulator.udid, 'defaults', 'delete', this.app.bundleId, LAUNCH_PARAM],
+          STOP_STEP_MS,
+        );
+        if (res.exitCode === 0 || /does not exist/i.test(res.stderr)) {
+          await started.journal.clear(launchPayloadEntry(this.app.bundleId));
+        }
+      });
     }
-    await started.session.deleteSession().catch(() => {});
-    await started.appium?.stop().catch(() => {});
+    await attempt('ending the session', () => started.session.deleteSession());
+    if (started.appium) await attempt('stopping Appium', () => started.appium!.stop());
+    for (const e of errors) this.ctx.log(`tvOS: cleanup error: ${e}`);
   }
 
   private require(): Started {
@@ -670,21 +742,23 @@ export class TvosDriver implements Driver {
     }
   }
 
-  private async wdaPath(): Promise<string | undefined> {
+  private async wdaPath(signal: AbortSignal): Promise<string | undefined> {
     const wda = this.options.wda ?? {};
     if (wda.mode === 'xcodebuild') return undefined;
     if (wda.path) return wda.path;
     return this.deps.ensureWda({
       runner: this.deps.runner,
       log: this.ctx.log,
+      signal,
       ...(wda.cacheDir === undefined ? {} : { cacheDir: wda.cacheDir }),
       ...(wda.buildTimeoutMs === undefined ? {} : { buildTimeoutMs: wda.buildTimeoutMs }),
     });
   }
 
-  private startServer(): Promise<AppiumServer> {
+  private startServer(signal: AbortSignal): Promise<AppiumServer> {
     const a = this.options.appium ?? {};
     return this.deps.startAppium({
+      signal,
       logFile: join(this.ctx.artifactsDir, `appium-w${this.ctx.workerIndex}.log`),
       ...(a.home === undefined ? {} : { home: a.home }),
       ...(a.port === undefined ? {} : { port: a.port }),
@@ -697,14 +771,22 @@ export class TvosDriver implements Driver {
     serverUrl: string,
     capabilities: Record<string, unknown>,
     appium: AppiumServer | undefined,
+    signal: AbortSignal,
   ): Promise<TvosSession> {
+    // WebdriverIO takes no signal: an abort stops waiting, and stopping Appium ends the request.
+    const opening = this.deps.createSession({
+      serverUrl,
+      capabilities,
+      timeoutMs: this.options.sessionTimeoutMs ?? 300_000,
+    });
     try {
-      return await this.deps.createSession({
-        serverUrl,
-        capabilities,
-        timeoutMs: this.options.sessionTimeoutMs ?? 300_000,
-      });
+      return await abortable(opening, signal);
     } catch (cause) {
+      if (signal.aborted) {
+        // A session that opens after all is closed, so a shared server does not keep it.
+        void opening.then((late) => late.deleteSession()).catch(() => {});
+        throw cause;
+      }
       throw tvosError(
         TvosErrorCode.SESSION_FAILED,
         `Could not open an Appium XCUITest session on ${serverUrl}: ${errorMessage(cause)}`,

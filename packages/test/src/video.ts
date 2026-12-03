@@ -111,11 +111,19 @@ async function move(from: string, to: string): Promise<void> {
 
 /** A running test recording; {@link VideoRecording.finish} never throws. */
 export interface VideoRecording {
-  /** Stops the recording, then keeps it (attached as `video`) or deletes it, by the mode. */
+  /**
+   * Keeps the recording (attached as `video`) or discards it, by the mode. One that is not kept
+   * is discarded without being saved. Saving a stopped (`interrupted`) test's video is bounded
+   * by {@link INTERRUPTED_SAVE_MS}: past that it is discarded with a warning, so stopping a run
+   * stays fast.
+   */
   finish(testInfo: TestInfo): Promise<void>;
 }
 
-type Recorder = Pick<Driver, 'startRecording' | 'stopRecording'>;
+/** How long saving the video of a stopped test may take before it is discarded. */
+export const INTERRUPTED_SAVE_MS = 8_000;
+
+type Recorder = Pick<Driver, 'startRecording' | 'stopRecording' | 'discardRecording'>;
 
 /**
  * Starts the test's recording when the mode records this attempt. Video is a report artifact:
@@ -138,17 +146,27 @@ export async function startVideo(
     return;
   }
   const stop = driver.stopRecording.bind(driver);
+  const discard = driver.discardRecording?.bind(driver);
   return {
     async finish(info) {
+      const keep = shouldKeep(mode, info);
+      if (!keep && discard) {
+        await discard().catch((error: unknown) =>
+          warn(`video: the recording could not be discarded: ${message(error)}`),
+        );
+        return;
+      }
       let path: string;
       try {
-        path = await stop();
+        path = await stop(
+          info.status === 'interrupted' ? { signal: AbortSignal.timeout(INTERRUPTED_SAVE_MS) } : {},
+        );
       } catch (error) {
         warn(`video: the recording could not be stopped: ${message(error)}`);
         return;
       }
       try {
-        if (shouldKeep(mode, info)) await attachVideo(path, info);
+        if (keep) await attachVideo(path, info);
         else await rm(path, { force: true });
       } catch (error) {
         warn(`video: the recording at ${path} could not be kept: ${message(error)}`);

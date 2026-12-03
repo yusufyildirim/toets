@@ -6,6 +6,7 @@ import type { AppTargetConfig, Driver, DriverModule } from '../driver.js';
 import { ToetsError, packageDocsLink } from '../errors.js';
 import type { MockServerConfig, MockServerLike } from '../mock.js';
 import type { Platform } from '../platform.js';
+import { throwIfAborted } from '../process/abort.js';
 import { AppRuntime } from '../runtime/app.js';
 import type { IdleOptions, KeyOverrides, RemoteOptions, Timeouts } from '../runtime/options.js';
 import { selectDeviceProvider, type DeviceSelection } from './devices.js';
@@ -123,6 +124,25 @@ export interface TargetContext {
    * does not depend on `@toets/mock`; runners pass its `createMockServer`.
    */
   readonly createMockServer?: MockServerFactory;
+  /**
+   * Aborts the start: the device lease and the driver start stop waiting, what already started
+   * is stopped, and `start` rejects with the abort reason. Runners abort it when the run is
+   * stopped before the target is up.
+   */
+  readonly signal?: AbortSignal;
+}
+
+/** Default time limit of {@link RunningTarget.stop} (and of the cleanup of a failed start). */
+export const TARGET_STOP_TIMEOUT_MS = 20_000;
+
+/** Options of {@link RunningTarget.stop}. */
+export interface TargetStopOptions {
+  /**
+   * How long the whole teardown may take, default {@link TARGET_STOP_TIMEOUT_MS}. Steps still
+   * running then are left to finish on their own, and to the process reaper should the process
+   * exit: it stops their processes and releases their devices.
+   */
+  readonly timeoutMs?: number;
 }
 
 async function startSdkHost(
@@ -180,14 +200,16 @@ export class RunningTarget {
 
   /**
    * Starts everything a target needs, in order: device lease, driver session, mock server, SDK
-   * host, runtime. When a step fails, what already started is stopped before the error is
-   * rethrown.
+   * host, runtime. When a step fails or `ctx.signal` aborts, what already started is stopped
+   * (within {@link TARGET_STOP_TIMEOUT_MS}) before the error is rethrown.
    */
   static async start(config: TargetConfig, ctx: TargetContext): Promise<RunningTarget> {
     const disposers: (() => Promise<void>)[] = [];
     const options = config.options ?? {};
     const driverOptions = config.driverOptions ?? {};
+    const signal = ctx.signal;
     try {
+      throwIfAborted(signal);
       await mkdir(ctx.artifactsDir, { recursive: true });
       const module = await loadDriverModule(config.driver, ctx.configDir, config.platform);
 
@@ -198,11 +220,16 @@ export class RunningTarget {
         disposers.push(() => provider.dispose());
         lease = await provider.acquire(
           { ...config.device, platform: module.platform },
-          { workerIndex: ctx.workerIndex, parallelIndex: ctx.parallelIndex },
+          {
+            workerIndex: ctx.workerIndex,
+            parallelIndex: ctx.parallelIndex,
+            ...(signal ? { signal } : {}),
+          },
         );
         const held = lease;
         disposers.push(() => held.release());
         ctx.log(`leased ${module.platform} device ${lease.address}`);
+        throwIfAborted(signal);
       }
 
       const driver = await module.createDriver(driverOptions, {
@@ -215,7 +242,8 @@ export class RunningTarget {
         log: ctx.log,
       });
       disposers.push(() => driver.stop());
-      await driver.start();
+      await driver.start(signal ? { signal } : undefined);
+      throwIfAborted(signal);
 
       const mock = await startMockServer(options.mock, ctx.createMockServer);
       if (mock) disposers.push(() => mock.close());
@@ -235,27 +263,51 @@ export class RunningTarget {
       disposers.push(() => runtime.dispose());
       return new RunningTarget(runtime, module, lease, disposers);
     } catch (error) {
-      await RunningTarget.dispose(disposers, ctx.log);
+      await RunningTarget.dispose(disposers, ctx.log, TARGET_STOP_TIMEOUT_MS);
       throw error;
     }
   }
 
+  /**
+   * Runs the teardown steps in reverse start order within `timeoutMs`. A step still running
+   * when time is up is left behind; the steps after it still start (so a hung driver never
+   * keeps the device lease), but are not waited for.
+   */
   private static async dispose(
     disposers: readonly (() => Promise<void>)[],
     log: (message: string) => void,
+    timeoutMs: number,
   ): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    let late = false;
     for (const dispose of [...disposers].reverse()) {
-      try {
-        await dispose();
-      } catch (e) {
+      const step = (async () => dispose())().catch((e: unknown) => {
         log(`teardown step failed: ${String(e)}`);
+      });
+      if (late) continue;
+      let timer: NodeJS.Timeout | undefined;
+      const finished = await Promise.race([
+        step.then(() => true),
+        new Promise<false>((r) => {
+          timer = setTimeout(() => r(false), Math.max(0, deadline - Date.now()));
+        }),
+      ]);
+      clearTimeout(timer);
+      if (!finished) {
+        late = true;
+        log(
+          `teardown did not finish within ${timeoutMs}ms; the rest runs on, and the process reaper finishes it should this process exit`,
+        );
       }
     }
   }
 
-  /** Stops everything in reverse start order. Teardown errors are logged, never thrown. */
-  async stop(log: (message: string) => void): Promise<void> {
+  /**
+   * Stops everything in reverse start order, within `opts.timeoutMs`. Teardown errors are
+   * logged, never thrown.
+   */
+  async stop(log: (message: string) => void, opts: TargetStopOptions = {}): Promise<void> {
     const disposers = this.disposers.splice(0);
-    await RunningTarget.dispose(disposers, log);
+    await RunningTarget.dispose(disposers, log, opts.timeoutMs ?? TARGET_STOP_TIMEOUT_MS);
   }
 }

@@ -1,18 +1,11 @@
-import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import {
-  createWriteStream,
-  mkdirSync,
-  readlinkSync,
-  realpathSync,
-  symlinkSync,
-  unlinkSync,
-} from 'node:fs';
+import { mkdirSync, readlinkSync, realpathSync, symlinkSync, unlinkSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { abortError, sleep, spawnProcess, type SpawnedProcess } from '@toets/core';
 import { tail } from './command.js';
 import { DOCS, TvosErrorCode, tvosError } from './errors.js';
 
@@ -38,13 +31,16 @@ export interface StartAppiumOptions {
   readonly startTimeoutMs?: number;
   /** Appium server output goes here. */
   readonly logFile: string;
+  /** Stops waiting for the server and kills it when aborted. */
+  readonly signal?: AbortSignal;
 }
 
 const require = createRequire(import.meta.url);
 
 /**
  * Starts the Appium server pinned in this package's dependencies (with the pinned XCUITest
- * driver), as a child process listening on localhost only. Resolves once `/status` answers.
+ * driver), as a child process listening on localhost only, in its own process group (its
+ * `xcodebuild` and WebDriverAgent helpers stop with it). Resolves once `/status` answers.
  */
 export async function startAppiumServer(opts: StartAppiumOptions): Promise<AppiumServer> {
   const host = '127.0.0.1';
@@ -52,7 +48,6 @@ export async function startAppiumServer(opts: StartAppiumOptions): Promise<Appiu
   const home = opts.home ?? defaultAppiumHome();
   const main = require.resolve('appium/index.js');
   await mkdir(dirname(opts.logFile), { recursive: true });
-  const log = createWriteStream(opts.logFile, { flags: 'a' });
   const args = [
     main,
     'server',
@@ -68,30 +63,24 @@ export async function startAppiumServer(opts: StartAppiumOptions): Promise<Appiu
     '--log-timestamp',
     ...(opts.args ?? []),
   ];
-  const child = spawn(process.execPath, args, {
-    env: { ...process.env, APPIUM_HOME: home },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
   let recent = '';
   let listening = false;
-  const collect = (chunk: Buffer) => {
-    log.write(chunk);
-    recent = (recent + chunk.toString('utf8')).slice(-8000);
-    // Only our child's own line proves it owns the port (another server may answer /status).
-    if (!listening && /listener started on/i.test(recent)) listening = true;
-  };
-  child.stdout?.on('data', collect);
-  child.stderr?.on('data', collect);
-  const killOnExit = () => child.kill('SIGKILL');
-  process.once('exit', killOnExit);
+  const child = spawnProcess(process.execPath, args, {
+    env: { ...process.env, APPIUM_HOME: home },
+    logFile: opts.logFile,
+    onLine: (line) => {
+      recent = `${recent}${line}\n`.slice(-8000);
+      // Only our child's own line proves it owns the port (another server may answer /status).
+      if (!listening && /listener started on/i.test(line)) listening = true;
+    },
+  });
 
   const url = `http://${host}:${port}/`;
   try {
-    await waitUntilReady(url, child, () => listening, opts.startTimeoutMs ?? 60_000);
+    await waitUntilReady(url, child, () => listening, opts.startTimeoutMs ?? 60_000, opts.signal);
   } catch (cause) {
-    process.removeListener('exit', killOnExit);
-    child.kill('SIGKILL');
-    log.end();
+    await child.stop({ signal: 'SIGKILL' });
+    if (opts.signal?.aborted) throw abortError(opts.signal);
     throw tvosError(
       TvosErrorCode.APPIUM_START_FAILED,
       `Appium did not start on ${url}: ${cause instanceof Error ? cause.message : String(cause)}\n${tail(recent)}`,
@@ -103,17 +92,12 @@ export async function startAppiumServer(opts: StartAppiumOptions): Promise<Appiu
     );
   }
 
-  let stopped: Promise<void> | undefined;
   return {
     url,
     logFile: opts.logFile,
-    stop() {
-      stopped ??= (async () => {
-        process.removeListener('exit', killOnExit);
-        await terminate(child, 10_000);
-        await new Promise<void>((resolve) => log.end(resolve));
-      })();
-      return stopped;
+    /** `SIGTERM` to the server's process group, `SIGKILL` after 3 s. */
+    async stop() {
+      await child.stop({ graceMs: 3_000 });
     },
   };
 }
@@ -170,36 +154,32 @@ export async function freePort(): Promise<number> {
 
 async function waitUntilReady(
   url: string,
-  child: ChildProcess,
+  child: SpawnedProcess,
   listening: () => boolean,
   timeoutMs: number,
+  signal: AbortSignal | undefined,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   let exited: string | null = null;
-  child.once('exit', (code, signal) => (exited = `exited early (code ${code}, signal ${signal})`));
-  child.once('error', (err) => (exited = `failed to spawn: ${err.message}`));
+  void child.exited.then(
+    (code) => (exited = code === -1 ? 'failed to spawn' : `exited early (code ${code})`),
+  );
   while (Date.now() < deadline) {
     if (exited) throw new Error(exited);
     if (!listening()) {
-      await new Promise((r) => setTimeout(r, 100));
+      await sleep(100, signal);
       continue;
     }
     try {
-      const res = await fetch(new URL('status', url), { signal: AbortSignal.timeout(2000) });
+      const timeout = AbortSignal.timeout(2000);
+      const res = await fetch(new URL('status', url), {
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      });
       if (res.ok) return;
     } catch {
       // Not listening yet.
     }
-    await new Promise((r) => setTimeout(r, 250));
+    await sleep(250, signal);
   }
   throw new Error(`timed out after ${timeoutMs}ms`);
-}
-
-async function terminate(child: ChildProcess, graceMs: number): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
-  child.kill('SIGTERM');
-  const timer = setTimeout(() => child.kill('SIGKILL'), graceMs);
-  await exited;
-  clearTimeout(timer);
 }

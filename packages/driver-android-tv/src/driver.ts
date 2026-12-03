@@ -1,12 +1,19 @@
 import {
   DeviceJournal,
+  abortable,
+  abortError,
   evaluateChain,
+  firstFailure,
+  settleAllOrAbort,
+  throwIfAborted,
+  withTimeout,
   focusedIn,
   installAppIfChanged,
   leaseEnvironment,
   type Capability,
   type Driver,
   type DriverCreateContext,
+  type DriverStartOptions,
   type DriverDeepLinks,
   type DriverLaunchOptions,
   type DriverTextInput,
@@ -88,6 +95,11 @@ export const DEFAULT_UIA2_SETTINGS: Readonly<Record<string, unknown>> = {
 
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
+/** Time limit of each step of `stop()` that talks to the device or the Appium server. */
+const STOP_STEP_MS = 5_000;
+/** How long `stop()` waits for an aborted start to clean up after itself. */
+const ABORTED_START_MS = 5_000;
+
 /** Journal entries: device changes a stopped worker may leave behind (see `DeviceJournal`). */
 const NETWORK_OFF = 'network-off';
 const SCREENRECORD = 'screenrecord';
@@ -115,6 +127,9 @@ export class AndroidTvDriver implements Driver {
   private server: AppiumServer | undefined;
   private session: AppiumSession | undefined;
   private started: Promise<void> | undefined;
+  /** Aborts the start in flight (`stop()` during `start()`). */
+  private starting: AbortController | undefined;
+  private stopping: Promise<void> | undefined;
 
   constructor(
     private readonly options: AndroidTvDriverOptions,
@@ -160,34 +175,57 @@ export class AndroidTvDriver implements Driver {
     return this.adb.serial;
   }
 
-  start(): Promise<void> {
-    this.started ??= this.doStart().catch(async (e: unknown) => {
-      this.started = undefined;
-      await this.stop();
-      throw e;
-    });
+  /**
+   * Prepares the device and starts Appium at once, then opens the session. Aborting
+   * `opts.signal`, or calling {@link stop}, stops whatever is still starting; a failed start
+   * cleans up after itself.
+   */
+  start(opts: DriverStartOptions = {}): Promise<void> {
+    this.started ??= (async () => {
+      const abort = new AbortController();
+      this.starting = abort;
+      const signal = opts.signal ? AbortSignal.any([opts.signal, abort.signal]) : abort.signal;
+      try {
+        await this.doStart(signal);
+      } catch (e) {
+        this.started = undefined;
+        await this.cleanup();
+        throw signal.aborted ? abortError(signal) : e;
+      } finally {
+        this.starting = undefined;
+      }
+    })();
     return this.started;
   }
 
-  private async doStart(): Promise<void> {
+  private async doStart(signal: AbortSignal): Promise<void> {
     const t0 = performance.now();
-    // Appium boots (seconds) while the device is prepared; the session needs both.
-    const [prepared, server] = await Promise.allSettled([this.prepareDevice(), this.startServer()]);
+    // Appium boots (seconds) while the device is prepared; the session needs both. The first
+    // to fail stops the other.
+    const [prepared, server] = await settleAllOrAbort(signal, [
+      (s) => this.prepareDevice(s),
+      (s) => this.startServer(s),
+    ]);
     if (server.status === 'fulfilled') this.server = server.value;
-    if (prepared.status === 'rejected') throw prepared.reason;
-    if (server.status === 'rejected') throw server.reason;
+    const failed = firstFailure([prepared, server]);
+    if (failed !== undefined || server.status === 'rejected') throw failed;
     const appium = this.options.appium ?? {};
     const t1 = performance.now();
     const capabilities = {
       ...(await this.sessionCapabilities()),
       ...appium.capabilities,
     };
+    throwIfAborted(signal);
+    // WebdriverIO takes no signal: an abort stops waiting, and stopping Appium ends the request.
+    const opening = (this.deps.createSession ?? createWebdriverSession)(server.value, capabilities);
     try {
-      this.session = await (this.deps.createSession ?? createWebdriverSession)(
-        server.value,
-        capabilities,
-      );
+      this.session = await abortable(opening, signal);
     } catch (e) {
+      if (signal.aborted) {
+        // A session that opens after all is closed, so a shared server does not keep it.
+        void opening.then((late) => late.deleteSession()).catch(() => {});
+        throw e;
+      }
       throw androidError(
         'ANDROID_SESSION_FAILED',
         `Could not open a UiAutomator2 session on ${this.serial}: ${(e as Error).message}`,
@@ -210,14 +248,15 @@ export class AndroidTvDriver implements Driver {
    * Waits for boot, undoes what an interrupted worker left on the device, installs the app when
    * it changed, and starts logcat.
    */
-  private async prepareDevice(): Promise<void> {
-    await this.adb.waitForBoot(this.options.bootTimeoutMs ?? 180_000);
+  private async prepareDevice(signal: AbortSignal): Promise<void> {
+    await this.adb.waitForBoot(this.options.bootTimeoutMs ?? 180_000, 1000, signal);
     const isTv = (
       await this.adb.shell(['pm', 'has-feature', 'android.software.leanback']).catch(() => '')
     ).includes('true');
     if (!isTv)
       this.note('warn', `${this.serial} is not an Android TV device (no leanback feature).`);
     await this.undoLeftovers();
+    throwIfAborted(signal);
 
     const apk = this.app.apk;
     if (apk) {
@@ -226,7 +265,7 @@ export class AndroidTvDriver implements Driver {
         appId: this.app.package,
         artifact: apk,
         identity: () => this.adb.installIdentity(this.app.package),
-        install: () => this.adb.install(apk),
+        install: () => this.adb.install(apk, signal),
         log: (m) => this.ctx.log(`android-tv: ${m}`),
         ...(this.deps.stateDir ? { stateDir: this.deps.stateDir } : {}),
       });
@@ -241,7 +280,9 @@ export class AndroidTvDriver implements Driver {
         },
       );
     }
+    throwIfAborted(signal);
     this.launchTarget = await this.resolveLaunchTarget();
+    throwIfAborted(signal);
     if (this.logcat) {
       this.logcat.setAppUid(await this.adb.appUid(this.app.package));
       this.logcat.start();
@@ -287,7 +328,7 @@ export class AndroidTvDriver implements Driver {
     else await this.journal.clear(REVERSE);
   }
 
-  private startServer(): Promise<AppiumServer> {
+  private startServer(signal: AbortSignal): Promise<AppiumServer> {
     const appium = this.options.appium ?? {};
     if (appium.url) return Promise.resolve(externalAppiumServer(appium.url));
     return (this.deps.startServer ?? startAppiumServer)({
@@ -298,6 +339,7 @@ export class AndroidTvDriver implements Driver {
       },
       logFile: join(this.ctx.artifactsDir, `appium-${this.ctx.workerIndex}.log`),
       log: this.ctx.log,
+      signal,
       ...(appium.port ? { port: appium.port } : {}),
     });
   }
@@ -341,11 +383,39 @@ export class AndroidTvDriver implements Driver {
     return resolved;
   }
 
-  async stop(): Promise<void> {
+  /**
+   * Stops a start in flight, then cleans up: discards an active recording (no pull), ends the
+   * session, stops Appium and logcat, removes port reverses. Every step is bounded, so this
+   * takes seconds even on a device that stopped answering.
+   */
+  stop(): Promise<void> {
+    this.stopping ??= (async () => {
+      if (this.starting) {
+        this.starting.abort();
+        const start = (this.started ?? Promise.resolve()).catch(() => {});
+        await withTimeout(start, ABORTED_START_MS, undefined);
+      }
+      this.started = undefined;
+      await this.cleanup();
+    })().finally(() => {
+      this.stopping = undefined;
+    });
+    return this.stopping;
+  }
+
+  private async cleanup(): Promise<void> {
     const errors: unknown[] = [];
-    const attempt = async (fn: () => Promise<unknown>) => {
+    const attempt = async (what: string, fn: () => Promise<unknown>) => {
       try {
-        await fn();
+        if (
+          (await withTimeout(
+            fn().then(() => true),
+            STOP_STEP_MS,
+            false,
+          )) === false
+        ) {
+          errors.push(new Error(`${what} did not finish within ${STOP_STEP_MS}ms`));
+        }
       } catch (e) {
         errors.push(e);
       }
@@ -354,14 +424,16 @@ export class AndroidTvDriver implements Driver {
     const server = this.server;
     this.session = undefined;
     this.server = undefined;
-    this.started = undefined;
-    if (this.recorder.recording) await attempt(() => this.stopRecording());
-    if (session) await attempt(() => session.deleteSession());
-    if (server) await attempt(() => server.stop());
-    if (this.logcat) await attempt(() => this.logcat!.stop());
+    // A video nobody asked to keep: never finalized or pulled.
+    if (this.recorder.recording)
+      await attempt('discarding the recording', () => this.discardRecording());
+    if (session) await attempt('deleting the session', () => session.deleteSession());
+    if (server) await attempt('stopping Appium', () => server.stop());
+    if (this.logcat) await attempt('stopping logcat', () => this.logcat!.stop());
     const reversed = [...this.reversedPorts];
     this.reversedPorts.clear();
-    if (reversed.length) await attempt(() => this.removeReverses(reversed));
+    if (reversed.length)
+      await attempt('removing port reverses', () => this.removeReverses(reversed));
     for (const e of errors) this.ctx.log(`android-tv: cleanup error: ${(e as Error).message}`);
   }
 
@@ -508,9 +580,18 @@ export class AndroidTvDriver implements Driver {
     await this.recorder.start();
   }
 
-  async stopRecording(): Promise<string> {
+  async stopRecording(opts: { readonly signal?: AbortSignal } = {}): Promise<string> {
     try {
-      return await this.recorder.stop();
+      return await this.recorder.stop(opts);
+    } finally {
+      await this.journal.clear(SCREENRECORD);
+    }
+  }
+
+  /** Stops recording and deletes it on the device, without finalizing or pulling it. */
+  async discardRecording(): Promise<void> {
+    try {
+      await this.recorder.discard();
     } finally {
       await this.journal.clear(SCREENRECORD);
     }

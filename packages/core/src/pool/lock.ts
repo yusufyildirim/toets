@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { link, mkdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { ToetsError, packageDocsLink } from '../errors.js';
+import { sleep, throwIfAborted } from '../process/abort.js';
 import { isProcessAlive } from './state.js';
 
 /**
@@ -68,16 +69,18 @@ export async function tryLock(
  * minutes). Playwright workers are separate processes, so one-time device setup (creating an
  * AVD, its clean snapshot, a simulator) is serialized on disk. A hold older than `staleMs`
  * (default 20 minutes) is taken over. Throws `DEVICE_LOCK_TIMEOUT` when the wait times out.
+ * `signal` aborts the wait (with the abort reason); `fn` gets it too.
  */
 export async function withFileLock<T>(
   path: string,
-  fn: () => Promise<T>,
-  opts: { timeoutMs?: number; staleMs?: number; pollMs?: number } = {},
+  fn: (signal: AbortSignal | undefined) => Promise<T>,
+  opts: { timeoutMs?: number; staleMs?: number; pollMs?: number; signal?: AbortSignal } = {},
 ): Promise<T> {
   const timeoutMs = opts.timeoutMs ?? 15 * 60_000;
   const staleMs = opts.staleMs ?? 20 * 60_000;
   const deadline = Date.now() + timeoutMs;
   let lock: FileLock | undefined;
+  throwIfAborted(opts.signal);
   while (!(lock = await tryLock(path, { staleMs }))) {
     if (Date.now() > deadline) {
       const owner = await readOwner(path);
@@ -90,10 +93,11 @@ export async function withFileLock<T>(
         },
       );
     }
-    await new Promise((r) => setTimeout(r, opts.pollMs ?? 500));
+    await sleep(opts.pollMs ?? 500, opts.signal);
   }
   try {
-    return await fn();
+    throwIfAborted(opts.signal);
+    return await fn(opts.signal);
   } finally {
     await lock.release();
   }

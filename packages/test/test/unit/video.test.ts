@@ -195,6 +195,46 @@ describe('startVideo', () => {
     expect(existsSync(path)).toBe(false);
   });
 
+  it('discards a recording that is not kept without saving it', async () => {
+    const d = driver();
+    let discarded = 0;
+    const discarding = {
+      ...d,
+      discardRecording: async () => {
+        discarded++;
+      },
+    };
+    const passed = testInfo();
+    await (await startVideo(discarding, 'retain-on-failure', passed, () => {}))?.finish(passed);
+    expect(discarded).toBe(1);
+    expect(d.calls).not.toContain('stop');
+    expect(passed.attachments).toEqual([]);
+  });
+
+  it('bounds saving the video of a stopped test, and warns when it is discarded', async () => {
+    const warnings: string[] = [];
+    let signal: AbortSignal | undefined;
+    const slow = {
+      startRecording: async () => {},
+      stopRecording: async (opts?: { signal?: AbortSignal }) => {
+        signal = opts?.signal;
+        throw new Error('The recording was discarded: it took too long');
+      },
+    };
+    const stopped = testInfo({ status: 'interrupted' });
+    await (
+      await startVideo(slow, 'retain-on-failure', stopped, (m) => warnings.push(m))
+    )?.finish(stopped);
+    expect(signal).toBeInstanceOf(AbortSignal);
+    expect(warnings).toEqual([
+      'video: the recording could not be stopped: The recording was discarded: it took too long',
+    ]);
+    // A finished test saves without a time limit of its own.
+    const failed = testInfo({ status: 'failed' });
+    await (await startVideo(slow, 'retain-on-failure', failed, () => {}))?.finish(failed);
+    expect(signal).toBeUndefined();
+  });
+
   it('never throws: a failing start, stop or move is a warning', async () => {
     const warnings: string[] = [];
     const warn = (m: string) => warnings.push(m);

@@ -1,6 +1,7 @@
 import {
   DevicePool,
   leaseEnvironment,
+  throwIfAborted,
   withFileLock,
   type DeviceLease,
   type DeviceProvider,
@@ -117,19 +118,32 @@ export function createManagedDeviceProvider(
   };
 
   /** The simulator named `name`, created when missing (once, across processes). */
-  const findOrCreate = async (name: string, type: SimDeviceType, runtime: SimRuntime) => {
+  const findOrCreate = async (
+    name: string,
+    type: SimDeviceType,
+    runtime: SimRuntime,
+    signal: AbortSignal | undefined,
+  ) => {
     const find = (devices: readonly SimDevice[]) =>
       devices.find((d) => d.name === name && d.runtimeId === runtime.identifier && d.isAvailable);
-    return withFileLock(join(pool.stateDir, 'locks', 'tvos-create'), async () => {
-      const existing = find(await simctl.listDevices());
-      if (existing) return existing;
-      const udid = await simctl.create(name, type.identifier, runtime.identifier);
-      return { udid, name, state: 'Shutdown', isAvailable: true, runtimeId: runtime.identifier };
-    });
+    return withFileLock(
+      join(pool.stateDir, 'locks', 'tvos-create'),
+      async () => {
+        const existing = find(await simctl.listDevices());
+        if (existing) return existing;
+        const udid = await simctl.create(name, type.identifier, runtime.identifier);
+        return { udid, name, state: 'Shutdown', isAvailable: true, runtimeId: runtime.identifier };
+      },
+      signal ? { signal } : {},
+    );
   };
 
   return {
-    async acquire(spec: DeviceSpec, { parallelIndex }): Promise<DeviceLease> {
+    /**
+     * Aborting `signal` stops the boot: the simulator is shut down again, so none is left half
+     * booted.
+     */
+    async acquire(spec: DeviceSpec, { parallelIndex, signal }): Promise<DeviceLease> {
       const [types, runtimes] = await Promise.all([
         simctl.listDeviceTypes(),
         simctl.listRuntimes(),
@@ -172,7 +186,8 @@ export function createManagedDeviceProvider(
         const sim =
           listed.find(
             (d) => d.name === name && d.runtimeId === runtime.identifier && d.isAvailable,
-          ) ?? (await findOrCreate(name, type, runtime));
+          ) ?? (await findOrCreate(name, type, runtime, signal));
+        throwIfAborted(signal);
         const key = `tvos:${sim.udid}`;
         if (!(await pool.lock(key))) continue;
         // Decide on what is true now that the slot is ours, not on what was listed before.
@@ -192,7 +207,7 @@ export function createManagedDeviceProvider(
           held.set(key, { udid: sim.udid, owned: false });
           return lease(key, sim.udid, name, false);
         }
-        if (record && state === 'Booted' && pool.keepsDevices) {
+        if (record && record.ready !== false && state === 'Booted' && pool.keepsDevices) {
           await pool.retag(record);
           held.set(key, { udid: sim.udid, owned: true });
           return lease(key, sim.udid, name, true);
@@ -211,7 +226,8 @@ export function createManagedDeviceProvider(
             },
             meta: { name },
           });
-          await boot(simctl, sim.udid, bootTimeoutMs);
+          await boot(simctl, sim.udid, bootTimeoutMs, signal);
+          await pool.markReady(key);
         } catch (err) {
           // Never leave a half-booted simulator behind, unregistered.
           await stopOwned(key, sim.udid);
@@ -245,6 +261,8 @@ export async function prepareSimulator(
     readonly deviceSet?: string | undefined;
     readonly bootTimeoutMs?: number;
     readonly runner?: CommandRunner;
+    /** Stops waiting for the boot when aborted. */
+    readonly signal?: AbortSignal;
   } = {},
 ): Promise<TvosSimulator> {
   const simctl = new Simctl(opts.deviceSet, opts.runner ?? defaultRunner);
@@ -268,7 +286,7 @@ export async function prepareSimulator(
       { hint: 'Lease or create an Apple TV simulator.', docs: DOCS.simulators },
     );
   }
-  if (device.state !== 'Booted') await boot(simctl, device.udid, opts.bootTimeoutMs);
+  if (device.state !== 'Booted') await boot(simctl, device.udid, opts.bootTimeoutMs, opts.signal);
   return {
     udid: device.udid,
     name: device.name,
@@ -289,10 +307,16 @@ export function deviceSetFromLease(lease: DeviceLease | undefined): string | und
   return leaseEnvironment(lease).SIMLOCK_IOS_DEVICE_SET || undefined;
 }
 
-async function boot(simctl: Simctl, udid: string, timeoutMs = DEFAULT_BOOT_TIMEOUT_MS) {
+async function boot(
+  simctl: Simctl,
+  udid: string,
+  timeoutMs = DEFAULT_BOOT_TIMEOUT_MS,
+  signal?: AbortSignal,
+) {
   try {
-    await simctl.bootAndWait(udid, timeoutMs);
+    await simctl.bootAndWait(udid, timeoutMs, signal);
   } catch (cause) {
+    throwIfAborted(signal);
     throw tvosError(TvosErrorCode.BOOT_FAILED, `Simulator ${udid} did not boot.`, {
       hint: `Booting can take minutes on a cold machine; raise \`bootTimeoutMs\` (now ${timeoutMs}ms) or check free memory.`,
       docs: DOCS.simulators,

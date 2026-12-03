@@ -1,32 +1,55 @@
-import type { ChildProcess } from 'node:child_process';
-import { EventEmitter } from 'node:events';
-import { PassThrough } from 'node:stream';
-import type { CommandResult, CommandRunner, RunOptions } from '../src/command.js';
+import type {
+  CommandResult,
+  CommandRunner,
+  RunOptions,
+  SpawnedProcess,
+  SpawnOptions,
+} from '../src/command.js';
 
-/** A child process the test controls: write to `stdout`/`stderr`, observe `kill`. */
-export class FakeChild extends EventEmitter {
-  readonly stdout = new PassThrough();
-  readonly stderr = new PassThrough();
-  exitCode: number | null = null;
-  signalCode: NodeJS.Signals | null = null;
+/** One output stream of a {@link FakeChild}: written text reaches `onLine` line by line. */
+class FakeStream {
+  private rest = '';
+  constructor(private readonly onLine: (line: string) => void) {}
+  write(text: string): void {
+    const lines = (this.rest + text).split('\n');
+    this.rest = lines.pop() ?? '';
+    for (const line of lines) this.onLine(line);
+  }
+}
+
+/** A process the test controls: write to `stdout`/`stderr`, observe signals, `exit()` it. */
+export class FakeChild implements SpawnedProcess {
+  /** Far above any real pid, so code that signals it can never hit a real process. */
+  readonly pid = 2_147_483_001;
   readonly signals: string[] = [];
+  readonly exited: Promise<number | null>;
+  readonly stdout: FakeStream;
+  readonly stderr: FakeStream;
+  private done = false;
+  private resolveExit!: (code: number | null) => void;
 
-  kill(signal: NodeJS.Signals = 'SIGTERM'): boolean {
+  constructor(opts: SpawnOptions = {}) {
+    this.exited = new Promise((r) => (this.resolveExit = r));
+    this.stdout = new FakeStream((line) => opts.onLine?.(line, 'stdout'));
+    this.stderr = new FakeStream((line) => opts.onLine?.(line, 'stderr'));
+  }
+
+  kill(signal: NodeJS.Signals = 'SIGTERM'): void {
+    if (this.done) return;
     this.signals.push(signal);
-    if (this.exitCode === null && this.signalCode === null) {
-      queueMicrotask(() => this.exit(null, signal));
-    }
+    queueMicrotask(() => this.exit(null));
+  }
+
+  async stop(opts: { signal?: NodeJS.Signals } = {}): Promise<boolean> {
+    this.kill(opts.signal ?? 'SIGTERM');
+    await this.exited;
     return true;
   }
 
-  exit(code: number | null, signal: NodeJS.Signals | null = null): void {
-    this.exitCode = code;
-    this.signalCode = signal;
-    this.emit('exit', code, signal);
-  }
-
-  asChild(): ChildProcess {
-    return this as unknown as ChildProcess;
+  exit(code: number | null): void {
+    if (this.done) return;
+    this.done = true;
+    this.resolveExit(code);
   }
 }
 
@@ -70,10 +93,10 @@ export class FakeRunner implements CommandRunner {
     return { stdout: '', stderr: '', exitCode: 0 };
   }
 
-  spawn(command: string, args: readonly string[]): ChildProcess {
-    const child = new FakeChild();
+  spawn(command: string, args: readonly string[], opts?: SpawnOptions): SpawnedProcess {
+    const child = new FakeChild(opts);
     this.spawned.push({ args: [command, ...args], child });
-    return child.asChild();
+    return child;
   }
 
   /** Command lines run so far, e.g. `xcrun simctl create ...`. */

@@ -7,7 +7,7 @@ import {
   type SpawnOptions,
   type SpawnedProcess,
 } from './command.js';
-import { ToetsError, packageDocsLink } from '@toets/core';
+import { ToetsError, packageDocsLink, sleep, throwIfAborted } from '@toets/core';
 import { DOCS, androidError } from './errors.js';
 
 /** An activity to start, with the intent action/category the launcher would use. */
@@ -17,8 +17,6 @@ export interface LaunchTarget {
   readonly action?: string;
   readonly category?: string;
 }
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * `adb` bound to one device serial. Thin and explicit: one method per device operation the
@@ -71,24 +69,29 @@ export class Adb {
     return Number(await this.getProp('ro.build.version.sdk'));
   }
 
-  /** Waits until the device is online, Android finished booting, and system_server is live. */
+  /**
+   * Waits until the device is online, Android finished booting, and system_server is live.
+   * Rejects with the abort reason as soon as `signal` aborts.
+   */
   async waitForBoot(timeoutMs: number, pollMs = 1000, signal?: AbortSignal): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     let last = 'offline';
-    while (Date.now() < deadline && !signal?.aborted) {
-      const state = await this.run(['get-state'], { timeoutMs: 10_000 }).catch(() => null);
+    const probe = (args: readonly string[]) =>
+      this.run(args, { timeoutMs: 10_000, ...(signal ? { signal } : {}) }).catch(() => {
+        throwIfAborted(signal);
+        return null;
+      });
+    while (Date.now() < deadline) {
+      throwIfAborted(signal);
+      const state = await probe(['get-state']);
       if (state?.exitCode === 0 && state.stdout.trim() === 'device') {
         last = 'booting';
-        const booted = await this.run(['shell', 'getprop sys.boot_completed'], {
-          timeoutMs: 10_000,
-        }).catch(() => null);
+        const booted = await probe(['shell', 'getprop sys.boot_completed']);
         if (booted?.exitCode === 0 && booted.stdout.trim() === '1') {
           last = 'waiting for system_server';
           // sys.boot_completed stays 1 even if system_server crashes and restarts; confirm the
           // activity manager service is actually registered before declaring the device ready.
-          const activity = await this.run(['shell', 'service check activity'], {
-            timeoutMs: 10_000,
-          }).catch(() => null);
+          const activity = await probe(['shell', 'service check activity']);
           if (
             activity?.exitCode === 0 &&
             activity.stdout.includes('found') &&
@@ -98,7 +101,7 @@ export class Adb {
           }
         }
       }
-      await sleep(pollMs);
+      await sleep(pollMs, signal);
     }
     throw androidError(
       'ANDROID_DEVICE_NOT_READY',
@@ -110,8 +113,11 @@ export class Adb {
     );
   }
 
-  async install(apkPath: string): Promise<void> {
-    const out = await this.exec(['install', '-r', '-t', '-g', apkPath], { timeoutMs: 300_000 });
+  async install(apkPath: string, signal?: AbortSignal): Promise<void> {
+    const out = await this.exec(['install', '-r', '-t', '-g', apkPath], {
+      timeoutMs: 300_000,
+      ...(signal ? { signal } : {}),
+    });
     if (!/Success/.test(out)) {
       throw androidError('ANDROID_COMMAND_FAILED', `Installing ${apkPath} failed: ${out.trim()}`, {
         hint: 'Check that the APK is built for this device ABI and API level.',

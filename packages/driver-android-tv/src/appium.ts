@@ -1,3 +1,4 @@
+import { abortError, sleep, throwIfAborted } from '@toets/core';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readlinkSync, realpathSync, symlinkSync, unlinkSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -13,7 +14,7 @@ const require = createRequire(import.meta.url);
 export interface AppiumServer {
   readonly hostname: string;
   readonly port: number;
-  /** Stops the server if the driver started it. Safe to call twice. */
+  /** Stops the server (with its process group) if the driver started it, in 5 s at most. Safe to call twice. */
   stop(): Promise<void>;
 }
 
@@ -27,6 +28,8 @@ export interface StartAppiumOptions {
   readonly logFile?: string;
   readonly startTimeoutMs?: number;
   readonly log?: (message: string) => void;
+  /** Stops the server and rejects with the abort reason when aborted during startup. */
+  readonly signal?: AbortSignal;
 }
 
 /**
@@ -36,6 +39,7 @@ export interface StartAppiumOptions {
  */
 export async function startAppiumServer(opts: StartAppiumOptions): Promise<AppiumServer> {
   const hostname = '127.0.0.1';
+  throwIfAborted(opts.signal);
   const port = opts.port ?? (await freePort());
   const appiumMain = join(dirname(require.resolve('appium/package.json')), 'index.js');
   const env = { ...opts.env, APPIUM_HOME: ensureAppiumHome() };
@@ -62,9 +66,15 @@ export async function startAppiumServer(opts: StartAppiumOptions): Promise<Appiu
     },
   );
   try {
-    await waitForReady(`http://${hostname}:${port}/status`, proc, opts.startTimeoutMs ?? 60_000);
+    await waitForReady(
+      `http://${hostname}:${port}/status`,
+      proc,
+      opts.startTimeoutMs ?? 60_000,
+      opts.signal,
+    );
   } catch (e) {
-    proc.kill('SIGKILL');
+    await proc.stop({ signal: 'SIGKILL' });
+    if (opts.signal?.aborted) throw abortError(opts.signal);
     throw androidError('ANDROID_APPIUM_START_FAILED', `Appium did not start on port ${port}.`, {
       hint: `Last server output:\n${lines.slice(-15).join('\n') || '(none)'}`,
       docs: DOCS.setup,
@@ -76,7 +86,7 @@ export async function startAppiumServer(opts: StartAppiumOptions): Promise<Appiu
   return {
     hostname,
     port,
-    stop: () => (stopping ??= stopProcess(proc)),
+    stop: () => (stopping ??= proc.stop({ graceMs: 3_000 }).then(() => {})),
   };
 }
 
@@ -139,14 +149,23 @@ export function freePort(): Promise<number> {
   });
 }
 
-async function waitForReady(url: string, proc: SpawnedProcess, timeoutMs: number): Promise<void> {
+async function waitForReady(
+  url: string,
+  proc: SpawnedProcess,
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   let exited = false;
   void proc.exited.then(() => (exited = true));
   while (Date.now() < deadline) {
+    throwIfAborted(signal);
     if (exited) throw new Error('Appium exited during startup.');
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(2000) });
+      const timeout = AbortSignal.timeout(2000);
+      const res = await fetch(url, {
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      });
       if (res.ok) {
         const body = (await res.json()) as { value?: { ready?: boolean } };
         if (body.value?.ready !== false) return;
@@ -154,19 +173,7 @@ async function waitForReady(url: string, proc: SpawnedProcess, timeoutMs: number
     } catch {
       // not listening yet
     }
-    await new Promise((r) => setTimeout(r, 250));
+    await sleep(250, signal);
   }
   throw new Error(`Timed out after ${timeoutMs}ms.`);
-}
-
-async function stopProcess(proc: SpawnedProcess): Promise<void> {
-  proc.kill('SIGTERM');
-  const killed = await Promise.race([
-    proc.exited.then(() => true),
-    new Promise<false>((r) => setTimeout(() => r(false), 10_000)),
-  ]);
-  if (!killed) {
-    proc.kill('SIGKILL');
-    await proc.exited;
-  }
 }

@@ -105,12 +105,12 @@ export class LogcatCollector {
     return out;
   }
 
+  /** Stops streaming, in about a second at most. */
   async stop(): Promise<void> {
     const proc = this.proc;
     this.proc = undefined;
     if (!proc) return;
-    proc.kill('SIGTERM');
-    await proc.exited;
+    await proc.stop({ graceMs: 1_000 });
   }
 
   /** Visible for tests. */

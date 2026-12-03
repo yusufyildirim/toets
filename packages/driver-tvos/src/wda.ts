@@ -1,8 +1,9 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { cp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { withFileLock } from '@toets/core';
 import { defaultRunner, tail, type CommandRunner } from './command.js';
 import { DOCS, TvosErrorCode, tvosError } from './errors.js';
 
@@ -15,6 +16,8 @@ export interface PrebuiltWdaOptions {
   readonly log?: (message: string) => void;
   /** WebDriverAgent sources. Default: the copy bundled with the pinned XCUITest driver. */
   readonly projectDir?: string;
+  /** Stops waiting for another worker's build, or kills this one's `xcodebuild`, when aborted. */
+  readonly signal?: AbortSignal;
 }
 
 const PRODUCT = join(
@@ -51,7 +54,8 @@ export function bundledWda(): { readonly dir: string; readonly version: string }
  * Xcode build, and returns the runner `.app`. Sessions install this bundle instead of running
  * `xcodebuild test` per session: faster, and it works for simulators in custom device sets,
  * which `xcodebuild -destination id=` cannot see. Parallel workers share one build through a
- * lock directory.
+ * file lock (taken over when its owner died). A build cut short by an abort leaves no
+ * completion marker, so the next run builds again.
  */
 export async function ensurePrebuiltWda(opts: PrebuiltWdaOptions = {}): Promise<string> {
   const runner = opts.runner ?? defaultRunner;
@@ -61,16 +65,19 @@ export async function ensurePrebuiltWda(opts: PrebuiltWdaOptions = {}): Promise<
   const xcode = await xcodeBuildVersion(runner);
   const dir = join(opts.cacheDir ?? defaultWdaCacheDir(), `wda-${wda.version}-xcode-${xcode}`);
   const app = join(dir, PRODUCT);
-  const lock = `${dir}.lock`;
   const done = () => existsSync(join(dir, MARKER)) && existsSync(app);
-
+  if (done()) return app;
   await mkdir(dirname(dir), { recursive: true });
-  for (;;) {
-    if (done()) return app;
-    if (await tryLock(lock, buildTimeoutMs)) break;
-    await new Promise((r) => setTimeout(r, POLL_MS));
-  }
-  try {
+  const { signal } = opts;
+  return withFileLock(`${dir}.lock`, () => build(), {
+    // Another worker's build: wait as long as a build may take, plus copying and signing.
+    timeoutMs: buildTimeoutMs + 120_000,
+    staleMs: buildTimeoutMs + 120_000,
+    pollMs: POLL_MS,
+    ...(signal ? { signal } : {}),
+  });
+
+  async function build(): Promise<string> {
     if (done()) return app;
     log(`Building WebDriverAgent ${wda.version} for tvOS Simulator (one time, cached in ${dir})`);
     await rm(dir, { recursive: true, force: true });
@@ -91,7 +98,7 @@ export async function ensurePrebuiltWda(opts: PrebuiltWdaOptions = {}): Promise<
         'COMPILER_INDEX_STORE_ENABLE=NO',
         'GCC_TREAT_WARNINGS_AS_ERRORS=0',
       ],
-      { timeoutMs: buildTimeoutMs },
+      { timeoutMs: buildTimeoutMs, ...(signal ? { signal } : {}) },
     );
     await writeFile(join(dir, 'build.log'), `${res.stdout}\n${res.stderr}`);
     if (res.exitCode !== 0 || !existsSync(app)) {
@@ -107,8 +114,6 @@ export async function ensurePrebuiltWda(opts: PrebuiltWdaOptions = {}): Promise<
     await embedXctestFrameworks(app, runner);
     await writeFile(join(dir, MARKER), new Date().toISOString());
     return app;
-  } finally {
-    await rm(lock, { recursive: true, force: true });
   }
 }
 
@@ -194,36 +199,4 @@ export async function xcodeBuildVersion(runner: CommandRunner): Promise<string> 
     });
   }
   return build;
-}
-
-/** Takes the lock directory; breaks a lock whose owner process died or is older than `staleAfterMs`. */
-async function tryLock(lock: string, staleAfterMs: number): Promise<boolean> {
-  try {
-    await mkdir(lock);
-    await writeFile(join(lock, 'owner'), String(process.pid));
-    return true;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-    if (await isStaleLock(lock, staleAfterMs)) {
-      await rm(lock, { recursive: true, force: true });
-    }
-    return false;
-  }
-}
-
-async function isStaleLock(lock: string, staleAfterMs: number): Promise<boolean> {
-  try {
-    const info = await stat(lock);
-    if (Date.now() - info.mtimeMs > staleAfterMs) return true;
-    const pid = Number(await readFile(join(lock, 'owner'), 'utf8').catch(() => ''));
-    if (!pid) return false;
-    try {
-      process.kill(pid, 0);
-      return false;
-    } catch (err) {
-      return (err as NodeJS.ErrnoException).code === 'ESRCH';
-    }
-  } catch {
-    return false;
-  }
 }

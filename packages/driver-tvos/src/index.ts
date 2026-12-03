@@ -50,6 +50,7 @@ export {
   type CommandRunner,
   type CommandResult,
   type RunOptions,
+  type SpawnOptions,
 } from './command.js';
 export { parseSource, type WdaSourceNode } from './source.js';
 export { TvosErrorCode } from './errors.js';

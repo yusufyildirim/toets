@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DevicePool, type DeviceReuse, type DeviceStopCommand } from '@toets/core';
@@ -7,12 +7,20 @@ import androidTv from '../src/index.js';
 import {
   avdName,
   CLEAN_SNAPSHOT,
+  CLEAN_SNAPSHOT_MARKER,
   ManagedDeviceProvider,
   type ManagedProviderOptions,
 } from '../src/devices/managed.js';
 import { bootedDevice, FakeRunner } from './fake-runner.js';
 
 const AVD = 'toets_tv_1080p_api33_android-tv';
+
+/** An AVD whose clean snapshot was saved completely. */
+function readyAvd(avdHome: string): void {
+  mkdirSync(join(avdHome, `${AVD}.avd`, 'snapshots', CLEAN_SNAPSHOT), { recursive: true });
+  writeFileSync(join(avdHome, `${AVD}.avd`, CLEAN_SNAPSHOT_MARKER), '');
+  writeFileSync(join(avdHome, `${AVD}.ini`), '');
+}
 
 function setup(
   opts: ManagedProviderOptions = {},
@@ -142,7 +150,7 @@ describe('ManagedDeviceProvider', () => {
     const t = setup();
     const lease = await t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
     expect(t.runner.calls.filter((c) => c.kind === 'spawn').at(-1)!.opts).toMatchObject({
-      detached: false,
+      keep: false,
     });
     await lease.release();
     await lease.release();
@@ -165,8 +173,8 @@ describe('ManagedDeviceProvider', () => {
     const t = setup({}, { reuse: 'session' });
     const first = await t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
     const boot = t.runner.calls.filter((c) => c.kind === 'spawn').at(-1)!;
-    // Detached, output in a file: it outlives the worker.
-    expect(boot.opts).toMatchObject({ detached: true });
+    // Kept, output in a file: it outlives the worker.
+    expect(boot.opts).toMatchObject({ keep: true });
     expect((boot.opts as { logFile?: string }).logFile).toContain('toets-emulator-5554.log');
     t.running.push(first.address);
     t.runner.on('emu avd name', `${AVD}\nOK\n`);
@@ -238,8 +246,7 @@ describe('ManagedDeviceProvider', () => {
 
   it('releases the port when the emulator can not be started', async () => {
     const t = setup();
-    mkdirSync(join(t.avdHome, `${AVD}.avd`, 'snapshots', CLEAN_SNAPSHOT), { recursive: true });
-    writeFileSync(join(t.avdHome, `${AVD}.ini`), '');
+    readyAvd(t.avdHome);
     const spawn = t.runner.spawn.bind(t.runner);
     t.runner.spawn = () => {
       throw new Error('EMFILE: too many open files');
@@ -385,13 +392,85 @@ describe('ManagedDeviceProvider', () => {
 
   it('fails clearly when the emulator dies while booting', async () => {
     const t = setup();
-    mkdirSync(join(t.avdHome, `${AVD}.avd`, 'snapshots', CLEAN_SNAPSHOT), { recursive: true });
-    writeFileSync(join(t.avdHome, `${AVD}.ini`), '');
+    readyAvd(t.avdHome);
     t.runner.on('get-state', { exitCode: 1, stderr: 'offline' });
     const pending = t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
     await new Promise((r) => setTimeout(r, 10));
     t.runner.processes[0]!.exit(1);
     await expect(pending).rejects.toMatchObject({ code: 'ANDROID_EMULATOR_FAILED' });
+  });
+
+  it('makes a clean snapshot again when the last one was cut short', async () => {
+    const t = setup();
+    // A snapshot directory without the marker: saving it was interrupted.
+    mkdirSync(join(t.avdHome, `${AVD}.avd`, 'snapshots', CLEAN_SNAPSHOT, 'partial'), {
+      recursive: true,
+    });
+    writeFileSync(join(t.avdHome, `${AVD}.ini`), '');
+    await t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
+    expect(t.emulatorSpawns()[0]).toContain('-no-snapshot-load');
+    expect(existsSync(join(t.avdHome, `${AVD}.avd`, 'snapshots', CLEAN_SNAPSHOT, 'partial'))).toBe(
+      false,
+    );
+    expect(existsSync(join(t.avdHome, `${AVD}.avd`, CLEAN_SNAPSHOT_MARKER))).toBe(true);
+  });
+
+  it('registers the snapshot emulator as not ready while it makes the snapshot', async () => {
+    const t = setup();
+    let during: unknown;
+    t.runner.on('emu avd snapshot save', () => {
+      during = t.pool().list();
+      mkdirSync(join(t.avdHome, `${AVD}.avd`, 'snapshots', CLEAN_SNAPSHOT), { recursive: true });
+      return 'OK\n';
+    });
+    await t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
+    expect(await during).toMatchObject([
+      { address: 'emulator-5554', ready: false, meta: { purpose: CLEAN_SNAPSHOT } },
+    ]);
+  });
+
+  it('stops a booting emulator at once when the start is aborted', async () => {
+    const t = setup();
+    readyAvd(t.avdHome);
+    t.runner.on('getprop sys.boot_completed', '0\n');
+    const abort = new AbortController();
+    const pending = t.provider.acquire(spec, {
+      workerIndex: 0,
+      parallelIndex: 0,
+      signal: abort.signal,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const started = Date.now();
+    abort.abort();
+    await expect(pending).rejects.toMatchObject({ code: 'RUN_STOPPED' });
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(t.runner.lines('run')).toContain('adb -s emulator-5554 emu kill');
+    await expect(t.runner.processes[0]!.exited).resolves.toBe(0);
+    expect(await t.pool().list()).toEqual([]);
+    // The port is free again.
+    t.runner.on('getprop sys.boot_completed', '1\n');
+    const lease = await t.another().acquire(spec, { workerIndex: 1, parallelIndex: 0 });
+    expect(lease.address).toBe('emulator-5554');
+  });
+
+  it('stops the snapshot emulator and keeps no partial snapshot when aborted while settling', async () => {
+    const t = setup({}, {});
+    const slow = new ManagedDeviceProvider({ abi: 'arm64-v8a', avdHome: t.avdHome }, t.sdkRoot, {
+      runner: t.runner,
+      env: {},
+      pool: t.pool(),
+      isPortFree: async () => true,
+      settleMs: 60_000,
+    });
+    const abort = new AbortController();
+    const pending = slow.acquire(spec, { workerIndex: 0, parallelIndex: 0, signal: abort.signal });
+    await new Promise((r) => setTimeout(r, 50));
+    abort.abort();
+    await expect(pending).rejects.toMatchObject({ code: 'RUN_STOPPED' });
+    expect(t.runner.lines('run')).toContain('adb -s emulator-5554 emu kill');
+    expect(t.runner.lines('run').some((l) => l.includes('snapshot save'))).toBe(false);
+    expect(existsSync(join(t.avdHome, `${AVD}.avd`, CLEAN_SNAPSHOT_MARKER))).toBe(false);
+    expect(await t.pool().list()).toEqual([]);
   });
 
   it('reports avdmanager failures', async () => {

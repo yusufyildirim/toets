@@ -6,6 +6,7 @@ import {
   ToetsError,
   formatFailureDump,
   screenshotPng,
+  withTimeout,
   type ActionHooks,
   type App,
   type AppRuntime,
@@ -31,6 +32,21 @@ export interface ToetsWorkerHandle {
  * Set above WDA's 15-minute build timeout so driver-specific errors surface first.
  */
 const COLD_START_TIMEOUT_MS = 20 * 60_000;
+
+/** Upper bound of a worker's teardown (stopping the driver, Appium, logs, the device lease). */
+const WORKER_STOP_MAX_MS = 20_000;
+
+/**
+ * How long a worker's teardown may take: {@link WORKER_STOP_MAX_MS}, less when Playwright gives
+ * worker teardown less (it shares the project `timeout`), with a margin so it ends before
+ * Playwright gives up on the worker. Whatever is still running then is left to the process
+ * reaper.
+ * @internal
+ */
+export function workerStopBudget(projectTimeout: number): number {
+  if (projectTimeout <= 0) return WORKER_STOP_MAX_MS;
+  return Math.max(1_000, Math.min(WORKER_STOP_MAX_MS, projectTimeout - 5_000));
+}
 
 /** @internal */
 export async function acquireWorker(
@@ -189,6 +205,9 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
         started: null,
         ready: false,
       };
+      // Aborted when the worker is torn down while still starting (UI mode Stop, Ctrl+C, a
+      // closed window): the device boot, WebDriverAgent build and Appium start stop at once.
+      const abort = new AbortController();
       await use({
         get ready() {
           return state.ready;
@@ -209,6 +228,7 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
               ),
               headless,
               log,
+              signal: abort.signal,
             }),
           ).then((worker) => {
             state.ready = true;
@@ -217,8 +237,15 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
           return state.started;
         },
       });
-      const worker = await state.started?.catch(() => null);
-      await worker?.stop(log);
+      const budget = workerStopBudget(workerInfo.project.timeout);
+      const deadline = Date.now() + budget;
+      if (state.started && !state.ready) {
+        log('stopping a worker that is still starting');
+        abort.abort();
+      }
+      const started = state.started?.catch(() => null) ?? Promise.resolve(null);
+      const worker = await withTimeout(started, budget, null);
+      await worker?.stop(log, { timeoutMs: Math.max(1_000, deadline - Date.now()) });
     },
     { scope: 'worker', box: true },
   ],

@@ -1,5 +1,5 @@
-import type { ChildProcess } from 'node:child_process';
 import type { LogEntry } from '@toets/core';
+import type { SpawnedProcess } from './command.js';
 import type { Simctl } from './simctl.js';
 
 const MAX_BUFFERED = 5000;
@@ -9,10 +9,9 @@ const MAX_BUFFERED = 5000;
  * to the app process. Entries buffer until drained; the oldest are dropped past 5000.
  */
 export class AppLogStream {
-  private child: ChildProcess | undefined;
+  private child: SpawnedProcess | undefined;
   private entries: LogEntry[] = [];
   private dropped = 0;
-  private partial = '';
 
   constructor(
     private readonly simctl: Simctl,
@@ -24,37 +23,45 @@ export class AppLogStream {
   start(): void {
     if (this.child) return;
     const predicate = `process == "${this.processName.replaceAll('"', '\\"')}"`;
-    const child = this.simctl.spawn([
-      'spawn',
-      this.udid,
-      'log',
-      'stream',
-      '--style',
-      'ndjson',
-      '--level',
-      'info',
-      '--predicate',
-      predicate,
-    ]);
+    const child = this.simctl.spawn(
+      [
+        'spawn',
+        this.udid,
+        'log',
+        'stream',
+        '--style',
+        'ndjson',
+        '--level',
+        'info',
+        '--predicate',
+        predicate,
+      ],
+      {
+        onLine: (line, stream) => {
+          if (stream !== 'stdout') return;
+          const entry = parseLogLine(line);
+          if (entry) this.push(entry);
+        },
+      },
+    );
     this.child = child;
-    child.stdout?.setEncoding('utf8').on('data', (chunk: string) => this.onData(chunk));
-    child.on('exit', (code, signal) => {
+    void child.exited.then((code) => {
       if (this.child !== child) return;
       this.child = undefined;
       this.push({
         level: 'warn',
-        message: `tvOS log stream ended (code ${code}, signal ${signal}); app logs are no longer collected`,
+        message: `tvOS log stream ended (code ${code}); app logs are no longer collected`,
         timestamp: Date.now(),
         source: 'driver',
       });
     });
-    child.on('error', () => {});
   }
 
-  stop(): void {
+  /** Stops the stream: `SIGTERM`, then `SIGKILL` after 1 s. */
+  async stop(): Promise<void> {
     const child = this.child;
     this.child = undefined;
-    child?.kill('SIGTERM');
+    await child?.stop({ graceMs: 1_000 });
   }
 
   drain(): LogEntry[] {
@@ -70,15 +77,6 @@ export class AppLogStream {
     this.entries = [];
     this.dropped = 0;
     return out;
-  }
-
-  private onData(chunk: string): void {
-    const lines = (this.partial + chunk).split('\n');
-    this.partial = lines.pop() ?? '';
-    for (const line of lines) {
-      const entry = parseLogLine(line);
-      if (entry) this.push(entry);
-    }
   }
 
   private push(entry: LogEntry): void {

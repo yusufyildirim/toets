@@ -792,6 +792,69 @@ describe('TvosDriver', () => {
     expect(requests).toHaveLength(0);
   });
 
+  it('fails fast: a failed WebDriverAgent build stops an Appium start still in progress', async () => {
+    let aborted = false;
+    deps.startAppium = (opts) =>
+      new Promise((_, reject) => {
+        opts.signal?.addEventListener('abort', () => {
+          aborted = true;
+          reject(opts.signal!.reason as Error);
+        });
+      });
+    deps.ensureWda = async () => {
+      throw new Error('xcodebuild exit 65');
+    };
+    const t0 = Date.now();
+    await expect(new TvosDriver({}, ctx(), deps).start()).rejects.toThrow('exit 65');
+    expect(Date.now() - t0).toBeLessThan(1_000);
+    expect(aborted).toBe(true);
+  });
+
+  it('stops a start in progress: the WebDriverAgent build is aborted and Appium stopped', async () => {
+    let wdaSignal: AbortSignal | undefined;
+    deps.ensureWda = (opts) =>
+      new Promise((_, reject) => {
+        wdaSignal = opts.signal;
+        opts.signal?.addEventListener('abort', () => reject(opts.signal!.reason as Error));
+      });
+    const driver = new TvosDriver({}, ctx(), deps);
+    const starting = driver.start().catch((e: unknown) => e);
+    await vi.waitFor(() => expect(wdaSignal).toBeDefined());
+    const t0 = Date.now();
+    await driver.stop();
+    expect(Date.now() - t0).toBeLessThan(1_000);
+    expect(await starting).toMatchObject({ code: 'RUN_STOPPED' });
+    expect(wdaSignal?.aborted).toBe(true);
+    expect(appiumStops).toBe(1);
+    expect(requests).toHaveLength(0);
+  });
+
+  it('closes a session that opens after the start was stopped', async () => {
+    let open!: (s: TvosSession) => void;
+    deps.createSession = () => new Promise((r) => (open = r));
+    const driver = new TvosDriver({}, ctx(), deps);
+    const starting = driver.start().catch((e: unknown) => e);
+    await vi.waitFor(() => expect(open).toBeDefined());
+    await driver.stop();
+    expect(await starting).toMatchObject({ code: 'RUN_STOPPED' });
+    expect(appiumStops).toBe(1);
+    open(session);
+    await vi.waitFor(() => expect(session.deleted).toBe(1));
+  });
+
+  it('discards an active recording on stop without finalizing it', async () => {
+    const driver = await started({ logs: { enabled: false } });
+    const recording = driver.startRecording();
+    const rec = runner.spawned.at(-1)!;
+    rec.child.stderr.write('Recording started\n');
+    await recording;
+    const path = rec.args.at(-1)!;
+    await writeFile(path, 'half');
+    await driver.stop();
+    expect(rec.child.signals).toEqual(['SIGKILL']);
+    expect(existsSync(path)).toBe(false);
+  });
+
   it('cleans up the server when the session can not open', async () => {
     deps.createSession = async () => {
       throw new Error('xcodebuild failed with code 65');
