@@ -66,6 +66,6 @@ Configure with `parityReport: { outputFile, summary }` (`outputFile` is relative
 
 ## TV traps
 
-- **A running device keeps its window.** `headless` applies when toets boots the device; an emulator adopted with `reuse` or an `external` device stays as it is. tvOS always shows the Simulator window: XCUITest's headless mode would quit the Simulator app and every other simulator window with it.
+- **A running device keeps its window.** `headless` applies when toets boots the device; a warm emulator is adopted only with the same window mode (others are stopped and booted again), and an `external` device stays as it is. tvOS always shows the Simulator window: XCUITest's headless mode would quit the Simulator app and every other simulator window with it.
 - **Video costs device time.** Recording runs on the device during the test; prefer `retain-on-failure` or `on-first-retry` over `on`.
 - **`--reporter` replaces the config's reporters.** Passing `--reporter=list` on the command line replaces every configured reporter, including the parity reporter. Configure reporters in the config file instead.

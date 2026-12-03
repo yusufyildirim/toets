@@ -1,3 +1,5 @@
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { defineConfig } from 'vitest/config';
 
 /**
@@ -14,5 +16,9 @@ const conditions = [SOURCE_CONDITION, 'module', 'node', 'development|production'
 export default defineConfig({
   resolve: { conditions },
   ssr: { resolve: { conditions, externalConditions: [SOURCE_CONDITION] } },
-  test: { include: ['src/**/*.test.ts', 'test/**/*.test.ts'] },
+  test: {
+    include: ['src/**/*.test.ts', 'test/**/*.test.ts'],
+    // Unit tests never touch the machine's warm device registry or install records.
+    env: { TOETS_STATE_DIR: join(tmpdir(), `toets-vitest-state-${process.pid}`) },
+  },
 });

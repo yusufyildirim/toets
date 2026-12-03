@@ -4,14 +4,14 @@ Each worker holds one emulator for its lifetime. Where it comes from is the devi
 
 ## managed
 
-toets creates, boots, snapshots and resets emulators itself.
+toets creates, boots and snapshots emulators itself, and keeps them warm between runs as the reuse policy allows (see Warm devices in `@toets/test`).
 
 - **AVD**: `toets_<model>_api<level>_<tag>` (e.g. `toets_tv_1080p_api34_android-tv`), created with `avdmanager` from an installed system image. toets never downloads images; a missing one fails with the exact `sdkmanager` command.
 - **Clean snapshot**: on first use the AVD is cold-booted once and saved as the `toets_clean` snapshot. Creation is locked across worker processes.
-- **Workers** boot `-read-only` instances from `toets_clean`: several run at once, none can change the snapshot, and boots take seconds instead of minutes.
-- **Reset**: restoring `toets_clean` (`adb emu avd snapshot load`) returns the whole device to a known state; released emulators are reused this way. Emulator versions that refuse snapshot loads on `-read-only` instances ("Snapshot load is disabled because "-read-only" was specified") are restarted from `toets_clean` instead, on the same port. An emulator that can not be reset is stopped and replaced by a fresh one.
-- **Reuse across runs**: with `reuse: true`, emulators stay up after the run and the next run adopts them.
-- **Window**: emulators boot without a window (`-no-window`) unless Playwright's `headless` is off: `npx playwright test --headed`, or `use: { headless: false }` in the config or project. An emulator that is already running keeps its window mode: an adopted one (`reuse`) shows a window only if it was started with one, so stop it to switch.
+- **Workers** boot `-read-only` instances from `toets_clean`: several run at once, none can change the snapshot, and boots take seconds instead of minutes. Each console port is leased with a lock, so parallel workers and checkouts never boot on the same port.
+- **Warm emulators** (`reuse: 'session'`, the local default, or `'always'`) stay up when a worker is done, detached from it, and the next worker adopts one that matches: same AVD, window mode and `emulatorArgs`, not held by anyone. It is adopted as it is, with the app and the UiAutomator2 server still installed; toets does not reload the snapshot (read-only instances refuse snapshot loads, and restarting would lose both). Emulators of the same AVD with other settings are stopped. With `reuse: 'never'` (CI) each worker boots a fresh emulator and stops it when it exits.
+- **Window**: emulators boot without a window (`-no-window`) unless Playwright's `headless` is off: `npx playwright test --headed`, or `use: { headless: false }` in the config or project. The window mode is part of the match: switching to `--headed` stops the warm headless emulators and boots new ones with a window.
+- **Start**: the Appium server starts while the emulator boots and the APK installs. The install is skipped when the same `.apk` is still installed from the last run on that emulator.
 
 ```ts
 import { platforms } from '@toets/test';
@@ -19,7 +19,8 @@ import { platforms } from '@toets/test';
 platforms.androidTV({
   model: 'tv_1080p',
   osVersion: '34',
-  managed: { reuse: true, emulatorArgs: ['-gpu', 'swiftshader_indirect'] },
+  devices: { mode: 'managed', reuse: 'always' },
+  managed: { emulatorArgs: ['-gpu', 'swiftshader_indirect'] },
 });
 ```
 
@@ -27,7 +28,6 @@ platforms.androidTV({
 | ---------------- | ------------------------------ |
 | `imageTag`       | `android-tv` (or `google-tv`)  |
 | `abi`            | host architecture              |
-| `reuse`          | `false`                        |
 | `bootTimeoutMs`  | `300000`                       |
 | `basePort`       | `5554` (worker `n` from `+2n`) |
 | `emulatorArgs`   | none                           |
@@ -43,8 +43,8 @@ A lease broker or device farm leases and releases devices through commands that 
 
 ## CI
 
-Android emulators need hardware acceleration: Linux with KVM (`/dev/kvm` accessible) or macOS. Cache the SDK system image and the AVD directory (it holds `toets_clean`) between runs to skip the cold boot.
+Android emulators need hardware acceleration: Linux with KVM (`/dev/kvm` accessible) or macOS. Cache the SDK system image and the AVD directory (it holds `toets_clean`) between runs to skip the cold boot. Emulators are never kept warm on CI (`reuse` defaults to `never` when `CI` is set).
 
 ## Trap
 
-App data and device state are separate. `app.reset()` clears app data (`pm clear`); it does not undo device-level changes such as settings a test toggled. Restore the snapshot for that.
+App data and device state are separate. `app.reset()` clears app data (`pm clear`); it does not undo device-level changes such as settings a test toggled, and a warm emulator carries them into the next run. Run with `TOETS_REUSE=never` to start from `toets_clean` again.

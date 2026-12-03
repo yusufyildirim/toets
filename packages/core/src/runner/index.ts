@@ -5,6 +5,12 @@
  * Node only. Test authors never import it.
  */
 export { selectDeviceProvider, type DeviceSelection } from './devices.js';
+export {
+  endDeviceSession,
+  startDeviceSession,
+  type DeviceSession,
+  type DeviceSessionOptions,
+} from '../pool/pool.js';
 export { importUserModule, loadDriverModule } from './load.js';
 export {
   mergeRuntimeConfig,

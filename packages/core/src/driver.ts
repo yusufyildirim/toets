@@ -2,6 +2,7 @@ import type { LaunchPayload } from '@toets/protocol';
 import type { PlatformEvent } from './api.js';
 import type { Capability } from './capabilities.js';
 import type { DeviceLease, DeviceProvider } from './devices.js';
+import type { DevicePool } from './pool/pool.js';
 import type { Key, PressOptions } from './keys.js';
 import type { Platform } from './platform.js';
 import type { SelectorChain } from './selectors.js';
@@ -213,6 +214,12 @@ export interface DeviceProviderContext {
    * provider's default. Applies to devices the provider boots; running devices keep theirs.
    */
   readonly headless?: boolean;
+  /**
+   * The warm device registry with this run's reuse policy (`devices: { mode: 'managed', reuse }`).
+   * Managed providers adopt, register and release their devices through it. Default: a pool
+   * with the `never` policy.
+   */
+  readonly pool?: DevicePool;
 }
 
 /**

@@ -6,7 +6,7 @@ import {
   type ElementSnapshot,
 } from '@toets/core';
 import { encodeLaunchPayloadParam } from '@toets/protocol';
-import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PNG } from 'pngjs';
@@ -67,7 +67,7 @@ class FakeSession implements AppiumSession {
 function setup(
   options: AndroidTvDriverOptions = {},
   app: Record<string, unknown> = {},
-  extra: { configDir?: string; meta?: Record<string, unknown> } = {},
+  extra: { configDir?: string; meta?: Record<string, unknown>; stateDir?: string } = {},
 ) {
   const sdkRoot = mkdtempSync(join(tmpdir(), 'toets-sdk-'));
   mkdirSync(join(sdkRoot, 'platform-tools'));
@@ -98,8 +98,10 @@ function setup(
     artifactsDir,
     log: (m) => logs.push(m),
   };
+  const stateDir = extra.stateDir ?? mkdtempSync(join(tmpdir(), 'toets-state-'));
   const driver = createAndroidTvDriver({ sdkRoot, ...options }, ctx, {
     runner,
+    stateDir,
     env: { ANDROID_ADB_SERVER_PORT: '5038' },
     startServer: async (opts) => {
       const s = { stopped: 0, env: opts.env };
@@ -118,7 +120,7 @@ function setup(
       return session;
     },
   });
-  return { driver, runner, session, servers, caps, logs, sdkRoot };
+  return { driver, runner, session, servers, caps, logs, sdkRoot, stateDir };
 }
 
 const adbShell = (runner: FakeRunner) =>
@@ -379,6 +381,78 @@ describe('AndroidTvDriver', () => {
   });
 });
 
+describe('AndroidTvDriver on a warm device', () => {
+  const dumpsys = (codePath: string) =>
+    `Packages:\n  Package [tv.toets.fixture] (abc):\n    codePath=${codePath}\n    lastUpdateTime=2026-12-03 10:00:00\n`;
+
+  it('skips the install when the same build is still installed', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'toets-apk-'));
+    const apk = join(dir, 'app.apk');
+    writeFileSync(apk, 'build 1');
+    let codePath = '/data/app/~~one==/tv.toets.fixture-1';
+    const installs = (r: FakeRunner) =>
+      r.lines('run').filter((l) => l.includes(' install ')).length;
+
+    const first = setup({}, { apk });
+    first.runner.on('dumpsys package', () => dumpsys(codePath));
+    await first.driver.start();
+    await first.driver.stop();
+    expect(installs(first.runner)).toBe(1);
+
+    const second = setup({}, { apk }, { stateDir: first.stateDir });
+    second.runner.on('dumpsys package', () => dumpsys(codePath));
+    await second.driver.start();
+    expect(installs(second.runner)).toBe(0);
+    expect(second.logs.some((l) => l.includes('skipping the install'))).toBe(true);
+
+    // Someone else installed another build in between: reinstall.
+    codePath = '/data/app/~~two==/tv.toets.fixture-2';
+    const third = setup({}, { apk }, { stateDir: first.stateDir });
+    third.runner.on('dumpsys package', () => dumpsys(codePath));
+    await third.driver.start();
+    expect(installs(third.runner)).toBe(1);
+  });
+
+  it('undoes what a stopped worker left on the device', async () => {
+    const first = setup({ reversePorts: [8081] });
+    await first.driver.start();
+    await first.driver.launch({ payload: { v: 1, token: 't', sdkUrl: 'ws://localhost:9400' } });
+    await first.driver.emit('network-lost');
+    await first.driver.startRecording();
+    // The worker dies here: no stop(), nothing undone.
+
+    const next = setup({}, {}, { stateDir: first.stateDir });
+    await next.driver.start();
+    const lines = next.runner.lines('run');
+    for (const expected of [
+      'adb -s emulator-5554 shell svc wifi enable',
+      'adb -s emulator-5554 shell svc data enable',
+      'adb -s emulator-5554 shell pkill -INT -x screenrecord',
+      'adb -s emulator-5554 reverse --remove tcp:8081',
+      'adb -s emulator-5554 reverse --remove tcp:9400',
+    ]) {
+      expect(lines).toContain(expected);
+    }
+
+    // Undone once: a later driver has nothing to undo.
+    const later = setup({}, {}, { stateDir: first.stateDir });
+    await later.driver.start();
+    expect(later.runner.lines('run').some((l) => l.includes('svc wifi'))).toBe(false);
+  });
+
+  it('leaves nothing to undo after a clean stop', async () => {
+    const first = setup({ reversePorts: [8081] });
+    await first.driver.start();
+    await first.driver.launch({ payload: { v: 1, token: 't' } });
+    await first.driver.emit('network-lost');
+    await first.driver.emit('network-restored');
+    await first.driver.stop();
+    const next = setup({}, {}, { stateDir: first.stateDir });
+    await next.driver.start();
+    expect(next.runner.lines('run').some((l) => /svc|reverse|pkill/.test(l))).toBe(false);
+  });
+});
+
 describe('AndroidTvDriver start failures', () => {
   it('installs the configured APK before checking the package', async () => {
     const t = setup({}, { apk: '/tmp/app.apk' });
@@ -408,7 +482,8 @@ describe('AndroidTvDriver start failures', () => {
     const t = setup();
     t.runner.on('pm path', { exitCode: 1 });
     await expect(t.driver.start()).rejects.toMatchObject({ code: 'ANDROID_APP_NOT_INSTALLED' });
-    expect(t.servers).toHaveLength(0);
+    // Appium started alongside the device checks and is stopped again.
+    expect(t.servers.map((s) => s.stopped)).toEqual([1]);
   });
 
   it('wraps session errors and cleans up the server', async () => {

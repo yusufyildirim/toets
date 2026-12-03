@@ -1,9 +1,11 @@
 import { mkdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
+  DeviceJournal,
   evaluateChain,
   findNode,
   focusedIn,
+  installAppIfChanged,
   type Capability,
   type Driver,
   type DriverCreateContext,
@@ -48,6 +50,8 @@ export interface TvosDriverDeps {
   readonly ensureWda: (opts: PrebuiltWdaOptions) => Promise<string>;
   readonly prepareSimulator: typeof prepareSimulator;
   readonly freePort: () => Promise<number>;
+  /** Where install records and the device journal are kept. Default: `toetsStateDir()`. */
+  readonly stateDir?: string;
 }
 
 const DEFAULT_DEPS: TvosDriverDeps = {
@@ -59,6 +63,9 @@ const DEFAULT_DEPS: TvosDriverDeps = {
   freePort,
 };
 
+/** Journal entry: the launch payload sits in the app's user defaults (see `DeviceJournal`). */
+const LAUNCH_PAYLOAD = 'launch-payload';
+
 /** Folders a fresh app data container has, relative to its root. */
 const CONTAINER_FOLDERS = ['Documents', 'Library/Caches', 'Library/Preferences', 'tmp'];
 
@@ -66,6 +73,7 @@ interface Started {
   readonly session: TvosSession;
   readonly simulator: TvosSimulator;
   readonly simctl: Simctl;
+  readonly journal: DeviceJournal;
   readonly appium: AppiumServer | undefined;
   readonly logs: AppLogStream | undefined;
   readonly recorder: ScreenRecorder;
@@ -110,18 +118,26 @@ export class TvosDriver implements Driver {
     }
     const deviceSet = options.deviceSet ?? deviceSetFromLease(ctx.device);
     const simctl = new Simctl(deviceSet, deps.runner);
+    const t0 = performance.now();
     const simulator = await deps.prepareSimulator(udid, { deviceSet, runner: deps.runner });
+    const journal = new DeviceJournal(`tvos:${simulator.udid}`, deps.stateDir);
     await mkdir(ctx.artifactsDir, { recursive: true });
 
     let appium: AppiumServer | undefined;
     let session: TvosSession | undefined;
     try {
-      // Build/locate WDA while Appium boots; keep the server handle even if WDA fails.
+      // Build/locate WDA while Appium boots and the app installs; keep the server handle even
+      // if another step fails.
       const serverStart = options.appium?.url ? undefined : this.startServer();
-      const [wda, server] = await Promise.allSettled([this.wdaPath(), serverStart]);
+      const [wda, server, prepared] = await Promise.allSettled([
+        this.wdaPath(),
+        serverStart,
+        this.prepareApp(simctl, simulator, journal),
+      ]);
       if (server.status === 'fulfilled') appium = server.value;
       if (server.status === 'rejected') throw server.reason;
       if (wda.status === 'rejected') throw wda.reason;
+      if (prepared.status === 'rejected') throw prepared.reason;
       const wdaPath = wda.value;
       const serverUrl = options.appium?.url ?? appium?.url ?? '';
       const capabilities = buildCapabilities({
@@ -131,18 +147,17 @@ export class TvosDriver implements Driver {
         externalServer: options.appium?.url !== undefined,
         extra: options.capabilities,
       });
-      const t0 = Date.now();
+      const t1 = performance.now();
       session = await this.openSession(serverUrl, capabilities, appium);
-      ctx.log(
-        `tvOS session on ${simulator.name} (${simulator.osVersion}) ready in ${Date.now() - t0}ms`,
-      );
-
-      if (this.app.app) await simctl.exec(['install', simulator.udid, this.app.app]);
       const logs = await this.startLogs(simctl, simulator);
+      ctx.log(
+        `tvOS ${simulator.name} (${simulator.osVersion}) ready in ${Math.round(performance.now() - t0)}ms (simulator, app and Appium ${Math.round(t1 - t0)}ms, session ${Math.round(performance.now() - t1)}ms)`,
+      );
       this.started = {
         session,
         simulator,
         simctl,
+        journal,
         appium,
         logs,
         recorder: new ScreenRecorder(simctl, simulator.udid),
@@ -152,6 +167,36 @@ export class TvosDriver implements Driver {
       await appium?.stop().catch(() => {});
       throw err;
     }
+  }
+
+  /**
+   * Removes a launch payload an interrupted worker left in the app's user defaults, then
+   * installs the app build unless the simulator still has exactly this build from toets.
+   */
+  private async prepareApp(
+    simctl: Simctl,
+    simulator: TvosSimulator,
+    journal: DeviceJournal,
+  ): Promise<void> {
+    const { bundleId, app } = this.app;
+    if ((await journal.pending())[LAUNCH_PAYLOAD]) {
+      await simctl
+        .run(['spawn', simulator.udid, 'defaults', 'delete', bundleId, LAUNCH_PARAM], 30_000)
+        .catch(() => null);
+      await journal.clear(LAUNCH_PAYLOAD);
+    }
+    if (!app) return;
+    await installAppIfChanged({
+      device: `tvos:${simulator.udid}`,
+      appId: bundleId,
+      artifact: app,
+      identity: () => simctl.appBundlePath(simulator.udid, bundleId),
+      install: async () => {
+        await simctl.exec(['install', simulator.udid, app]);
+      },
+      log: (m) => this.ctx.log(`tvOS: ${m}`),
+      ...(this.deps.stateDir ? { stateDir: this.deps.stateDir } : {}),
+    });
   }
 
   stop(): Promise<void> {
@@ -174,6 +219,7 @@ export class TvosDriver implements Driver {
     if (opts.clearData) await this.clearApp();
     const payload = encodeLaunchPayloadParam(opts.payload);
     if (opts.deepLink) {
+      await this.require().journal.mark(LAUNCH_PAYLOAD);
       await this.defaults(['write', bundleId, LAUNCH_PARAM, '-string', payload]);
       this.payloadInDefaults = true;
       try {
@@ -211,8 +257,9 @@ export class TvosDriver implements Driver {
   private async clearApp(): Promise<void> {
     const { bundleId } = this.app;
     await this.mobile('clearApp', { bundleId });
+    const { simctl, simulator, journal } = this.require();
+    if (this.payloadInDefaults) await journal.clear(LAUNCH_PAYLOAD);
     this.payloadInDefaults = false;
-    const { simctl, simulator } = this.require();
     const container = await simctl.appDataPath(simulator.udid, bundleId);
     // XCUITest keeps the container itself; without one there is nothing to restore.
     if (!container || !(await isDirectory(container))) return;
@@ -301,12 +348,13 @@ export class TvosDriver implements Driver {
   private async removePayloadDefaults(): Promise<void> {
     if (!this.payloadInDefaults) return;
     this.payloadInDefaults = false;
-    const { simctl, simulator } = this.require();
+    const { simctl, simulator, journal } = this.require();
     // Fails when the key is already gone (cleared app data): nothing to remove then.
     await simctl.run(
       ['spawn', simulator.udid, 'defaults', 'delete', this.app.bundleId, LAUNCH_PARAM],
       30_000,
     );
+    await journal.clear(LAUNCH_PAYLOAD);
   }
 
   async query(chain: SelectorChain): Promise<readonly ElementSnapshot[]> {
@@ -579,6 +627,7 @@ export class TvosDriver implements Driver {
           LAUNCH_PARAM,
         ])
         .catch(() => {});
+      await started.journal.clear(LAUNCH_PAYLOAD).catch(() => {});
     }
     await started.session.deleteSession().catch(() => {});
     await started.appium?.stop().catch(() => {});

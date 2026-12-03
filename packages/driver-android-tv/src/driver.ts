@@ -1,6 +1,8 @@
 import {
+  DeviceJournal,
   evaluateChain,
   focusedIn,
+  installAppIfChanged,
   leaseEnvironment,
   type Capability,
   type Driver,
@@ -68,6 +70,8 @@ export interface AndroidTvDriverDeps {
     server: AppiumServer,
     capabilities: Record<string, unknown>,
   ) => Promise<AppiumSession>;
+  /** Where install records and the device journal are kept. Default: `toetsStateDir()`. */
+  readonly stateDir?: string;
 }
 
 /**
@@ -83,6 +87,11 @@ export const DEFAULT_UIA2_SETTINGS: Readonly<Record<string, unknown>> = {
 };
 
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/** Journal entries: device changes a stopped worker may leave behind (see `DeviceJournal`). */
+const NETWORK_OFF = 'network-off';
+const SCREENRECORD = 'screenrecord';
+const REVERSE = 'reverse';
 
 /**
  * The Android TV / Fire TV driver: Appium UiAutomator2 for UI state and key presses, adb for
@@ -101,6 +110,7 @@ export class AndroidTvDriver implements Driver {
   private readonly keyHolder: KeyHolder;
   private readonly reversedPorts = new Set<number>();
   private readonly driverLogs: LogEntry[] = [];
+  private readonly journal: DeviceJournal;
   private launchTarget: LaunchTarget | undefined;
   private server: AppiumServer | undefined;
   private session: AppiumSession | undefined;
@@ -143,6 +153,7 @@ export class AndroidTvDriver implements Driver {
       ...(options.recording?.ffmpeg ? { ffmpeg: options.recording.ffmpeg } : {}),
     });
     this.keyHolder = new KeyHolder(this.adb);
+    this.journal = new DeviceJournal(`android-tv:${serial}`, deps.stateDir);
   }
 
   get serial(): string {
@@ -159,50 +170,21 @@ export class AndroidTvDriver implements Driver {
   }
 
   private async doStart(): Promise<void> {
-    await this.adb.waitForBoot(this.options.bootTimeoutMs ?? 180_000);
-    const isTv = (
-      await this.adb.shell(['pm', 'has-feature', 'android.software.leanback']).catch(() => '')
-    ).includes('true');
-    if (!isTv)
-      this.note('warn', `${this.serial} is not an Android TV device (no leanback feature).`);
-
-    if (this.app.apk) await this.adb.install(this.app.apk);
-    if (!(await this.adb.isInstalled(this.app.package))) {
-      throw androidError(
-        'ANDROID_APP_NOT_INSTALLED',
-        `${this.app.package} is not installed on ${this.serial}.`,
-        {
-          hint: 'Set `app.apk` so toets installs it, or install it before the run.',
-          docs: DOCS.setup,
-        },
-      );
-    }
-    this.launchTarget = await this.resolveLaunchTarget();
-    if (this.logcat) {
-      this.logcat.setAppUid(await this.adb.appUid(this.app.package));
-      this.logcat.start();
-    }
-
+    const t0 = performance.now();
+    // Appium boots (seconds) while the device is prepared; the session needs both.
+    const [prepared, server] = await Promise.allSettled([this.prepareDevice(), this.startServer()]);
+    if (server.status === 'fulfilled') this.server = server.value;
+    if (prepared.status === 'rejected') throw prepared.reason;
+    if (server.status === 'rejected') throw server.reason;
     const appium = this.options.appium ?? {};
-    this.server = appium.url
-      ? externalAppiumServer(appium.url)
-      : await (this.deps.startServer ?? startAppiumServer)({
-          runner: this.runner,
-          env: {
-            ...this.env,
-            ANDROID_HOME: resolveAndroidSdk(this.options.sdkRoot, this.env).root,
-          },
-          logFile: join(this.ctx.artifactsDir, `appium-${this.ctx.workerIndex}.log`),
-          log: this.ctx.log,
-          ...(appium.port ? { port: appium.port } : {}),
-        });
+    const t1 = performance.now();
     const capabilities = {
       ...(await this.sessionCapabilities()),
       ...appium.capabilities,
     };
     try {
       this.session = await (this.deps.createSession ?? createWebdriverSession)(
-        this.server,
+        server.value,
         capabilities,
       );
     } catch (e) {
@@ -219,6 +201,91 @@ export class AndroidTvDriver implements Driver {
       );
     }
     await this.session.updateSettings({ ...DEFAULT_UIA2_SETTINGS, ...appium.settings });
+    this.ctx.log(
+      `android-tv: ${this.serial} ready in ${Math.round(performance.now() - t0)}ms (device and Appium ${Math.round(t1 - t0)}ms, session ${Math.round(performance.now() - t1)}ms)`,
+    );
+  }
+
+  /**
+   * Waits for boot, undoes what an interrupted worker left on the device, installs the app when
+   * it changed, and starts logcat.
+   */
+  private async prepareDevice(): Promise<void> {
+    await this.adb.waitForBoot(this.options.bootTimeoutMs ?? 180_000);
+    const isTv = (
+      await this.adb.shell(['pm', 'has-feature', 'android.software.leanback']).catch(() => '')
+    ).includes('true');
+    if (!isTv)
+      this.note('warn', `${this.serial} is not an Android TV device (no leanback feature).`);
+    await this.undoLeftovers();
+
+    const apk = this.app.apk;
+    if (apk) {
+      await installAppIfChanged({
+        device: `android-tv:${this.serial}`,
+        appId: this.app.package,
+        artifact: apk,
+        identity: () => this.adb.installIdentity(this.app.package),
+        install: () => this.adb.install(apk),
+        log: (m) => this.ctx.log(`android-tv: ${m}`),
+        ...(this.deps.stateDir ? { stateDir: this.deps.stateDir } : {}),
+      });
+    }
+    if (!(await this.adb.isInstalled(this.app.package))) {
+      throw androidError(
+        'ANDROID_APP_NOT_INSTALLED',
+        `${this.app.package} is not installed on ${this.serial}.`,
+        {
+          hint: 'Set `app.apk` so toets installs it, or install it before the run.',
+          docs: DOCS.setup,
+        },
+      );
+    }
+    this.launchTarget = await this.resolveLaunchTarget();
+    if (this.logcat) {
+      this.logcat.setAppUid(await this.adb.appUid(this.app.package));
+      this.logcat.start();
+    }
+  }
+
+  /**
+   * Undoes device changes an earlier driver made and could not undo (its worker was stopped
+   * mid-test): the network it turned off, its screen recording, its port reverses. A warm
+   * device then starts the way a fresh one would.
+   */
+  private async undoLeftovers(): Promise<void> {
+    const pending = await this.journal.pending();
+    if (pending[NETWORK_OFF]) {
+      this.ctx.log(`android-tv: turning the network of ${this.serial} back on`);
+      await this.adb.shell(['svc', 'wifi', 'enable']);
+      await this.adb.shell(['svc', 'data', 'enable']);
+      await this.journal.clear(NETWORK_OFF);
+    }
+    if (pending[SCREENRECORD]) {
+      await this.adb.run(['shell', 'pkill', '-INT', '-x', 'screenrecord']).catch(() => null);
+      await this.adb.run(['shell', 'rm -f /sdcard/toets-*.mp4']).catch(() => null);
+      await this.journal.clear(SCREENRECORD);
+    }
+    const reversed = pending[REVERSE];
+    if (Array.isArray(reversed)) {
+      for (const port of reversed) if (typeof port === 'number') await this.adb.removeReverse(port);
+      await this.journal.clear(REVERSE);
+    }
+  }
+
+  private startServer(): Promise<AppiumServer> {
+    const appium = this.options.appium ?? {};
+    if (appium.url) return Promise.resolve(externalAppiumServer(appium.url));
+    return (this.deps.startServer ?? startAppiumServer)({
+      runner: this.runner,
+      env: {
+        ...this.env,
+        ANDROID_HOME: resolveAndroidSdk(this.options.sdkRoot, this.env).root,
+      },
+      logFile: join(this.ctx.artifactsDir, `appium-${this.ctx.workerIndex}.log`),
+      log: this.ctx.log,
+      ...(appium.port ? { port: appium.port } : {}),
+    });
   }
 
   private async sessionCapabilities(): Promise<Record<string, unknown>> {
@@ -274,11 +341,12 @@ export class AndroidTvDriver implements Driver {
     this.session = undefined;
     this.server = undefined;
     this.started = undefined;
-    if (this.recorder.recording) await attempt(() => this.recorder.stop());
+    if (this.recorder.recording) await attempt(() => this.stopRecording());
     if (session) await attempt(() => session.deleteSession());
     if (server) await attempt(() => server.stop());
     if (this.logcat) await attempt(() => this.logcat!.stop());
     for (const port of this.reversedPorts) await attempt(() => this.adb.removeReverse(port));
+    if (this.reversedPorts.size) await attempt(() => this.journal.clear(REVERSE));
     this.reversedPorts.clear();
     for (const e of errors) this.ctx.log(`android-tv: cleanup error: ${(e as Error).message}`);
   }
@@ -289,8 +357,9 @@ export class AndroidTvDriver implements Driver {
     if (opts.clearData) await this.adb.clearData(this.app.package);
     for (const port of [...(this.options.reversePorts ?? []), ...payloadPorts(opts.payload)]) {
       if (this.reversedPorts.has(port)) continue;
-      await this.adb.reverse(port);
       this.reversedPorts.add(port);
+      await this.journal.mark(REVERSE, [...this.reversedPorts]);
+      await this.adb.reverse(port);
     }
     const payload = encodeLaunchPayloadParam(opts.payload);
     if (opts.deepLink) {
@@ -338,8 +407,10 @@ export class AndroidTvDriver implements Driver {
       case 'network-lost':
       case 'network-restored': {
         const state = event === 'network-lost' ? 'disable' : 'enable';
+        if (event === 'network-lost') await this.journal.mark(NETWORK_OFF);
         await this.adb.shell(['svc', 'wifi', state]);
         await this.adb.shell(['svc', 'data', state]);
+        if (event === 'network-restored') await this.journal.clear(NETWORK_OFF);
         return;
       }
       case 'suspend':
@@ -419,11 +490,16 @@ export class AndroidTvDriver implements Driver {
   }
 
   async startRecording(): Promise<void> {
+    await this.journal.mark(SCREENRECORD);
     await this.recorder.start();
   }
 
   async stopRecording(): Promise<string> {
-    return this.recorder.stop();
+    try {
+      return await this.recorder.stop();
+    } finally {
+      await this.journal.clear(SCREENRECORD);
+    }
   }
 
   /**

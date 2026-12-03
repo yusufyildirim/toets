@@ -1,4 +1,12 @@
-import type { DeviceAcquireOptions, DeviceLease, DeviceProvider, DeviceSpec } from '@toets/core';
+import {
+  DevicePool,
+  withFileLock,
+  type DeviceAcquireOptions,
+  type DeviceLease,
+  type DeviceProvider,
+  type DeviceSpec,
+  type WarmDevice,
+} from '@toets/core';
 import { existsSync, readdirSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { createServer } from 'node:net';
@@ -8,7 +16,6 @@ import { Adb } from '../adb.js';
 import { nodeCommandRunner, type CommandRunner, type SpawnedProcess } from '../command.js';
 import { DOCS, androidError } from '../errors.js';
 import { resolveAndroidSdk, type AndroidSdk } from '../sdk.js';
-import { withFileLock } from './lock.js';
 
 /** Settings of the `managed` device provider (`platforms.androidTV({ managed: { ... } })`). */
 export interface ManagedDeviceOptions {
@@ -16,11 +23,6 @@ export interface ManagedDeviceOptions {
   readonly imageTag?: 'android-tv' | 'google-tv';
   /** Image ABI. Default: `arm64-v8a` on arm64 hosts; `x86_64`, then `x86` otherwise. */
   readonly abi?: string;
-  /**
-   * Leave emulators running after the run and adopt them in the next one (restored to the
-   * clean snapshot), which skips the boot entirely. Default `false`.
-   */
-  readonly reuse?: boolean;
   /** Boot timeout per emulator. Default 300 000 ms. */
   readonly bootTimeoutMs?: number;
   /** First emulator console port; worker `n` starts searching at `basePort + 2n`. Default 5554. */
@@ -38,13 +40,13 @@ export interface ManagedDeviceOptions {
 export interface ManagedProviderOptions extends ManagedDeviceOptions {
   /**
    * Boot emulators without a window (`-no-window`). Default `true`. The test runner passes
-   * Playwright's `headless` (`--headed` shows the window). Adopted emulators (`reuse`) keep the
-   * window mode they were started with.
+   * Playwright's `headless` (`--headed` shows the window). A warm emulator is adopted only with
+   * the same window mode.
    */
   readonly headless?: boolean;
 }
 
-/** Name of the snapshot every managed emulator boots from and is reset to. */
+/** Name of the snapshot every managed emulator boots from. */
 export const CLEAN_SNAPSHOT = 'toets_clean';
 
 /** `emulator` arguments of a worker instance: boots from the clean snapshot, never writes it. */
@@ -53,10 +55,15 @@ const READ_ONLY_BOOT = ['-read-only', '-snapshot', CLEAN_SNAPSHOT, '-no-snapshot
 const DEFAULT_MODEL = 'tv_1080p';
 const MAX_PORT = 5682;
 
-/** Seams for unit tests. */
+/** Seams for unit tests, and the runner's warm device registry. */
 export interface ManagedDeviceDeps {
   readonly runner?: CommandRunner;
   readonly env?: NodeJS.ProcessEnv;
+  /**
+   * Warm device registry with the run's reuse policy (`DeviceProviderContext.pool`). Default: a
+   * pool with the `never` policy.
+   */
+  readonly pool?: DevicePool;
   readonly isPortFree?: (port: number) => Promise<boolean>;
   readonly log?: (message: string) => void;
   /** Pause between boot and saving the clean snapshot. Default 10 000 ms. */
@@ -66,30 +73,36 @@ export interface ManagedDeviceDeps {
 }
 
 interface ManagedDevice {
+  /** Registry key and lease lock: `android-tv:<console port>`. */
+  readonly key: string;
   readonly avd: string;
   readonly serial: string;
   readonly port: number;
-  /** Set when this provider booted it (vs adopted a running one). */
-  proc: SpawnedProcess | undefined;
-  leased: boolean;
+  /** Set when this provider booted it; adopted emulators are stopped through adb and `pid`. */
+  readonly proc: SpawnedProcess | undefined;
+  readonly pid: number | undefined;
 }
 
 /**
- * Creates, boots, snapshots, resets and tears down Android TV emulators, one per worker.
+ * Creates, boots and stops Android TV emulators, one per worker, keeping them warm across
+ * workers and runs as the reuse policy allows (see `DevicePool` in `@toets/core`).
  *
  * - The AVD (`toets_<model>_api<level>_<tag>`) is created from an installed system image.
  * - On first use it is cold-booted once and saved as the `toets_clean` snapshot.
- * - Workers boot `-read-only` instances from that snapshot (several can run at once and none
- *   can modify it); a reset is a snapshot load, which takes seconds. Emulators that refuse
- *   snapshot loads in `-read-only` mode are restarted from the snapshot instead.
+ * - Workers boot `-read-only` instances from that snapshot: several run at once, none can
+ *   modify it, and boots take seconds.
+ * - A warm emulator of the same AVD, window mode and arguments is adopted as it is: no
+ *   snapshot load (read-only instances refuse it and would restart, losing the installed app
+ *   and the UiAutomator2 server).
+ * - Each console port is leased with a lock, so parallel workers and checkouts never boot on,
+ *   or adopt, the same emulator.
  */
 export class ManagedDeviceProvider implements DeviceProvider {
   private readonly runner: CommandRunner;
   private readonly env: NodeJS.ProcessEnv;
+  private readonly pool: DevicePool;
   private readonly devices: ManagedDevice[] = [];
   private sdkCache: AndroidSdk | undefined;
-  /** The emulator refused a console snapshot load (`-read-only`): reset by restarting. */
-  private snapshotLoadRefused = false;
 
   constructor(
     private readonly options: ManagedProviderOptions = {},
@@ -98,96 +111,128 @@ export class ManagedDeviceProvider implements DeviceProvider {
   ) {
     this.runner = deps.runner ?? nodeCommandRunner;
     this.env = deps.env ?? process.env;
+    this.pool = deps.pool ?? new DevicePool({ platform: 'android-tv', reuse: 'never' });
   }
 
   async acquire(spec: DeviceSpec, opts: DeviceAcquireOptions): Promise<DeviceLease> {
     const image = this.resolveImage(spec);
     const avd = avdName(image.model, image.api, image.tag);
+    const profile = this.profile(avd);
 
-    const idle = this.devices.find((d) => d.avd === avd && !d.leased);
-    if (idle && (await this.restore(idle))) return this.lease(idle, image.api);
-
+    const warm = await this.pool.adopt(profile, (d) => this.isRunning(d.address, avd));
+    if (warm) {
+      const device = this.track(warm, avd);
+      this.deps.log?.(`android-tv: adopted warm emulator ${device.serial}`);
+      return this.lease(device, image.api, true);
+    }
+    if (this.pool.keepsDevices) await this.stopOtherProfiles(avd, profile);
     await this.ensureCleanSnapshot(avd, image);
-    const device = await this.bootOrAdopt(avd, opts.parallelIndex);
-    return this.lease(device, image.api);
+    const device = await this.boot(avd, profile, opts.parallelIndex);
+    return this.lease(device, image.api, false);
   }
 
-  /**
-   * Restores a managed emulator to the clean snapshot (fast device reset). A console snapshot
-   * load takes seconds; emulators started `-read-only` refuse it on many emulator versions
-   * ("Snapshot load is disabled because "-read-only" was specified"), so those are restarted
-   * from the snapshot instead, which also takes seconds.
-   */
-  async reset(serial: string): Promise<void> {
-    const device = this.devices.find((d) => d.serial === serial);
-    const adb = this.adb(serial);
-    if (!device || !this.snapshotLoadRefused) {
-      try {
-        await adb.emu(['avd', 'snapshot', 'load', CLEAN_SNAPSHOT]);
-        await adb.waitForBoot(this.options.bootTimeoutMs ?? 300_000);
-        return;
-      } catch (err) {
-        if (!device) throw err;
-        if (/read-only/i.test(String((err as Error).message))) this.snapshotLoadRefused = true;
-        else this.deps.log?.(`android-tv: snapshot load on ${serial} failed, restarting it`);
-      }
-    }
-    await this.restart(device!);
-  }
-
+  /** Releases every device this provider still holds (see the lease's `release`). */
   async dispose(): Promise<void> {
-    const devices = this.devices.splice(0);
-    if (this.options.reuse) return;
-    await Promise.all(devices.map((d) => this.kill(d)));
+    await Promise.all([...this.devices].map((d) => this.releaseDevice(d)));
   }
 
   /**
-   * Resets a device before handing it out again. A device that can not be reset is killed and
-   * dropped, so the next acquisition boots a fresh one instead of failing on it again.
+   * What a warm emulator must match to be adopted: the AVD (and its directory), the window mode
+   * and the extra emulator arguments, all fixed at boot.
    */
-  private async restore(device: ManagedDevice): Promise<boolean> {
-    try {
-      await this.reset(device.serial);
-      return true;
-    } catch (err) {
-      this.deps.log?.(
-        `android-tv: dropping ${device.serial}, reset failed: ${(err as Error).message}`,
-      );
-      const i = this.devices.indexOf(device);
-      if (i >= 0) this.devices.splice(i, 1);
-      await this.kill(device);
-      return false;
+  private profile(avd: string): string {
+    const window = this.options.headless === false ? 'window' : 'no-window';
+    return [avd, this.avdHome, window, ...(this.options.emulatorArgs ?? [])].join('|');
+  }
+
+  private track(record: WarmDevice, avd: string): ManagedDevice {
+    const port = Number(record.meta.port);
+    const pid = typeof record.meta.pid === 'number' ? record.meta.pid : undefined;
+    const device: ManagedDevice = {
+      key: record.key,
+      avd,
+      serial: record.address,
+      port,
+      proc: undefined,
+      pid,
+    };
+    this.devices.push(device);
+    return device;
+  }
+
+  /** Whether `serial` is online and runs `avd`. */
+  private async isRunning(serial: string, avd: string): Promise<boolean> {
+    if (!(await this.runningEmulators()).includes(serial)) return false;
+    const name = await this.adb(serial)
+      .emu(['avd', 'name'], 10_000)
+      .catch(() => '');
+    return name.split(/\r?\n/)[0]?.trim() === avd;
+  }
+
+  /**
+   * Stops warm emulators of this AVD booted with another window mode or arguments (`--headed`
+   * now, headless before), so switching does not leave the old ones running beside new ones.
+   */
+  private async stopOtherProfiles(avd: string, profile: string): Promise<void> {
+    for (const record of await this.pool.list()) {
+      if (record.meta.avd !== avd || record.profile === profile) continue;
+      if (!(await this.pool.lock(record.key))) continue;
+      const current = await this.pool.get(record.key);
+      if (!current || !(await this.pool.canAdopt(current))) {
+        await this.pool.unlock(record.key);
+        continue;
+      }
+      this.deps.log?.(`android-tv: stopping ${current.address}, booted with other settings`);
+      const device = this.track(current, avd);
+      await this.stopDevice(device);
     }
   }
 
-  /** Stops an emulator with `emu kill` and waits for its process (SIGKILL after 30 s). */
-  private async kill(device: ManagedDevice): Promise<void> {
-    await this.adb(device.serial)
-      .run(['emu', 'kill'], { timeoutMs: 30_000 })
-      .catch(() => null);
-    const proc = device.proc;
-    if (!proc) return;
-    const exited = await Promise.race([
-      proc.exited.then(() => true),
-      new Promise<false>((r) => setTimeout(() => r(false), 30_000)),
-    ]);
-    if (!exited) proc.kill('SIGKILL');
-  }
-
-  private lease(device: ManagedDevice, api: string): DeviceLease {
-    device.leased = true;
+  private lease(device: ManagedDevice, api: string, adopted: boolean): DeviceLease {
     let released = false;
     return {
       id: `${device.avd}@${device.serial}`,
       platform: 'android-tv',
       address: device.serial,
-      meta: { avd: device.avd, port: device.port, api, snapshot: CLEAN_SNAPSHOT },
+      meta: { avd: device.avd, port: device.port, api, snapshot: CLEAN_SNAPSHOT, adopted },
       release: async () => {
         if (released) return;
         released = true;
-        device.leased = false;
+        await this.releaseDevice(device);
       },
     };
+  }
+
+  /** Keeps the emulator for the next worker, or stops it, as the reuse policy says. */
+  private async releaseDevice(device: ManagedDevice): Promise<void> {
+    const i = this.devices.indexOf(device);
+    if (i < 0) return;
+    this.devices.splice(i, 1);
+    if ((await this.pool.release(device.key)) === 'stop') await this.stopDevice(device);
+  }
+
+  /**
+   * Stops an emulator with `emu kill`, waits until it is gone (SIGKILL after 30 s) and drops it
+   * from the registry.
+   */
+  private async stopDevice(device: ManagedDevice): Promise<void> {
+    const i = this.devices.indexOf(device);
+    if (i >= 0) this.devices.splice(i, 1);
+    await this.adb(device.serial)
+      .run(['emu', 'kill'], { timeoutMs: 30_000 })
+      .catch(() => null);
+    if (device.proc) {
+      const exited = await Promise.race([
+        device.proc.exited.then(() => true),
+        new Promise<false>((r) => setTimeout(() => r(false), 30_000)),
+      ]);
+      if (!exited) device.proc.kill('SIGKILL');
+    } else {
+      await this.waitUntilGone(device).catch(() => {
+        if (device.pid) killPid(device.pid);
+      });
+    }
+    await this.pool.forget(device.key);
   }
 
   private get sdk(): AndroidSdk {
@@ -264,8 +309,8 @@ export class ManagedDeviceProvider implements DeviceProvider {
       this.deps.log?.(
         `android-tv: cold-booting ${avd} once to create the ${CLEAN_SNAPSHOT} snapshot`,
       );
-      const port = await this.findPort(0);
-      const proc = this.spawnEmulator(avd, port, ['-no-snapshot-load']);
+      const port = await this.claimPort(0);
+      const proc = this.spawnEmulator(avd, port, ['-no-snapshot-load'], false);
       const adb = this.adb(`emulator-${port}`);
       try {
         await this.waitForBootOrExit(adb, proc, avd);
@@ -278,6 +323,7 @@ export class ManagedDeviceProvider implements DeviceProvider {
         await adb.run(['emu', 'kill'], { timeoutMs: 30_000 }).catch(() => null);
         await Promise.race([proc.exited, new Promise((r) => setTimeout(r, 30_000))]);
         proc.kill('SIGKILL');
+        await this.pool.unlock(portKey(port));
       }
     });
   }
@@ -301,33 +347,33 @@ export class ManagedDeviceProvider implements DeviceProvider {
     }
   }
 
-  private async bootOrAdopt(avd: string, slot: number): Promise<ManagedDevice> {
-    if (this.options.reuse) {
-      const adopted = await this.adoptRunning(avd);
-      if (adopted) return adopted;
-    }
-    const port = await this.findPort(slot);
-    const proc = this.spawnEmulator(avd, port, READ_ONLY_BOOT);
-    const device: ManagedDevice = { avd, serial: `emulator-${port}`, port, proc, leased: false };
+  /** Boots a read-only instance from the clean snapshot on a leased port and registers it. */
+  private async boot(avd: string, profile: string, slot: number): Promise<ManagedDevice> {
+    const port = await this.claimPort(slot);
+    const serial = `emulator-${port}`;
+    const proc = this.spawnEmulator(avd, port, READ_ONLY_BOOT, this.pool.keepsDevices);
+    const device: ManagedDevice = { key: portKey(port), avd, serial, port, proc, pid: proc.pid };
     this.devices.push(device);
-    await this.waitForBootOrExit(this.adb(device.serial), proc, avd);
-    return device;
-  }
-
-  /** A running emulator of this AVD from a previous run that nobody here holds. */
-  private async adoptRunning(avd: string): Promise<ManagedDevice | null> {
-    for (const serial of await this.runningEmulators()) {
-      if (this.devices.some((d) => d.serial === serial)) continue;
-      const name = await this.adb(serial)
-        .emu(['avd', 'name'], 10_000)
-        .catch(() => '');
-      if (name.split(/\r?\n/)[0]?.trim() !== avd) continue;
-      const port = Number(serial.slice('emulator-'.length));
-      const device: ManagedDevice = { avd, serial, port, proc: undefined, leased: false };
-      this.devices.push(device);
-      if (await this.restore(device)) return device;
+    try {
+      await this.pool.register({
+        key: device.key,
+        address: serial,
+        profile,
+        stop: {
+          command: this.sdk.adb,
+          args: ['-s', serial, 'emu', 'kill'],
+          ...(this.env.ANDROID_ADB_SERVER_PORT
+            ? { env: { ANDROID_ADB_SERVER_PORT: this.env.ANDROID_ADB_SERVER_PORT } }
+            : {}),
+        },
+        meta: { avd, port, ...(proc.pid ? { pid: proc.pid } : {}) },
+      });
+      await this.waitForBootOrExit(this.adb(serial), proc, avd);
+    } catch (err) {
+      await this.stopDevice(device);
+      throw err;
     }
-    return null;
+    return device;
   }
 
   private async runningEmulators(): Promise<string[]> {
@@ -339,7 +385,11 @@ export class ManagedDeviceProvider implements DeviceProvider {
       .map(([serial]) => serial!);
   }
 
-  private async findPort(slot: number): Promise<number> {
+  /**
+   * Leases a free console port pair (console and adb), searching from `basePort + 2 * slot`.
+   * The port's lock keeps parallel workers and other checkouts off it while this one boots.
+   */
+  private async claimPort(slot: number): Promise<number> {
     const base = this.options.basePort ?? 5554;
     const taken = new Set([
       ...(await this.runningEmulators()),
@@ -348,7 +398,9 @@ export class ManagedDeviceProvider implements DeviceProvider {
     const isFree = this.deps.isPortFree ?? isPortFree;
     for (let port = base + 2 * slot; port <= MAX_PORT; port += 2) {
       if (taken.has(`emulator-${port}`)) continue;
+      if (!(await this.pool.lock(portKey(port)))) continue;
       if ((await isFree(port)) && (await isFree(port + 1))) return port;
+      await this.pool.unlock(portKey(port));
     }
     throw androidError(
       'ANDROID_EMULATOR_FAILED',
@@ -360,7 +412,16 @@ export class ManagedDeviceProvider implements DeviceProvider {
     );
   }
 
-  private spawnEmulator(avd: string, port: number, extra: readonly string[]): SpawnedProcess {
+  /**
+   * Starts an emulator with its output in a log file (never piped through this process).
+   * `detached` lets it outlive the worker, and a Ctrl+C in the terminal, to stay warm.
+   */
+  private spawnEmulator(
+    avd: string,
+    port: number,
+    extra: readonly string[],
+    detached: boolean,
+  ): SpawnedProcess {
     const args = [
       '-avd',
       avd,
@@ -375,7 +436,7 @@ export class ManagedDeviceProvider implements DeviceProvider {
     this.deps.log?.(`android-tv: starting emulator ${avd} on port ${port}`);
     return this.runner.spawn(this.sdk.emulator, args, {
       env: { ...this.env, ANDROID_AVD_HOME: this.avdHome },
-      detached: this.options.reuse ?? false,
+      detached,
       logFile: join(this.avdHome, `${avd}.avd`, `toets-emulator-${port}.log`),
     });
   }
@@ -400,16 +461,6 @@ export class ManagedDeviceProvider implements DeviceProvider {
     }
   }
 
-  /** Boots the emulator again from the clean snapshot, on the same port (same serial). */
-  private async restart(device: ManagedDevice): Promise<void> {
-    this.deps.log?.(`android-tv: restarting ${device.serial} from the ${CLEAN_SNAPSHOT} snapshot`);
-    await this.kill(device);
-    await this.waitUntilGone(device);
-    const proc = this.spawnEmulator(device.avd, device.port, READ_ONLY_BOOT);
-    device.proc = proc;
-    await this.waitForBootOrExit(this.adb(device.serial), proc, device.avd);
-  }
-
   /** Waits until adb no longer lists the emulator and its console ports are free. */
   private async waitUntilGone(device: ManagedDevice, timeoutMs = 30_000): Promise<void> {
     const isFree = this.deps.isPortFree ?? isPortFree;
@@ -420,7 +471,7 @@ export class ManagedDeviceProvider implements DeviceProvider {
       if (Date.now() > deadline) {
         throw androidError(
           'ANDROID_EMULATOR_FAILED',
-          `Emulator ${device.serial} did not stop within ${timeoutMs}ms to restart.`,
+          `Emulator ${device.serial} did not stop within ${timeoutMs}ms.`,
           {
             hint: `Stop it by hand (\`adb -s ${device.serial} emu kill\`) and run again.`,
             docs: DOCS.devices,
@@ -435,6 +486,19 @@ export class ManagedDeviceProvider implements DeviceProvider {
 /** AVD name for an image: `toets_tv_1080p_api33_android-tv`. */
 export function avdName(model: string, api: string, tag: string): string {
   return `toets_${model}_api${api}_${tag}`.replace(/[^\w.-]/g, '_');
+}
+
+/** Registry key and lease lock of the emulator on a console port. */
+function portKey(port: number): string {
+  return `android-tv:${port}`;
+}
+
+function killPid(pid: number): void {
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch {
+    // Already gone.
+  }
 }
 
 function isPortFree(port: number): Promise<boolean> {

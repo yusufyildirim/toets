@@ -2,8 +2,14 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
-import { ToetsError, Key, type DriverModule } from '../src/index.js';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  DevicePool,
+  ToetsError,
+  Key,
+  type DeviceProviderContext,
+  type DriverModule,
+} from '../src/index.js';
 import {
   describeKeyOverride,
   importUserModule,
@@ -86,6 +92,29 @@ describe('selectDeviceProvider', () => {
   it('uses the driver provider by default and needs none for web', () => {
     expect(selectDeviceProvider(undefined, fakeModule('web'))).toBeUndefined();
     expect(selectDeviceProvider(undefined, fakeModule('tvos', true))).toBeDefined();
+  });
+
+  it('hands managed providers a device pool with the reuse policy in effect', () => {
+    const seen: (DeviceProviderContext | undefined)[] = [];
+    const module: DriverModule = {
+      ...fakeModule('android-tv'),
+      createDeviceProvider: (_options, ctx) => {
+        seen.push(ctx);
+        return { acquire: () => Promise.reject(new Error('unused')), dispose: async () => {} };
+      },
+    };
+    vi.stubEnv('CI', '');
+    vi.stubEnv('TOETS_REUSE', '');
+    selectDeviceProvider(undefined, module, {}, { headless: false });
+    selectDeviceProvider({ mode: 'managed', reuse: 'always' }, module);
+    vi.stubEnv('TOETS_REUSE', 'never');
+    selectDeviceProvider({ mode: 'managed', reuse: 'always' }, module);
+    vi.unstubAllEnvs();
+    expect(seen.map((c) => [c?.pool?.platform, c?.pool?.reuse, c?.headless])).toEqual([
+      ['android-tv', 'session', false],
+      ['android-tv', 'always', undefined],
+      ['android-tv', 'never', undefined],
+    ]);
   });
 
   it('fails when managed devices are requested from a driver without a provider', () => {
@@ -187,7 +216,10 @@ describe('RunningTarget', () => {
     await expect(RunningTarget.start({ driver: module, headless: false }, ctx())).rejects.toThrow(
       'stop here',
     );
-    expect(seen).toEqual({ provider: { headless: false }, driver: false });
+    expect(seen).toEqual({
+      provider: { headless: false, pool: expect.any(DevicePool) },
+      driver: false,
+    });
   });
 
   it('passes the mock settings to the server factory', async () => {

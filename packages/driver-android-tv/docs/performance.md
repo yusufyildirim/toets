@@ -18,7 +18,7 @@ Host-side wall time per driver call, measured by the integration test (`test/int
 | `reset` (`pm clear`)                             | 0.16 s  | -      |
 | `start` (Appium server + session, app installed) | 6 s     | -      |
 
-The first `start` on a fresh emulator also installs the UiAutomator2 server APKs (tens of seconds). A hold costs about 1 s on top of `holdMs` because the helper JVM starts per hold.
+The first `start` on a fresh emulator also installs the UiAutomator2 server APKs (tens of seconds). `start` overlaps the Appium server start with device preparation (boot wait, app install), and skips the app install when the same `.apk` is still installed on a warm emulator, so a warm rerun pays only the session. A hold costs about 1 s on top of `holdMs` because the helper JVM starts per hold.
 
 ## What toets changes in UiAutomator2
 

@@ -13,7 +13,8 @@ import { keyboards } from './keyboards.js';
  *
  * Devices: `TOETS_DEVICES=<address>` (an emulator serial like `emulator-5554`, a simulator UDID)
  * uses already running devices (a lease broker, Android Studio); without it toets boots and
- * manages emulators/simulators itself.
+ * manages emulators/simulators itself. Managed devices stay warm for one CLI run or a whole UI
+ * mode session (`TOETS_REUSE=always` keeps them across runs, `never` starts cold, as on CI).
  */
 const devices: DeviceSelection = process.env.TOETS_DEVICES ? { mode: 'external' } : 'managed';
 const android = {

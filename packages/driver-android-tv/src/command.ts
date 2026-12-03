@@ -1,5 +1,5 @@
 import { spawn as nodeSpawn } from 'node:child_process';
-import { createWriteStream } from 'node:fs';
+import { closeSync, createWriteStream, openSync } from 'node:fs';
 import { androidError } from './errors.js';
 
 /** Outcome of a finished command. A non-zero `exitCode` is an answer, not an exception. */
@@ -21,9 +21,15 @@ export interface SpawnOptions {
   readonly env?: NodeJS.ProcessEnv;
   /** Receives stdout and stderr line by line. */
   readonly onLine?: (line: string, stream: 'stdout' | 'stderr') => void;
-  /** Appends stdout and stderr to this file. */
+  /**
+   * Appends stdout and stderr to this file. Without `onLine` the file is the process's own
+   * output (no pipe through this process), so it keeps running when this process exits.
+   */
   readonly logFile?: string;
-  /** Let the process outlive this one (emulators kept for reuse). */
+  /**
+   * Run in its own process group, so it outlives this process and a Ctrl+C in its terminal
+   * (warm emulators). Combine with `logFile`: a piped output dies with this process.
+   */
   readonly detached?: boolean;
 }
 
@@ -97,6 +103,7 @@ export const nodeCommandRunner: CommandRunner = {
   },
 
   spawn(file, args, opts = {}) {
+    if (opts.logFile && !opts.onLine) return spawnToFile(file, args, opts.logFile, opts);
     const log = opts.logFile ? createWriteStream(opts.logFile, { flags: 'a' }) : undefined;
     const child = nodeSpawn(file, args, {
       env: opts.env ?? process.env,
@@ -139,6 +146,43 @@ export const nodeCommandRunner: CommandRunner = {
     };
   },
 };
+
+/**
+ * Spawns with stdout and stderr going straight to a file. Nothing is piped through this
+ * process, so the child never gets a broken pipe (SIGPIPE) when this process exits.
+ */
+function spawnToFile(
+  file: string,
+  args: readonly string[],
+  logFile: string,
+  opts: SpawnOptions,
+): SpawnedProcess {
+  const fd = openSync(logFile, 'a');
+  const child = (() => {
+    try {
+      return nodeSpawn(file, args, {
+        env: opts.env ?? process.env,
+        stdio: ['ignore', fd, fd],
+        detached: opts.detached ?? false,
+      });
+    } finally {
+      // The child has its own copy of the descriptor.
+      closeSync(fd);
+    }
+  })();
+  if (opts.detached) child.unref();
+  const exited = new Promise<number | null>((resolve) => {
+    child.on('error', () => resolve(-1));
+    child.on('exit', (code) => resolve(code));
+  });
+  return {
+    pid: child.pid,
+    exited,
+    kill: (signal = 'SIGTERM') => {
+      if (child.exitCode === null && child.signalCode === null) child.kill(signal);
+    },
+  };
+}
 
 /** Renders a command for error messages. */
 export function formatCommand(file: string, args: readonly string[]): string {

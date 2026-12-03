@@ -50,14 +50,18 @@ describe('platforms', () => {
       model: 'tv_1080p',
       remote: 'fire-tv',
       logcat: 'all',
-      managed: { reuse: true },
+      managed: { emulatorArgs: ['-gpu', 'host'] },
       app: { activity: '.Main' },
       toets: { sdk: true },
     });
     expect(project).toMatchObject({ name: 'fire-tv', retries: 2, timeout: 60_000 });
     expect(project).not.toHaveProperty('remote');
     expect(toetsOf(project)).toMatchObject({
-      driverOptions: { remote: 'fire-tv', logcat: 'all', managed: { reuse: true } },
+      driverOptions: {
+        remote: 'fire-tv',
+        logcat: 'all',
+        managed: { emulatorArgs: ['-gpu', 'host'] },
+      },
       device: { model: 'tv_1080p' },
       app: { activity: '.Main' },
       options: { sdk: true },
@@ -101,6 +105,27 @@ describe('defineConfig', () => {
       timeouts: { actionMs: 3000, sdkConnectMs: 30_000 },
     });
     expect(plain).toEqual({ name: 'plain' });
+  });
+
+  it('runs the toets device session before the global setup of the config', () => {
+    const session = expect.stringMatching(/[\\/]session\.(ts|js)$/);
+    expect(defineConfig({}).globalSetup).toEqual([session]);
+    expect(defineConfig({ globalSetup: './setup.ts' }).globalSetup).toEqual([
+      session,
+      './setup.ts',
+    ]);
+    expect(defineConfig({ globalSetup: ['./a.ts', './b.ts'] }).globalSetup).toEqual([
+      session,
+      './a.ts',
+      './b.ts',
+    ]);
+  });
+
+  it('accepts a reuse policy for managed devices', () => {
+    const [tvos] = defineConfig({
+      projects: [platforms.tvOS({ devices: { mode: 'managed', reuse: 'always' } })],
+    }).projects!;
+    expect(toetsOf(tvos).devices).toEqual({ mode: 'managed', reuse: 'always' });
   });
 
   it('merges mock settings key by key into projects', () => {

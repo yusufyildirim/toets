@@ -1,15 +1,19 @@
 import {
+  DevicePool,
   leaseEnvironment,
+  withFileLock,
   type DeviceLease,
   type DeviceProvider,
   type DeviceSpec,
 } from '@toets/core';
+import { join } from 'node:path';
 import { defaultRunner, type CommandRunner } from './command.js';
 import { DOCS, TvosErrorCode, tvosError } from './errors.js';
 import {
   Simctl,
   isTvosRuntime,
   versionFromRuntimeId,
+  type SimDevice,
   type SimDeviceType,
   type SimRuntime,
 } from './simctl.js';
@@ -24,13 +28,13 @@ export const DEFAULT_TVOS_MODELS: readonly string[] = [
 ];
 
 const DEFAULT_BOOT_TIMEOUT_MS = 300_000;
+/** Simulator slots (`-w0` ... `-w15`) a worker tries when its own is held elsewhere. */
+const MAX_SLOTS = 16;
 
 /** Options of the `managed` device provider. */
 export interface TvosManagedDeviceOptions {
   /** CoreSimulator device set to create simulators in. Default: Xcode's default set. */
   readonly deviceSet?: string;
-  /** Keep simulators booted after the run for faster local iterations. Default `false`. */
-  readonly keepBooted?: boolean;
   /** Maximum time to boot one simulator. Default 300000 (cold boots on CI are slow). */
   readonly bootTimeoutMs?: number;
   /**
@@ -53,15 +57,22 @@ export interface TvosSimulator {
 
 /**
  * The `managed` provider: creates (once) and boots one Apple TV simulator per worker, named
- * `<prefix>-<model>-<os>-w<parallelIndex>`, and reuses it on later runs. `spec.model` is an
- * exact simulator device type name; `spec.osVersion` a tvOS version prefix (`18` matches
- * `18.4`). The newest matching runtime wins.
+ * `<prefix>-<model>-<os>-w<slot>`, and keeps it warm across workers and runs as the reuse
+ * policy allows (see `DevicePool` in `@toets/core`). `spec.model` is an exact simulator device
+ * type name; `spec.osVersion` a tvOS version prefix (`18` matches `18.4`). The newest matching
+ * runtime wins.
+ *
+ * A worker takes slot `w<parallelIndex>`, or the next free one when another worker, session or
+ * checkout holds it (its lease lock), so simulators are never shared. A simulator booted by
+ * someone else (no registry record: a person, another tool) is used as it is and never shut
+ * down.
  */
 export function createManagedDeviceProvider(
   options: TvosManagedDeviceOptions = {},
-  deps: { readonly runner?: CommandRunner } = {},
+  deps: { readonly runner?: CommandRunner; readonly pool?: DevicePool } = {},
 ): DeviceProvider {
   const simctl = new Simctl(options.deviceSet, deps.runner ?? defaultRunner);
+  const pool = deps.pool ?? new DevicePool({ platform: 'tvos', reuse: 'never' });
   const bootTimeoutMs = options.bootTimeoutMs ?? DEFAULT_BOOT_TIMEOUT_MS;
   const prefix = options.namePrefix ?? 'toets';
   if (!/^toets(-|$)/.test(prefix)) {
@@ -74,7 +85,30 @@ export function createManagedDeviceProvider(
       },
     );
   }
-  const bootedByUs = new Set<string>();
+  /** Leased simulators: registry key -> whether toets booted it (and may shut it down). */
+  const held = new Map<string, { readonly udid: string; readonly owned: boolean }>();
+
+  const release = async (key: string): Promise<void> => {
+    const sim = held.get(key);
+    if (!sim) return;
+    held.delete(key);
+    if (!sim.owned) return pool.unlock(key);
+    if ((await pool.release(key)) === 'keep') return;
+    await simctl.shutdown(sim.udid).catch(() => {});
+    await pool.forget(key);
+  };
+
+  /** The simulator named `name`, created when missing (once, across processes). */
+  const findOrCreate = async (name: string, type: SimDeviceType, runtime: SimRuntime) => {
+    const find = (devices: readonly SimDevice[]) =>
+      devices.find((d) => d.name === name && d.runtimeId === runtime.identifier && d.isAvailable);
+    return withFileLock(join(pool.stateDir, 'locks', 'tvos-create'), async () => {
+      const existing = find(await simctl.listDevices());
+      if (existing) return existing;
+      const udid = await simctl.create(name, type.identifier, runtime.identifier);
+      return { udid, name, state: 'Shutdown', isAvailable: true, runtimeId: runtime.identifier };
+    });
+  };
 
   return {
     async acquire(spec: DeviceSpec, { parallelIndex }): Promise<DeviceLease> {
@@ -85,34 +119,74 @@ export function createManagedDeviceProvider(
       ]);
       const runtime = pickRuntime(runtimes, spec.osVersion);
       const type = pickDeviceType(types, runtime, spec.model);
-      const name = `${prefix}-${slug(type.name)}-${runtime.version}-w${parallelIndex}`;
-      const existing = devices.find(
-        (d) => d.name === name && d.runtimeId === runtime.identifier && d.isAvailable,
-      );
-      const udid =
-        existing?.udid ?? (await simctl.create(name, type.identifier, runtime.identifier));
-      if (existing?.state !== 'Booted') bootedByUs.add(udid);
-      await boot(simctl, udid, bootTimeoutMs);
-      return {
-        id: `tvos:${udid}`,
-        platform: 'tvos',
-        address: udid,
-        meta: {
-          name,
-          model: type.name,
-          osVersion: runtime.version,
-          runtimeId: runtime.identifier,
-          ...(options.deviceSet ? { deviceSet: options.deviceSet } : {}),
+      const base = `${prefix}-${slug(type.name)}-${runtime.version}`;
+      const slots = [parallelIndex, ...Array.from({ length: MAX_SLOTS }, (_, i) => i)];
+      for (const slot of new Set(slots)) {
+        const name = `${base}-w${slot}`;
+        const listed = devices.find(
+          (d) => d.name === name && d.runtimeId === runtime.identifier && d.isAvailable,
+        );
+        const sim = listed ?? (await findOrCreate(name, type, runtime));
+        const key = `tvos:${sim.udid}`;
+        if (!(await pool.lock(key))) continue;
+        const record = await pool.get(key);
+        if (record && !(await pool.canAdopt(record))) {
+          // Warm for another live session (UI mode in another checkout): not ours to take.
+          await pool.unlock(key);
+          continue;
+        }
+        const booted = sim.state === 'Booted';
+        let owned = true;
+        let adopted = false;
+        try {
+          if (record && booted && pool.reuse !== 'never') {
+            await pool.retag(record);
+            adopted = true;
+          } else if (!record && booted) {
+            owned = false;
+          } else {
+            // `never` boots every worker a fresh simulator, so a warm one restarts.
+            if (booted) await simctl.shutdown(sim.udid).catch(() => {});
+            await pool.register({
+              key,
+              address: sim.udid,
+              profile: `${base}|${options.deviceSet ?? ''}`,
+              stop: { command: 'xcrun', args: simctl.args(['shutdown', sim.udid]) },
+              meta: { name },
+            });
+            await boot(simctl, sim.udid, bootTimeoutMs);
+          }
+        } catch (err) {
+          await pool.forget(key);
+          throw err;
+        }
+        held.set(key, { udid: sim.udid, owned });
+        return {
+          id: key,
+          platform: 'tvos',
+          address: sim.udid,
+          meta: {
+            name,
+            model: type.name,
+            osVersion: runtime.version,
+            runtimeId: runtime.identifier,
+            adopted,
+            ...(options.deviceSet ? { deviceSet: options.deviceSet } : {}),
+          },
+          release: () => release(key),
+        };
+      }
+      throw tvosError(
+        TvosErrorCode.NO_FREE_SIMULATOR,
+        `All ${MAX_SLOTS} ${base} simulators are held by other workers or sessions.`,
+        {
+          hint: 'Lower the worker count, end other toets sessions (UI mode, watch) on this machine, or give this checkout its own `managed.namePrefix`.',
+          docs: DOCS.simulators,
         },
-        // The simulator stays booted for the next acquire of this worker; dispose shuts down.
-        release: async () => {},
-      };
+      );
     },
     async dispose(): Promise<void> {
-      if (options.keepBooted) return;
-      const udids = [...bootedByUs];
-      bootedByUs.clear();
-      await Promise.allSettled(udids.map((udid) => simctl.shutdown(udid)));
+      await Promise.allSettled([...held.keys()].map(release));
     },
   };
 }

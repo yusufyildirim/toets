@@ -1,4 +1,7 @@
-import type { DeviceLease } from '@toets/core';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DevicePool, type DeviceLease, type DeviceReuse } from '@toets/core';
 import { describe, expect, it } from 'vitest';
 import {
   createManagedDeviceProvider,
@@ -35,10 +38,20 @@ function managedRunner(devices: Parameters<typeof devicesJson>[0] = {}) {
     .on(' create ', { stdout: 'NEW-UDID\n' });
 }
 
+const W0 = 'toets-apple-tv-4k-3rd-generation-at-1080p-27.2-w0';
+const W1 = 'toets-apple-tv-4k-3rd-generation-at-1080p-27.2-w1';
+
+/** Pools sharing one registry, like worker processes on one machine. */
+function pools() {
+  const stateDir = mkdtempSync(join(tmpdir(), 'toets-state-'));
+  return (reuse: DeviceReuse, session: string | null = 's1') =>
+    new DevicePool({ platform: 'tvos', reuse, session, stateDir });
+}
+
 describe('managed device provider', () => {
   it('creates and boots one simulator per worker on the newest tvOS runtime', async () => {
     const runner = managedRunner();
-    const provider = createManagedDeviceProvider({}, { runner });
+    const provider = createManagedDeviceProvider({}, { runner, pool: pools()('never') });
     const lease = await provider.acquire(
       { platform: 'tvos' },
       { workerIndex: 2, parallelIndex: 2 },
@@ -63,7 +76,7 @@ describe('managed device provider', () => {
   it('reuses an existing simulator and leaves one it did not boot running', async () => {
     const name = 'toets-apple-tv-4k-3rd-generation-at-1080p-27.2-w0';
     const runner = managedRunner({ [TVOS_RUNTIME]: [{ udid: 'OLD', name, state: 'Booted' }] });
-    const provider = createManagedDeviceProvider({}, { runner });
+    const provider = createManagedDeviceProvider({}, { runner, pool: pools()('never') });
     const lease = await provider.acquire(
       { platform: 'tvos' },
       { workerIndex: 0, parallelIndex: 0 },
@@ -76,18 +89,77 @@ describe('managed device provider', () => {
     expect(runner.lines().some((l) => l.includes('simctl shutdown'))).toBe(false);
   });
 
-  it('shuts down simulators it booted on dispose unless keepBooted', async () => {
+  it('shuts down simulators it booted when released under never', async () => {
     const runner = managedRunner();
-    const provider = createManagedDeviceProvider({}, { runner });
+    const provider = createManagedDeviceProvider({}, { runner, pool: pools()('never') });
     await provider.acquire({ platform: 'tvos' }, { workerIndex: 0, parallelIndex: 0 });
     await provider.dispose();
     expect(runner.lines()).toContain('xcrun simctl shutdown NEW-UDID');
+  });
 
-    const keep = managedRunner();
-    const kept = createManagedDeviceProvider({ keepBooted: true }, { runner: keep });
-    await kept.acquire({ platform: 'tvos' }, { workerIndex: 0, parallelIndex: 0 });
-    await kept.dispose();
-    expect(keep.lines().some((l) => l.includes('shutdown'))).toBe(false);
+  it('keeps simulators booted under session and the next worker adopts them', async () => {
+    const pool = pools();
+    const runner = managedRunner();
+    const first = createManagedDeviceProvider({}, { runner, pool: pool('session') });
+    await first.acquire({ platform: 'tvos' }, { workerIndex: 0, parallelIndex: 0 });
+    await first.dispose();
+    expect(runner.lines().some((l) => l.includes('shutdown'))).toBe(false);
+    expect(await pool('session').list()).toMatchObject([
+      {
+        key: 'tvos:NEW-UDID',
+        session: 's1',
+        stop: { command: 'xcrun', args: ['simctl', 'shutdown', 'NEW-UDID'] },
+      },
+    ]);
+
+    const warm = managedRunner({
+      [TVOS_RUNTIME]: [{ udid: 'NEW-UDID', name: W0, state: 'Booted' }],
+    });
+    const next = createManagedDeviceProvider({}, { runner: warm, pool: pool('session') });
+    const lease = await next.acquire({ platform: 'tvos' }, { workerIndex: 1, parallelIndex: 0 });
+    expect(lease).toMatchObject({ address: 'NEW-UDID', meta: { adopted: true } });
+    expect(warm.lines().some((l) => l.includes('bootstatus'))).toBe(false);
+  });
+
+  it('restarts a warm simulator under never', async () => {
+    const pool = pools();
+    const runner = managedRunner();
+    const first = createManagedDeviceProvider({}, { runner, pool: pool('always') });
+    await first.acquire({ platform: 'tvos' }, { workerIndex: 0, parallelIndex: 0 });
+    await first.dispose();
+    const warm = managedRunner({
+      [TVOS_RUNTIME]: [{ udid: 'NEW-UDID', name: W0, state: 'Booted' }],
+    });
+    const fresh = createManagedDeviceProvider({}, { runner: warm, pool: pool('never') });
+    const lease = await fresh.acquire({ platform: 'tvos' }, { workerIndex: 0, parallelIndex: 0 });
+    expect(lease.meta).toMatchObject({ adopted: false });
+    expect(warm.lines()).toEqual(
+      expect.arrayContaining([
+        'xcrun simctl shutdown NEW-UDID',
+        'xcrun simctl bootstatus NEW-UDID -b',
+      ]),
+    );
+  });
+
+  it('takes the next slot when another worker or live session holds the simulator', async () => {
+    const pool = pools();
+    const devices = {
+      [TVOS_RUNTIME]: [
+        { udid: 'A', name: W0, state: 'Booted' },
+        { udid: 'B', name: W1, state: 'Shutdown' },
+      ],
+    };
+    const holder = createManagedDeviceProvider(
+      {},
+      { runner: managedRunner(devices), pool: pool('session') },
+    );
+    await holder.acquire({ platform: 'tvos' }, { workerIndex: 0, parallelIndex: 0 });
+    const other = createManagedDeviceProvider(
+      {},
+      { runner: managedRunner(devices), pool: pool('session', 's2') },
+    );
+    const lease = await other.acquire({ platform: 'tvos' }, { workerIndex: 0, parallelIndex: 0 });
+    expect(lease.address).toBe('B');
   });
 
   it('honors model, osVersion and a custom device set', async () => {
@@ -115,7 +187,10 @@ describe('managed device provider', () => {
   });
 
   it('explains a missing runtime or model', async () => {
-    const provider = createManagedDeviceProvider({}, { runner: managedRunner() });
+    const provider = createManagedDeviceProvider(
+      {},
+      { runner: managedRunner(), pool: pools()('never') },
+    );
     await expect(
       provider.acquire({ platform: 'tvos', osVersion: '19' }, { workerIndex: 0, parallelIndex: 0 }),
     ).rejects.toMatchObject({
@@ -136,7 +211,10 @@ describe('managed device provider', () => {
 
   it('reports a failed boot with a timeout hint', async () => {
     const runner = managedRunner().on('xcrun simctl bootstatus', { exitCode: 1, stderr: 'boom' });
-    const provider = createManagedDeviceProvider({ bootTimeoutMs: 5 }, { runner });
+    const provider = createManagedDeviceProvider(
+      { bootTimeoutMs: 5 },
+      { runner, pool: pools()('never') },
+    );
     await expect(
       provider.acquire({ platform: 'tvos' }, { workerIndex: 0, parallelIndex: 0 }),
     ).rejects.toMatchObject({
