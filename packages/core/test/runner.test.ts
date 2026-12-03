@@ -105,15 +105,23 @@ describe('selectDeviceProvider', () => {
     };
     vi.stubEnv('CI', '');
     vi.stubEnv('TOETS_REUSE', '');
+    vi.stubEnv('TOETS_SESSION', 'run-1');
     selectDeviceProvider(undefined, module, {}, { headless: false });
     selectDeviceProvider({ mode: 'managed', reuse: 'always' }, module);
     vi.stubEnv('TOETS_REUSE', 'never');
     selectDeviceProvider({ mode: 'managed', reuse: 'always' }, module);
+    // Without a session (no defineConfig, the MCP server) `session` acts as `never`.
+    vi.stubEnv('TOETS_REUSE', '');
+    vi.stubEnv('TOETS_SESSION', '');
+    selectDeviceProvider(undefined, module);
     vi.unstubAllEnvs();
-    expect(seen.map((c) => [c?.pool?.platform, c?.pool?.reuse, c?.headless])).toEqual([
-      ['android-tv', 'session', false],
-      ['android-tv', 'always', undefined],
-      ['android-tv', 'never', undefined],
+    expect(
+      seen.map((c) => [c?.pool?.platform, c?.pool?.reuse, c?.pool?.session, c?.headless]),
+    ).toEqual([
+      ['android-tv', 'session', 'run-1', false],
+      ['android-tv', 'always', 'run-1', undefined],
+      ['android-tv', 'never', 'run-1', undefined],
+      ['android-tv', 'never', null, undefined],
     ]);
   });
 

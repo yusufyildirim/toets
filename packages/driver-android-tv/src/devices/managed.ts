@@ -73,7 +73,7 @@ export interface ManagedDeviceDeps {
 }
 
 interface ManagedDevice {
-  /** Registry key and lease lock: `android-tv:<console port>`. */
+  /** Registry key, lease lock and journal: `android-tv:emulator-<console port>`. */
   readonly key: string;
   readonly avd: string;
   readonly serial: string;
@@ -142,19 +142,17 @@ export class ManagedDeviceProvider implements DeviceProvider {
    */
   private profile(avd: string): string {
     const window = this.options.headless === false ? 'window' : 'no-window';
-    return [avd, this.avdHome, window, ...(this.options.emulatorArgs ?? [])].join('|');
+    return JSON.stringify([avd, this.avdHome, window, ...(this.options.emulatorArgs ?? [])]);
   }
 
   private track(record: WarmDevice, avd: string): ManagedDevice {
-    const port = Number(record.meta.port);
-    const pid = typeof record.meta.pid === 'number' ? record.meta.pid : undefined;
     const device: ManagedDevice = {
       key: record.key,
       avd,
       serial: record.address,
-      port,
+      port: Number(record.meta.port),
       proc: undefined,
-      pid,
+      pid: record.pid,
     };
     this.devices.push(device);
     return device;
@@ -172,13 +170,19 @@ export class ManagedDeviceProvider implements DeviceProvider {
   /**
    * Stops warm emulators of this AVD booted with another window mode or arguments (`--headed`
    * now, headless before), so switching does not leave the old ones running beside new ones.
+   * Emulators kept under `always` are left alone unless this run is under `always` too.
    */
   private async stopOtherProfiles(avd: string, profile: string): Promise<void> {
+    const stoppable = async (d: WarmDevice) =>
+      d.meta.avd === avd &&
+      d.profile !== profile &&
+      (d.reuse !== 'always' || this.pool.reuse === 'always') &&
+      (await this.pool.mayTake(d));
     for (const record of await this.pool.list()) {
-      if (record.meta.avd !== avd || record.profile === profile) continue;
-      if (!(await this.pool.lock(record.key))) continue;
+      if (!(await stoppable(record)) || !(await this.pool.lock(record.key))) continue;
+      // Decide again on the record as it is now that it is ours.
       const current = await this.pool.get(record.key);
-      if (!current || !(await this.pool.canAdopt(current))) {
+      if (!current || !(await stoppable(current))) {
         await this.pool.unlock(record.key);
         continue;
       }
@@ -212,8 +216,9 @@ export class ManagedDeviceProvider implements DeviceProvider {
   }
 
   /**
-   * Stops an emulator with `emu kill`, waits until it is gone (SIGKILL after 30 s) and drops it
-   * from the registry.
+   * Stops an emulator with `emu kill`, waits until it is gone (SIGKILL to its process group
+   * after 30 s) and drops it from the registry. When it can not be confirmed gone, its record
+   * stays (the session end retries) and only its lock is released.
    */
   private async stopDevice(device: ManagedDevice): Promise<void> {
     const i = this.devices.indexOf(device);
@@ -221,18 +226,29 @@ export class ManagedDeviceProvider implements DeviceProvider {
     await this.adb(device.serial)
       .run(['emu', 'kill'], { timeoutMs: 30_000 })
       .catch(() => null);
+    let gone: boolean;
     if (device.proc) {
-      const exited = await Promise.race([
-        device.proc.exited.then(() => true),
-        new Promise<false>((r) => setTimeout(() => r(false), 30_000)),
-      ]);
-      if (!exited) device.proc.kill('SIGKILL');
+      const exited = device.proc.exited.then(() => true);
+      if (!(await within(exited, 30_000, false))) {
+        device.proc.kill('SIGKILL');
+        if (device.pid) killGroup(device.pid);
+      }
+      gone = await within(exited, 5_000, false);
     } else {
-      await this.waitUntilGone(device).catch(() => {
-        if (device.pid) killPid(device.pid);
-      });
+      gone = await this.waitUntilGone(device).then(
+        () => true,
+        async () => {
+          if (!device.pid) return false;
+          killGroup(device.pid);
+          return this.waitUntilGone(device, 5_000).then(
+            () => true,
+            () => false,
+          );
+        },
+      );
     }
-    await this.pool.forget(device.key);
+    if (gone) await this.pool.forget(device.key);
+    else await this.pool.unlock(device.key);
   }
 
   private get sdk(): AndroidSdk {
@@ -310,9 +326,10 @@ export class ManagedDeviceProvider implements DeviceProvider {
         `android-tv: cold-booting ${avd} once to create the ${CLEAN_SNAPSHOT} snapshot`,
       );
       const port = await this.claimPort(0);
-      const proc = this.spawnEmulator(avd, port, ['-no-snapshot-load'], false);
+      let proc: SpawnedProcess | undefined;
       const adb = this.adb(`emulator-${port}`);
       try {
+        proc = this.spawnEmulator(avd, port, ['-no-snapshot-load'], false);
         await this.waitForBootOrExit(adb, proc, avd);
         // Let the launcher and boot-time jobs settle so the snapshot starts quiet, then re-verify
         // system_server is still healthy before persisting the clean snapshot.
@@ -320,9 +337,11 @@ export class ManagedDeviceProvider implements DeviceProvider {
         await this.waitForBootOrExit(adb, proc, avd);
         await adb.emu(['avd', 'snapshot', 'save', CLEAN_SNAPSHOT]);
       } finally {
-        await adb.run(['emu', 'kill'], { timeoutMs: 30_000 }).catch(() => null);
-        await Promise.race([proc.exited, new Promise((r) => setTimeout(r, 30_000))]);
-        proc.kill('SIGKILL');
+        if (proc) {
+          await adb.run(['emu', 'kill'], { timeoutMs: 30_000 }).catch(() => null);
+          await within(proc.exited, 30_000, null);
+          proc.kill('SIGKILL');
+        }
         await this.pool.unlock(portKey(port));
       }
     });
@@ -351,7 +370,13 @@ export class ManagedDeviceProvider implements DeviceProvider {
   private async boot(avd: string, profile: string, slot: number): Promise<ManagedDevice> {
     const port = await this.claimPort(slot);
     const serial = `emulator-${port}`;
-    const proc = this.spawnEmulator(avd, port, READ_ONLY_BOOT, this.pool.keepsDevices);
+    let proc: SpawnedProcess;
+    try {
+      proc = this.spawnEmulator(avd, port, READ_ONLY_BOOT, this.pool.keepsDevices);
+    } catch (err) {
+      await this.pool.unlock(portKey(port));
+      throw err;
+    }
     const device: ManagedDevice = { key: portKey(port), avd, serial, port, proc, pid: proc.pid };
     this.devices.push(device);
     try {
@@ -366,7 +391,10 @@ export class ManagedDeviceProvider implements DeviceProvider {
             ? { env: { ANDROID_ADB_SERVER_PORT: this.env.ANDROID_ADB_SERVER_PORT } }
             : {}),
         },
-        meta: { avd, port, ...(proc.pid ? { pid: proc.pid } : {}) },
+        ...(proc.pid ? { pid: proc.pid } : {}),
+        // Read-only boots from the clean snapshot: nothing done to it survives a stop.
+        resetsOnStop: true,
+        meta: { avd, port },
       });
       await this.waitForBootOrExit(this.adb(serial), proc, avd);
     } catch (err) {
@@ -488,16 +516,38 @@ export function avdName(model: string, api: string, tag: string): string {
   return `toets_${model}_api${api}_${tag}`.replace(/[^\w.-]/g, '_');
 }
 
-/** Registry key and lease lock of the emulator on a console port. */
+/**
+ * Registry key, lease lock and journal of the emulator on a console port: the same
+ * `android-tv:<serial>` the driver keeps its journal and install records under.
+ */
 function portKey(port: number): string {
-  return `android-tv:${port}`;
+  return `android-tv:emulator-${port}`;
 }
 
-function killPid(pid: number): void {
+/** SIGKILL to a process group (a detached emulator leads its own), else to the process. */
+function killGroup(pid: number): void {
+  for (const target of [-pid, pid]) {
+    try {
+      process.kill(target, 'SIGKILL');
+      return;
+    } catch {
+      // Not a group leader, or already gone.
+    }
+  }
+}
+
+/** `promise`, or `fallback` once `ms` passed; the timer never outlives the race. */
+async function within<T, F>(promise: Promise<T>, ms: number, fallback: F): Promise<T | F> {
+  let timer: NodeJS.Timeout | undefined;
   try {
-    process.kill(pid, 'SIGKILL');
-  } catch {
-    // Already gone.
+    return await Promise.race([
+      promise,
+      new Promise<F>((r) => {
+        timer = setTimeout(() => r(fallback), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 

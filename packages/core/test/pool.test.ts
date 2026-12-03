@@ -1,8 +1,21 @@
 import { spawn } from 'node:child_process';
-import { mkdtemp, mkdir, rm, utimes, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  unlink,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { endSessionDevice } from '../src/pool/pool.js';
 import {
   DeviceJournal,
   DevicePool,
@@ -10,8 +23,11 @@ import {
   endDeviceSession,
   installAppIfChanged,
   resolveDeviceReuse,
+  runStopCommand,
   startDeviceSession,
   tryLock,
+  withFileLock,
+  type DeviceReuse,
   type DeviceStopCommand,
   type NewWarmDevice,
 } from '../src/index.js';
@@ -24,16 +40,30 @@ afterEach(async () => {
   await rm(stateDir, { recursive: true, force: true });
 });
 
-const device = (port: number, profile = 'avd;no-window'): NewWarmDevice => ({
-  key: `android-tv:${port}`,
+const device = (port: number, extra: Partial<NewWarmDevice> = {}): NewWarmDevice => ({
+  key: `android-tv:emulator-${port}`,
   address: `emulator-${port}`,
-  profile,
+  profile: 'avd;no-window',
   stop: { command: 'adb', args: ['-s', `emulator-${port}`, 'emu', 'kill'] },
   meta: { port },
+  ...extra,
 });
 
-const pool = (reuse: 'never' | 'session' | 'always', session: string | null) =>
-  new DevicePool({ platform: 'android-tv', reuse, session, stateDir });
+const pool = (reuse: DeviceReuse, session: string | null, runStop?: () => Promise<boolean>) =>
+  new DevicePool({
+    platform: 'android-tv',
+    reuse,
+    session,
+    stateDir,
+    ...(runStop ? { runStop } : {}),
+  });
+
+/** Boots (registers) a device under `p` and releases it, as a worker that is done with it. */
+async function warm(p: DevicePool, port: number, extra: Partial<NewWarmDevice> = {}) {
+  expect(await p.lock(`android-tv:emulator-${port}`)).toBe(true);
+  await p.register(device(port, extra));
+  return p.release(`android-tv:emulator-${port}`);
+}
 
 /** A pid that no longer exists. */
 async function deadPid(): Promise<number> {
@@ -42,7 +72,23 @@ async function deadPid(): Promise<number> {
   return child.pid!;
 }
 
+/** Points a session at a process that is gone, as a run killed before its teardown. */
+async function killSession(id: string) {
+  await writeFile(
+    join(stateDir, 'sessions', `${id}.json`),
+    JSON.stringify({ pid: await deadPid(), startedAt: 0 }),
+  );
+}
+
 const alive = async () => true;
+const recorder = () => {
+  const stopped: string[] = [];
+  const runStop = async (stop: DeviceStopCommand) => {
+    stopped.push(stop.args[1]!);
+    return true;
+  };
+  return { stopped, runStop };
+};
 
 describe('resolveDeviceReuse', () => {
   it('prefers TOETS_REUSE, then the config, then never on CI and session elsewhere', () => {
@@ -56,111 +102,350 @@ describe('resolveDeviceReuse', () => {
   });
 });
 
+describe('tryLock', () => {
+  const lockFile = () => join(stateDir, 'locks', 'x.lock');
+  const writeOwner = async (pid: number, token = 'old') => {
+    await mkdir(join(stateDir, 'locks'), { recursive: true });
+    await writeFile(lockFile(), JSON.stringify({ pid, token }));
+  };
+
+  it('takes a free lock once, until it is released', async () => {
+    const a = await tryLock(lockFile());
+    expect(a).toBeDefined();
+    expect(await tryLock(lockFile())).toBeUndefined();
+    await a!.release();
+    await a!.release();
+    expect(await tryLock(lockFile())).toBeDefined();
+  });
+
+  it('takes over the lock of a dead process, for exactly one contender', async () => {
+    for (let round = 0; round < 20; round++) {
+      await writeOwner(await deadPid(), `dead-${round}`);
+      const holds = await Promise.all(Array.from({ length: 6 }, () => tryLock(lockFile())));
+      expect(holds.filter(Boolean)).toHaveLength(1);
+      await holds.find(Boolean)!.release();
+    }
+  });
+
+  it('gives a free lock to exactly one of many contenders', async () => {
+    for (let round = 0; round < 20; round++) {
+      const holds = await Promise.all(Array.from({ length: 6 }, () => tryLock(lockFile())));
+      expect(holds.filter(Boolean)).toHaveLength(1);
+      await holds.find(Boolean)!.release();
+    }
+  });
+
+  it('never lets two holders overlap while locks are taken, released and taken over', async () => {
+    let inside = 0;
+    let overlaps = 0;
+    let entries = 0;
+    await writeOwner(await deadPid());
+    const worker = async () => {
+      for (let i = 0; i < 40; i++) {
+        const hold = await tryLock(lockFile());
+        if (!hold) {
+          await new Promise((r) => setImmediate(r));
+          continue;
+        }
+        entries++;
+        if (++inside > 1) overlaps++;
+        await new Promise((r) => setImmediate(r));
+        inside--;
+        await hold.release();
+      }
+    };
+    await Promise.all(Array.from({ length: 8 }, worker));
+    expect(entries).toBeGreaterThan(0);
+    expect(overlaps).toBe(0);
+  });
+
+  it('never removes a lock somebody else holds when releasing', async () => {
+    const stale = await tryLock(lockFile(), { staleMs: 0 });
+    await new Promise((r) => setTimeout(r, 5));
+    // Its hold is older than staleMs: a contender takes it over.
+    const next = await tryLock(lockFile(), { staleMs: 0 });
+    expect(next).toBeDefined();
+    await stale!.release();
+    expect(JSON.parse(await readFile(lockFile(), 'utf8'))).toMatchObject({ token: next!.token });
+    await next!.release();
+    expect(existsSync(lockFile())).toBe(false);
+  });
+
+  it('recovers from a takeover abandoned halfway by a dead process', async () => {
+    const pid = await deadPid();
+    await writeOwner(pid, 'old');
+    const guard = `${lockFile()}.release-${createHash('sha256').update('old').digest('hex').slice(0, 20)}`;
+    await writeFile(guard, JSON.stringify({ pid, token: 'breaker' }));
+    expect(await tryLock(lockFile())).toBeDefined();
+  });
+
+  it('treats a lock directory of an older toets as abandoned once it is old', async () => {
+    await mkdir(lockFile(), { recursive: true });
+    expect(await tryLock(lockFile())).toBeUndefined();
+    const old = new Date(Date.now() - 60_000);
+    await utimes(lockFile(), old, old);
+    expect(await tryLock(lockFile())).toBeDefined();
+  });
+
+  it('withFileLock explains a timeout', async () => {
+    const held = await tryLock(lockFile());
+    await expect(
+      withFileLock(lockFile(), async () => 1, { timeoutMs: 20, pollMs: 5 }),
+    ).rejects.toMatchObject({ code: 'DEVICE_LOCK_TIMEOUT', hint: expect.any(String) });
+    await held!.release();
+    expect(await withFileLock(lockFile(), async () => 1)).toBe(1);
+  });
+});
+
 describe('DevicePool', () => {
   it('adopts a released device of the same session and profile, once at a time', async () => {
-    const a = pool('session', 's1');
-    expect(await a.lock('android-tv:5554')).toBe(true);
-    await a.register(device(5554));
-    expect(await a.release('android-tv:5554')).toBe('keep');
+    const s = await startDeviceSession({ stateDir });
+    expect(await warm(pool('session', s.id), 5554)).toBe('keep');
 
-    const b = pool('session', 's1');
-    const other = pool('session', 's1');
+    const b = pool('session', s.id);
+    const other = pool('session', s.id);
     expect(await b.adopt('avd;window', alive)).toBeNull();
     const adopted = await b.adopt('avd;no-window', alive);
-    expect(adopted).toMatchObject({ address: 'emulator-5554', session: 's1', reuse: 'session' });
+    expect(adopted).toMatchObject({ address: 'emulator-5554', session: s.id, reuse: 'session' });
     // Held by b: nobody else can adopt it.
     expect(await other.adopt('avd;no-window', alive)).toBeNull();
   });
 
   it('never adopts under never, and asks the caller to stop released devices', async () => {
-    const keep = pool('always', 's1');
-    await keep.lock('android-tv:5554');
-    await keep.register(device(5554));
-    await keep.release('android-tv:5554');
-
+    await warm(pool('always', null), 5554);
     const fresh = pool('never', 's1');
     expect(await fresh.adopt('avd;no-window', alive)).toBeNull();
-    await fresh.lock('android-tv:5556');
-    await fresh.register(device(5556));
-    expect(await fresh.release('android-tv:5556')).toBe('stop');
+    expect(await warm(fresh, 5556)).toBe('stop');
+    // `never` leaves devices kept under `always` alone.
+    expect(await fresh.mayTake((await fresh.get('android-tv:emulator-5554'))!)).toBe(false);
   });
 
-  it('acts as never under session without a session', async () => {
-    expect(pool('session', null).keepsDevices).toBe(false);
-    expect(pool('session', 's1').keepsDevices).toBe(true);
+  it('acts as never under session without a session, next to always and orphaned devices', async () => {
+    await warm(pool('always', null), 5554);
+    await warm(pool('session', 'gone'), 5556);
+    const p = pool('session', null);
+    expect(p.reuse).toBe('never');
+    expect(p.keepsDevices).toBe(false);
+    expect(await p.adopt('avd;no-window', alive)).toBeNull();
+    expect(await p.mayTake((await p.get('android-tv:emulator-5554'))!)).toBe(false);
+    expect(await warm(p, 5558)).toBe('stop');
     expect(pool('always', null).keepsDevices).toBe(true);
+  });
+
+  it('keeps a device kept under always when a session run borrows it', async () => {
+    await warm(pool('always', null), 5554);
+    const s = await startDeviceSession({ stateDir });
+    const borrower = pool('session', s.id);
+    expect(await borrower.adopt('avd;no-window', alive)).toMatchObject({
+      reuse: 'always',
+      session: s.id,
+    });
+    expect(await borrower.release('android-tv:emulator-5554')).toBe('keep');
+
+    const { stopped, runStop } = recorder();
+    // The borrowing session ends ...
+    await endDeviceSession(s.id, { stateDir, runStop });
+    // ... and leaves the device up.
+    expect(stopped).toEqual([]);
+    expect(await borrower.list()).toMatchObject([{ reuse: 'always' }]);
   });
 
   it("leaves another live session's devices alone and adopts orphans of dead ones", async () => {
     const live = await startDeviceSession({ stateDir });
-    const mine = pool('session', live.id);
-    await mine.lock('android-tv:5554');
-    await mine.register(device(5554));
-    await mine.release('android-tv:5554');
+    await warm(pool('session', live.id), 5554);
 
-    const other = pool('session', 'other');
+    const mine = await startDeviceSession({ stateDir });
+    const other = pool('session', mine.id);
     expect(await other.adopt('avd;no-window', alive)).toBeNull();
 
     // The owning session's process is gone: its device is an orphan anyone may adopt.
-    await writeFile(
-      join(stateDir, 'sessions', `${live.id}.json`),
-      JSON.stringify({ pid: await deadPid() }),
-    );
-    expect(await other.adopt('avd;no-window', alive)).toMatchObject({ session: 'other' });
+    await killSession(live.id);
+    expect(await other.adopt('avd;no-window', alive)).toMatchObject({ session: mine.id });
   });
 
-  it('drops devices that are no longer alive', async () => {
-    const a = pool('session', 's1');
-    await a.lock('android-tv:5554');
-    await a.register(device(5554));
-    await a.release('android-tv:5554');
+  it('stops and drops devices that are no longer alive while adopting', async () => {
+    const s = await startDeviceSession({ stateDir });
+    await warm(pool('session', s.id), 5554);
+    const { stopped, runStop } = recorder();
+    const a = pool('session', s.id, () => runStop(device(5554).stop));
     expect(await a.adopt('avd;no-window', async () => false)).toBeNull();
+    expect(stopped).toEqual(['emulator-5554']);
     expect(await a.list()).toEqual([]);
   });
 
-  it('takes over the lease lock of a dead process', async () => {
-    const lock = join(stateDir, 'locks', 'x');
-    await mkdir(lock, { recursive: true });
-    await writeFile(join(lock, 'owner'), String(await deadPid()));
-    expect(await tryLock(lock)).toBe(true);
-    expect(await tryLock(lock)).toBe(false);
+  it('keeps a dead-looking device it could not stop in the registry, unlocked', async () => {
+    const s = await startDeviceSession({ stateDir });
+    await warm(pool('session', s.id), 5554);
+    const a = pool('session', s.id, async () => false);
+    expect(await a.adopt('avd;no-window', async () => false)).toBeNull();
+    expect(await a.list()).toHaveLength(1);
+    expect(a.holds('android-tv:emulator-5554')).toBe(false);
+  });
+
+  it('stops released devices once their session is over (UI mode closed mid-run)', async () => {
+    const s = await startDeviceSession({ stateDir });
+    const worker = pool('session', s.id);
+    await worker.lock('android-tv:emulator-5554');
+    await worker.register(device(5554));
+    const { stopped, runStop } = recorder();
+    // Teardown runs while the worker still holds its device: it can not stop it ...
+    await endDeviceSession(s.id, { stateDir, runStop });
+    expect(stopped).toEqual([]);
+    // ... so the worker does when it lets go.
+    expect(await worker.release('android-tv:emulator-5554')).toBe('stop');
+  });
+
+  it('drops install records on register and forget, and the journal when stops reset', async () => {
+    const p = pool('never', null);
+    const key = 'android-tv:emulator-5554';
+    const journal = new DeviceJournal(key, stateDir);
+    const record = join(stateDir, 'installs', 'android-tv_emulator-5554', 'com.example.json');
+    const install = async () => {
+      await mkdir(join(record, '..'), { recursive: true });
+      await writeFile(record, '{}');
+    };
+    await install();
+    await journal.mark('network-off');
+    await p.lock(key);
+    await p.register(device(5554, { resetsOnStop: true }));
+    expect(existsSync(record)).toBe(false);
+    expect(await new DeviceJournal(key, stateDir).pending()).toEqual({});
+
+    await install();
+    await new DeviceJournal(key, stateDir).mark('network-off');
+    await p.forget(key);
+    expect(existsSync(record)).toBe(false);
+    expect(await new DeviceJournal(key, stateDir).pending()).toEqual({});
+
+    // A device whose changes survive a stop (a simulator) keeps its journal.
+    await p.lock('tvos:UDID');
+    await p.register({ ...device(1), key: 'tvos:UDID' });
+    await new DeviceJournal('tvos:UDID', stateDir).mark('launch-payload:app');
+    await p.forget('tvos:UDID');
+    expect(await new DeviceJournal('tvos:UDID', stateDir).pending()).toEqual({
+      'launch-payload:app': true,
+    });
   });
 });
 
 describe('device sessions', () => {
   it('stops its own and orphaned devices at the end, keeping always and held ones', async () => {
     const session = await startDeviceSession({ stateDir });
-    const stopped: DeviceStopCommand[] = [];
-    const runStop = async (stop: DeviceStopCommand) => void stopped.push(stop);
+    const { stopped, runStop } = recorder();
 
     const mine = pool('session', session.id);
-    for (const port of [5554, 5556]) {
-      await mine.lock(`android-tv:${port}`);
-      await mine.register(device(port));
-    }
-    await mine.release('android-tv:5554');
+    await warm(mine, 5554);
     // 5556 is still held by a live worker (this process).
+    await mine.lock('android-tv:emulator-5556');
+    await mine.register(device(5556));
 
-    const kept = pool('always', session.id);
-    await kept.lock('android-tv:5558');
-    await kept.register(device(5558));
-    await kept.release('android-tv:5558');
+    await warm(pool('always', session.id), 5558);
 
-    const orphan = pool('session', 'gone');
-    await orphan.lock('android-tv:5560');
-    await orphan.register(device(5560));
-    await orphan.release('android-tv:5560');
+    const gone = await startDeviceSession({ stateDir });
+    await warm(pool('session', gone.id), 5560);
+    await killSession(gone.id);
+    // A never worker killed outside any session.
+    const killed = pool('never', null);
+    await killed.lock('android-tv:emulator-5564');
+    await killed.register(device(5564));
+    await killed.unlock('android-tv:emulator-5564');
 
     const otherLive = await startDeviceSession({ stateDir });
-    const theirs = pool('session', otherLive.id);
-    await theirs.lock('android-tv:5562');
-    await theirs.register(device(5562));
-    await theirs.release('android-tv:5562');
+    await warm(pool('session', otherLive.id), 5562);
 
     await endDeviceSession(session.id, { stateDir, runStop });
-    expect(stopped.map((s) => s.args[1]).sort()).toEqual(['emulator-5554', 'emulator-5560']);
+    expect(stopped.sort()).toEqual(['emulator-5554', 'emulator-5560', 'emulator-5564']);
     const left = (await mine.list()).map((d) => d.address).sort();
     expect(left).toEqual(['emulator-5556', 'emulator-5558', 'emulator-5562']);
+    expect(existsSync(join(stateDir, 'sessions', `${session.id}.json`))).toBe(false);
+  });
+
+  it('decides on the record as it is once locked, not as it was listed', async () => {
+    const ending = await startDeviceSession({ stateDir });
+    const dead = await startDeviceSession({ stateDir });
+    await warm(pool('session', dead.id), 5554);
+    await killSession(dead.id);
+    // Listed as an orphan, then adopted (and released) by another live session before the
+    // ending session gets to lock it.
+    const live = await startDeviceSession({ stateDir });
+    const adopter = pool('session', live.id);
+    expect(await adopter.adopt('avd;no-window', alive)).not.toBeNull();
+    expect(await adopter.release('android-tv:emulator-5554')).toBe('keep');
+
+    const { stopped, runStop } = recorder();
+    await endSessionDevice(stateDir, ending.id, 'android-tv:emulator-5554', runStop, () => {});
+    expect(stopped).toEqual([]);
+    expect(await adopter.list()).toHaveLength(1);
+  });
+
+  it('keeps devices it could not stop for the next session', async () => {
+    const s = await startDeviceSession({ stateDir });
+    await warm(pool('session', s.id), 5554);
+    await warm(pool('session', s.id), 5556, { pid: await deadPid() });
+    const logs: string[] = [];
+    await endDeviceSession(s.id, {
+      stateDir,
+      runStop: async () => false,
+      log: (m) => logs.push(m),
+    });
+    // 5556's process is gone, so is the device; 5554 has nothing else to go by.
+    expect((await pool('never', null).list()).map((d) => d.address)).toEqual(['emulator-5554']);
+    expect(logs.join('\n')).toContain('could not stop android-tv device emulator-5554');
+  });
+
+  it('ends at once when the session used no devices (web-only runs)', async () => {
+    const gone = await startDeviceSession({ stateDir });
+    await warm(pool('session', gone.id), 5554);
+    await killSession(gone.id);
+    const web = await startDeviceSession({ stateDir });
+    const { stopped, runStop } = recorder();
+    await endDeviceSession(web.id, { stateDir, runStop });
+    // Orphans wait for a session that uses devices.
+    expect(stopped).toEqual([]);
+    expect(existsSync(join(stateDir, 'sessions', `${web.id}.json`))).toBe(false);
+  });
+
+  it('runs stops at once', async () => {
+    const s = await startDeviceSession({ stateDir });
+    for (const port of [5554, 5556, 5558]) await warm(pool('session', s.id), port);
+    let running = 0;
+    let peak = 0;
+    const runStop = async () => {
+      peak = Math.max(peak, ++running);
+      await new Promise((r) => setTimeout(r, 20));
+      running--;
+      return true;
+    };
+    await endDeviceSession(s.id, { stateDir, runStop });
+    expect(peak).toBe(3);
+  });
+});
+
+describe('runStopCommand', () => {
+  const node = (code: string, extra: Partial<DeviceStopCommand> = {}): DeviceStopCommand => ({
+    command: process.execPath,
+    args: ['-e', code],
+    ...extra,
+  });
+
+  it('reports whether the device stopped', async () => {
+    expect(await runStopCommand(node('process.exit(0)'))).toBe(true);
+    expect(await runStopCommand(node('process.exit(1)'))).toBe(false);
+    expect(await runStopCommand(node('process.exit(149)', { goneExitCodes: [148, 149] }))).toBe(
+      true,
+    );
+    expect(await runStopCommand({ command: join(stateDir, 'missing'), args: [] })).toBe(false);
+  });
+
+  it('passes its environment and gives up after the time limit', async () => {
+    expect(
+      await runStopCommand(
+        node('process.exit(process.env.X === "1" ? 0 : 1)', { env: { X: '1' } }),
+      ),
+    ).toBe(true);
+    const t0 = Date.now();
+    expect(await runStopCommand(node('setTimeout(() => {}, 10000)'), 100)).toBe(false);
+    expect(Date.now() - t0).toBeLessThan(5000);
   });
 });
 
@@ -196,16 +481,76 @@ describe('installAppIfChanged', () => {
     expect(installs).toBe(5);
   });
 
-  it('fingerprints app bundles by their files', async () => {
+  it('keeps no record of an install it can not identify', async () => {
+    const apk = join(stateDir, 'app.apk');
+    await writeFile(apk, 'build 1');
+    let identity: string | null = 'first';
+    const opts = {
+      device: 'android-tv:emulator-5554',
+      appId: 'com.example',
+      artifact: apk,
+      stateDir,
+      identity: async () => identity,
+      install: async () => {},
+    };
+    await installAppIfChanged(opts);
+    await writeFile(apk, 'build 2');
+    identity = null;
+    await installAppIfChanged(opts);
+    // Back to build 1, and the device reports the identity build 1 had: still a reinstall.
+    await writeFile(apk, 'build 1');
+    identity = 'first';
+    expect(await installAppIfChanged(opts)).toBe(true);
+  });
+});
+
+describe('artifactFingerprint', () => {
+  async function bundle() {
     const app = join(stateDir, 'App.app');
     await mkdir(join(app, 'sub'), { recursive: true });
     await writeFile(join(app, 'Info.plist'), 'a');
-    await writeFile(join(app, 'sub', 'main'), 'b');
+    await writeFile(join(app, 'sub', 'main'), 'bbbb');
+    return app;
+  }
+
+  it('changes with content, not timestamps', async () => {
+    const app = await bundle();
     const first = await artifactFingerprint(app);
-    expect(await artifactFingerprint(app)).toBe(first);
     const later = new Date(Date.now() + 5000);
     await utimes(join(app, 'sub', 'main'), later, later);
+    expect(await artifactFingerprint(app)).toBe(first);
+
+    // A same-length edit with the modification time put back (normalized-mtime builds).
+    const before = await stat(join(app, 'sub', 'main'));
+    await writeFile(join(app, 'sub', 'main'), 'cccc');
+    await utimes(join(app, 'sub', 'main'), before.atime, before.mtime);
     expect(await artifactFingerprint(app)).not.toBe(first);
+  });
+
+  it('records symbolic links and follows those that leave the bundle', async () => {
+    const app = await bundle();
+    const outside = join(stateDir, 'Frameworks');
+    await mkdir(outside);
+    await writeFile(join(outside, 'lib'), '1');
+    await symlink(outside, join(app, 'Frameworks'));
+    await symlink('sub/main', join(app, 'main'));
+    const first = await artifactFingerprint(app);
+
+    await writeFile(join(outside, 'lib'), '2');
+    const second = await artifactFingerprint(app);
+    expect(second).not.toBe(first);
+
+    await unlink(join(app, 'main'));
+    await symlink('Info.plist', join(app, 'main'));
+    expect(await artifactFingerprint(app)).not.toBe(second);
+  });
+
+  it('fingerprints files by content', async () => {
+    const apk = join(stateDir, 'a.apk');
+    await writeFile(apk, 'x');
+    const first = await artifactFingerprint(apk);
+    await writeFile(join(stateDir, 'b.apk'), 'x');
+    expect(await artifactFingerprint(join(stateDir, 'b.apk'))).toBe(first);
   });
 });
 
@@ -219,5 +564,21 @@ describe('DeviceJournal', () => {
     await b.clear('network-off');
     await b.clear('reverse');
     expect(await new DeviceJournal('android-tv:emulator-5554', stateDir).pending()).toEqual({});
+  });
+
+  it('loses no update when marks and clears overlap', async () => {
+    const journal = new DeviceJournal('tvos:UDID', stateDir);
+    await journal.mark('z');
+    await Promise.all([
+      journal.mark('a'),
+      journal.mark('b'),
+      journal.clear('z'),
+      journal.mark('c'),
+    ]);
+    expect(await new DeviceJournal('tvos:UDID', stateDir).pending()).toEqual({
+      a: true,
+      b: true,
+      c: true,
+    });
   });
 });

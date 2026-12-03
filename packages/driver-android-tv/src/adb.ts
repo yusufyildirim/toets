@@ -277,8 +277,10 @@ export class Adb {
     await this.exec(['reverse', `tcp:${port}`, `tcp:${port}`]);
   }
 
-  async removeReverse(port: number): Promise<void> {
-    await this.run(['reverse', '--remove', `tcp:${port}`]);
+  /** Removes a port reverse. Resolves whether it is gone (removed, or there was none). */
+  async removeReverse(port: number): Promise<boolean> {
+    const res = await this.run(['reverse', '--remove', `tcp:${port}`]);
+    return res.exitCode === 0 || /not found/i.test(res.stderr + res.stdout);
   }
 
   async push(local: string, remote: string): Promise<void> {

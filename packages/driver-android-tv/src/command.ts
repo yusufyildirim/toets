@@ -22,8 +22,10 @@ export interface SpawnOptions {
   /** Receives stdout and stderr line by line. */
   readonly onLine?: (line: string, stream: 'stdout' | 'stderr') => void;
   /**
-   * Appends stdout and stderr to this file. Without `onLine` the file is the process's own
-   * output (no pipe through this process), so it keeps running when this process exits.
+   * Writes stdout and stderr to this file. Without `onLine` the file is the process's own
+   * output (no pipe through this process), so it keeps running when this process exits, and
+   * it is started empty (one log per process, never growing across runs); with `onLine` it is
+   * appended to.
    */
   readonly logFile?: string;
   /**
@@ -148,16 +150,17 @@ export const nodeCommandRunner: CommandRunner = {
 };
 
 /**
- * Spawns with stdout and stderr going straight to a file. Nothing is piped through this
- * process, so the child never gets a broken pipe (SIGPIPE) when this process exits.
+ * Spawns with stdout and stderr going straight to a file, truncated first. Nothing is piped
+ * through this process, so the child never gets a broken pipe (SIGPIPE) when this process
+ * exits.
  */
-function spawnToFile(
+export function spawnToFile(
   file: string,
   args: readonly string[],
   logFile: string,
   opts: SpawnOptions,
 ): SpawnedProcess {
-  const fd = openSync(logFile, 'a');
+  const fd = openSync(logFile, 'w');
   const child = (() => {
     try {
       return nodeSpawn(file, args, {

@@ -348,6 +348,21 @@ describe('TvosDriver', () => {
       await started();
       expect(runner.lines().filter((l) => l === deleteKey)).toHaveLength(1);
     });
+
+    it("removes a payload another app's worker left from that app's defaults", async () => {
+      const c = ctx();
+      const other = await started({}, { ...c, app: { ...c.app, bundleId: 'tv.toets.other' } });
+      await other.launch({
+        payload: { v: 1 },
+        deepLink: other.deepLinks.translate(new URL('myapp://x')),
+      });
+      // That worker dies; the next run on this simulator tests another app.
+      await started();
+      const deletes = runner.lines().filter((l) => l.includes(' defaults delete '));
+      expect(deletes).toEqual([
+        'xcrun simctl --set /simlock/set spawn UDID-1 defaults delete tv.toets.other __toets',
+      ]);
+    });
   });
 
   describe('deep links', () => {

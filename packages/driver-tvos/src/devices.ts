@@ -30,6 +30,8 @@ export const DEFAULT_TVOS_MODELS: readonly string[] = [
 const DEFAULT_BOOT_TIMEOUT_MS = 300_000;
 /** Simulator slots (`-w0` ... `-w15`) a worker tries when its own is held elsewhere. */
 const MAX_SLOTS = 16;
+/** `simctl shutdown` exit codes meaning there is nothing to stop: no such device, already shut down. */
+const SHUTDOWN_GONE_EXIT_CODES = [148, 149];
 
 /** Options of the `managed` device provider. */
 export interface TvosManagedDeviceOptions {
@@ -62,10 +64,11 @@ export interface TvosSimulator {
  * type name; `spec.osVersion` a tvOS version prefix (`18` matches `18.4`). The newest matching
  * runtime wins.
  *
- * A worker takes slot `w<parallelIndex>`, or the next free one when another worker, session or
- * checkout holds it (its lease lock), so simulators are never shared. A simulator booted by
- * someone else (no registry record: a person, another tool) is used as it is and never shut
- * down.
+ * A worker first adopts a warm simulator of the same model, runtime and device set, whichever
+ * slot it is in. Else it takes slot `w<parallelIndex>`, or the next free one when another
+ * worker, session or checkout holds it (its lease lock), so simulators are never shared. A
+ * simulator booted by someone else (no registry record: a person, another tool) is used as it
+ * is and never shut down; one that is booting or shutting down without toets is skipped.
  */
 export function createManagedDeviceProvider(
   options: TvosManagedDeviceOptions = {},
@@ -88,14 +91,29 @@ export function createManagedDeviceProvider(
   /** Leased simulators: registry key -> whether toets booted it (and may shut it down). */
   const held = new Map<string, { readonly udid: string; readonly owned: boolean }>();
 
+  const stateOf = async (udid: string): Promise<SimDevice | undefined> =>
+    (await simctl.listDevices()).find((d) => d.udid === udid);
+
+  /**
+   * Shuts a simulator toets booted down and drops it from the registry. When that fails and
+   * it is still up, its record stays (the session end retries) and only the lock is released.
+   */
+  const stopOwned = async (key: string, udid: string): Promise<void> => {
+    const stopped = await simctl.shutdown(udid).then(
+      () => true,
+      async () => (await stateOf(udid).catch(() => undefined))?.state !== 'Booted',
+    );
+    if (stopped) await pool.forget(key);
+    else await pool.unlock(key);
+  };
+
   const release = async (key: string): Promise<void> => {
     const sim = held.get(key);
     if (!sim) return;
     held.delete(key);
     if (!sim.owned) return pool.unlock(key);
     if ((await pool.release(key)) === 'keep') return;
-    await simctl.shutdown(sim.udid).catch(() => {});
-    await pool.forget(key);
+    await stopOwned(key, sim.udid);
   };
 
   /** The simulator named `name`, created when missing (once, across processes). */
@@ -112,69 +130,95 @@ export function createManagedDeviceProvider(
 
   return {
     async acquire(spec: DeviceSpec, { parallelIndex }): Promise<DeviceLease> {
-      const [types, runtimes, devices] = await Promise.all([
+      const [types, runtimes] = await Promise.all([
         simctl.listDeviceTypes(),
         simctl.listRuntimes(),
-        simctl.listDevices(),
       ]);
       const runtime = pickRuntime(runtimes, spec.osVersion);
       const type = pickDeviceType(types, runtime, spec.model);
       const base = `${prefix}-${slug(type.name)}-${runtime.version}`;
-      const slots = [parallelIndex, ...Array.from({ length: MAX_SLOTS }, (_, i) => i)];
-      for (const slot of new Set(slots)) {
+      const profile = JSON.stringify([base, options.deviceSet ?? null]);
+      const lease = (key: string, udid: string, name: string, adopted: boolean): DeviceLease => ({
+        id: key,
+        platform: 'tvos',
+        address: udid,
+        meta: {
+          name,
+          model: type.name,
+          osVersion: runtime.version,
+          runtimeId: runtime.identifier,
+          adopted,
+          ...(options.deviceSet ? { deviceSet: options.deviceSet } : {}),
+        },
+        release: () => release(key),
+      });
+
+      // A warm simulator of this kind, in any slot.
+      const warm = await pool.adopt(
+        profile,
+        async (d) => (await stateOf(d.address))?.state === 'Booted',
+      );
+      if (warm) {
+        held.set(warm.key, { udid: warm.address, owned: true });
+        return lease(warm.key, warm.address, String(warm.meta.name ?? ''), true);
+      }
+
+      const listed = await simctl.listDevices();
+      for (const slot of new Set([
+        parallelIndex,
+        ...Array.from({ length: MAX_SLOTS }, (_, i) => i),
+      ])) {
         const name = `${base}-w${slot}`;
-        const listed = devices.find(
-          (d) => d.name === name && d.runtimeId === runtime.identifier && d.isAvailable,
-        );
-        const sim = listed ?? (await findOrCreate(name, type, runtime));
+        const sim =
+          listed.find(
+            (d) => d.name === name && d.runtimeId === runtime.identifier && d.isAvailable,
+          ) ?? (await findOrCreate(name, type, runtime));
         const key = `tvos:${sim.udid}`;
         if (!(await pool.lock(key))) continue;
-        const record = await pool.get(key);
-        if (record && !(await pool.canAdopt(record))) {
-          // Warm for another live session (UI mode in another checkout): not ours to take.
+        // Decide on what is true now that the slot is ours, not on what was listed before.
+        const [current, record] = await Promise.all([stateOf(sim.udid), pool.get(key)]);
+        const state = current?.isAvailable ? current.state : undefined;
+        const free =
+          state !== undefined &&
+          (record
+            ? await pool.mayTake(record)
+            : // Without a record: someone else's when booted (used as it is), never when moving.
+              state === 'Booted' || state === 'Shutdown');
+        if (!free) {
           await pool.unlock(key);
           continue;
         }
-        const booted = sim.state === 'Booted';
-        let owned = true;
-        let adopted = false;
+        if (!record && state === 'Booted') {
+          held.set(key, { udid: sim.udid, owned: false });
+          return lease(key, sim.udid, name, false);
+        }
+        if (record && state === 'Booted' && pool.keepsDevices) {
+          await pool.retag(record);
+          held.set(key, { udid: sim.udid, owned: true });
+          return lease(key, sim.udid, name, true);
+        }
         try {
-          if (record && booted && pool.reuse !== 'never') {
-            await pool.retag(record);
-            adopted = true;
-          } else if (!record && booted) {
-            owned = false;
-          } else {
-            // `never` boots every worker a fresh simulator, so a warm one restarts.
-            if (booted) await simctl.shutdown(sim.udid).catch(() => {});
-            await pool.register({
-              key,
-              address: sim.udid,
-              profile: `${base}|${options.deviceSet ?? ''}`,
-              stop: { command: 'xcrun', args: simctl.args(['shutdown', sim.udid]) },
-              meta: { name },
-            });
-            await boot(simctl, sim.udid, bootTimeoutMs);
-          }
+          // `never` boots every worker a fresh simulator, so a warm one restarts.
+          if (state !== 'Shutdown') await simctl.shutdown(sim.udid).catch(() => {});
+          await pool.register({
+            key,
+            address: sim.udid,
+            profile,
+            stop: {
+              command: 'xcrun',
+              args: simctl.args(['shutdown', sim.udid]),
+              goneExitCodes: SHUTDOWN_GONE_EXIT_CODES,
+            },
+            meta: { name },
+          });
+          await boot(simctl, sim.udid, bootTimeoutMs);
         } catch (err) {
-          await pool.forget(key);
+          // Never leave a half-booted simulator behind, unregistered.
+          await stopOwned(key, sim.udid);
           throw err;
         }
-        held.set(key, { udid: sim.udid, owned });
-        return {
-          id: key,
-          platform: 'tvos',
-          address: sim.udid,
-          meta: {
-            name,
-            model: type.name,
-            osVersion: runtime.version,
-            runtimeId: runtime.identifier,
-            adopted,
-            ...(options.deviceSet ? { deviceSet: options.deviceSet } : {}),
-          },
-          release: () => release(key),
-        };
+        held.set(key, { udid: sim.udid, owned: true });
+        return lease(key, sim.udid, name, false);
       }
       throw tvosError(
         TvosErrorCode.NO_FREE_SIMULATOR,

@@ -1,5 +1,5 @@
 export { toetsStateDir, isProcessAlive } from './state.js';
-export { tryLock, unlock, withFileLock } from './lock.js';
+export { tryLock, withFileLock, type FileLock } from './lock.js';
 export {
   DevicePool,
   endDeviceSession,

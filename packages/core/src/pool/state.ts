@@ -23,6 +23,23 @@ export function stateFileName(key: string): string {
   return key.replace(/[^\w.-]/g, '_');
 }
 
+/**
+ * Where toets keeps what it knows about one device (`key` as in `WarmDevice.key`, e.g.
+ * `android-tv:emulator-5554` or `tvos:<udid>`): its registry record, its journal and its
+ * install records (one file per app).
+ */
+export function devicePaths(
+  stateDir: string,
+  key: string,
+): { readonly record: string; readonly journal: string; readonly installs: string } {
+  const name = stateFileName(key);
+  return {
+    record: join(stateDir, 'devices', `${name}.json`),
+    journal: join(stateDir, 'journal', `${name}.json`),
+    installs: join(stateDir, 'installs', name),
+  };
+}
+
 /** Reads a JSON file; `undefined` when it is missing or unreadable (state is best effort). */
 export async function readJson<T>(path: string): Promise<T | undefined> {
   try {

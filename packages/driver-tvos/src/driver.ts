@@ -63,8 +63,12 @@ const DEFAULT_DEPS: TvosDriverDeps = {
   freePort,
 };
 
-/** Journal entry: the launch payload sits in the app's user defaults (see `DeviceJournal`). */
-const LAUNCH_PAYLOAD = 'launch-payload';
+/**
+ * Journal entry: the launch payload sits in the user defaults of the app with this bundle ID
+ * (see `DeviceJournal`). Several apps may share a simulator, one at a time.
+ */
+const launchPayloadEntry = (bundleId: string) => `launch-payload:${bundleId}`;
+const LAUNCH_PAYLOAD_PREFIX = 'launch-payload:';
 
 /** Folders a fresh app data container has, relative to its root. */
 const CONTAINER_FOLDERS = ['Documents', 'Library/Caches', 'Library/Preferences', 'tmp'];
@@ -179,11 +183,14 @@ export class TvosDriver implements Driver {
     journal: DeviceJournal,
   ): Promise<void> {
     const { bundleId, app } = this.app;
-    if ((await journal.pending())[LAUNCH_PAYLOAD]) {
+    for (const entry of Object.keys(await journal.pending())) {
+      if (!entry.startsWith(LAUNCH_PAYLOAD_PREFIX)) continue;
+      const owner = entry.slice(LAUNCH_PAYLOAD_PREFIX.length);
+      // Fails when the key is already gone (the app was reinstalled or cleared): fine.
       await simctl
-        .run(['spawn', simulator.udid, 'defaults', 'delete', bundleId, LAUNCH_PARAM], 30_000)
+        .run(['spawn', simulator.udid, 'defaults', 'delete', owner, LAUNCH_PARAM], 30_000)
         .catch(() => null);
-      await journal.clear(LAUNCH_PAYLOAD);
+      await journal.clear(entry);
     }
     if (!app) return;
     await installAppIfChanged({
@@ -219,7 +226,7 @@ export class TvosDriver implements Driver {
     if (opts.clearData) await this.clearApp();
     const payload = encodeLaunchPayloadParam(opts.payload);
     if (opts.deepLink) {
-      await this.require().journal.mark(LAUNCH_PAYLOAD);
+      await this.require().journal.mark(launchPayloadEntry(bundleId));
       await this.defaults(['write', bundleId, LAUNCH_PARAM, '-string', payload]);
       this.payloadInDefaults = true;
       try {
@@ -258,7 +265,7 @@ export class TvosDriver implements Driver {
     const { bundleId } = this.app;
     await this.mobile('clearApp', { bundleId });
     const { simctl, simulator, journal } = this.require();
-    if (this.payloadInDefaults) await journal.clear(LAUNCH_PAYLOAD);
+    if (this.payloadInDefaults) await journal.clear(launchPayloadEntry(bundleId));
     this.payloadInDefaults = false;
     const container = await simctl.appDataPath(simulator.udid, bundleId);
     // XCUITest keeps the container itself; without one there is nothing to restore.
@@ -354,7 +361,7 @@ export class TvosDriver implements Driver {
       ['spawn', simulator.udid, 'defaults', 'delete', this.app.bundleId, LAUNCH_PARAM],
       30_000,
     );
-    await journal.clear(LAUNCH_PAYLOAD);
+    await journal.clear(launchPayloadEntry(this.app.bundleId));
   }
 
   async query(chain: SelectorChain): Promise<readonly ElementSnapshot[]> {
@@ -627,7 +634,7 @@ export class TvosDriver implements Driver {
           LAUNCH_PARAM,
         ])
         .catch(() => {});
-      await started.journal.clear(LAUNCH_PAYLOAD).catch(() => {});
+      await started.journal.clear(launchPayloadEntry(this.app.bundleId)).catch(() => {});
     }
     await started.session.deleteSession().catch(() => {});
     await started.appium?.stop().catch(() => {});

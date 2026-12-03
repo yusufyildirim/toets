@@ -6,9 +6,10 @@ Each worker drives one tvOS simulator, held exclusively for the run. Where it co
 
 toets creates one Apple TV simulator per worker, named `toets-<model>-<os>-w<slot>`, boots it and reuses it on later runs. Whether a booted simulator stays up is the reuse policy's call (see Warm devices in `@toets/test`): locally (`reuse: 'session'`) it stays booted for the whole run or UI mode session and the next worker adopts it, skipping the boot and, when the `.app` is unchanged, the install; on CI (`never`) each worker shuts its simulator down; `always` keeps it booted until you shut it down.
 
-- **Slots**: a worker takes `w<parallel index>`, or the next free slot (up to `w15`) when another worker, session or checkout holds that simulator. A simulator is never shared; with all slots held, `TVOS_NO_FREE_SIMULATOR`.
-- **Restart under `never`**: a warm simulator left booted (by an ended session, or under `always`) is shut down and booted fresh, so CI-style runs always start cold.
-- **Someone else's simulator**: a matching simulator that is booted but was not booted by toets (you opened it) is used as it is and never shut down.
+- **Slots**: a worker first adopts a warm simulator of the same model, OS and device set in any slot. Else it takes `w<parallel index>`, or the next free slot (up to `w15`) when another worker, session or checkout holds that simulator. A simulator is never shared; with all slots held, `TVOS_NO_FREE_SIMULATOR`.
+- **Restart under `never`**: a warm simulator an ended session left booted is shut down and booted fresh, so CI-style runs always start cold. Simulators kept under `always` are left alone: `never` takes the next slot.
+- **Someone else's simulator**: a matching simulator that is booted but was not booted by toets (you opened it) is used as it is and never shut down. One that is booting or shutting down outside toets is skipped.
+- **Shutting down** happens when the worker releases the simulator (`never`, or a session that is over) or when the session ends. A simulator whose boot failed is shut down at once.
 
 - `model`: an exact simulator device type, default `Apple TV 4K (3rd generation) (at 1080p)`. The 1080p variant renders at 1920x1080, the same as its point size, so screenshots and videos are 4x smaller than 4K.
 - `osVersion`: a tvOS version prefix (`18` matches `18.4`). Default: the newest installed tvOS runtime.

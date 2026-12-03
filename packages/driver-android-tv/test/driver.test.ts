@@ -427,7 +427,7 @@ describe('AndroidTvDriver on a warm device', () => {
     for (const expected of [
       'adb -s emulator-5554 shell svc wifi enable',
       'adb -s emulator-5554 shell svc data enable',
-      'adb -s emulator-5554 shell pkill -INT -x screenrecord',
+      'adb -s emulator-5554 shell pkill -KILL -x screenrecord',
       'adb -s emulator-5554 reverse --remove tcp:8081',
       'adb -s emulator-5554 reverse --remove tcp:9400',
     ]) {
@@ -450,6 +450,27 @@ describe('AndroidTvDriver on a warm device', () => {
     const next = setup({}, {}, { stateDir: first.stateDir });
     await next.driver.start();
     expect(next.runner.lines('run').some((l) => /svc|reverse|pkill/.test(l))).toBe(false);
+  });
+
+  it('keeps port reverses it could not remove for the next driver', async () => {
+    const first = setup({ reversePorts: [8081, 8082] });
+    await first.driver.start();
+    await first.driver.launch({ payload: { v: 1, token: 't' } });
+    first.runner.on('reverse --remove tcp:8082', { exitCode: 1, stderr: 'error: device offline' });
+    first.runner.on('reverse --remove tcp:8081', {
+      exitCode: 1,
+      stderr: "error: listener 'tcp:8081' not found",
+    });
+    await first.driver.stop();
+
+    const next = setup({}, {}, { stateDir: first.stateDir });
+    await next.driver.start();
+    expect(next.runner.lines('run').filter((l) => l.includes('reverse --remove'))).toEqual([
+      'adb -s emulator-5554 reverse --remove tcp:8082',
+    ]);
+    const later = setup({}, {}, { stateDir: first.stateDir });
+    await later.driver.start();
+    expect(later.runner.lines('run').some((l) => l.includes('reverse'))).toBe(false);
   });
 });
 

@@ -44,7 +44,7 @@ Booting a device and installing the app is most of a native run's startup. `mana
 | --------- | --------------------------------------------------------------------------------------------------------------------------------------- |
 | `never`   | Not at all. Each worker boots its own device and stops it when it exits. Default on CI (`CI` set).                                      |
 | `session` | Until the toets session ends: one CLI run, or a whole UI mode, watch mode or VS Code session. Reruns in it adopt them. Default locally. |
-| `always`  | Until you stop them. Every later run on the machine adopts them.                                                                        |
+| `always`  | Until you stop them. Every later run on the machine adopts them, and a `session` run that borrows one leaves it up.                     |
 
 ```ts
 import { platforms } from '@toets/test';
@@ -54,12 +54,12 @@ platforms.tvOS({ devices: { mode: 'managed', reuse: 'always' } });
 
 `TOETS_REUSE=never|session|always` overrides the config, e.g. `TOETS_REUSE=never npx playwright test` for one clean run. Any other value fails with `INVALID_DEVICE_REUSE`.
 
-- **The session** is a global setup `defineConfig` adds before your own: it starts when Playwright runs global setup and ends with its global teardown, stopping the session's devices. Without `defineConfig`, or in the MCP server, there is no session and `session` acts as `never`.
-- **Never shared.** Every device has a lease lock held by the worker using it. A warm device is adopted only when no one holds it and it belongs to your session, to a session that ended without stopping it, or to `always`. Two checkouts or two UI modes on one machine never take each other's devices.
+- **The session** is a global setup `defineConfig` adds before your own: it starts when Playwright runs global setup and ends with its global teardown, stopping the session's devices (all at once, about 20 s at most each). A worker still running when it ends (UI mode closed mid-run) stops its device when it lets go. Without `defineConfig`, or in the MCP server, there is no session and `session` acts as `never`.
+- **Never shared.** Every device has a lease lock held by the worker using it. A warm device is adopted only when no one holds it and it belongs to your session, to a session that ended without stopping it, or to `always`. Two checkouts or two UI modes on one machine never take each other's devices, and a `never` run leaves `always` devices alone.
 - **Only a match is adopted**: the same Android AVD, window mode (`--headed`) and emulator arguments, or the same tvOS simulator (model, OS, name prefix, device set). Under `session` and `always`, Android stops warm emulators of the same AVD booted with other settings instead of running them side by side.
-- **The app install is skipped** when the build is the one toets installed on that device last time and the device still has that install: a content hash of the `.apk`, the paths, sizes and modification times of the files in the `.app`, plus what the device reports about the installed app. A rebuild or any other install in between reinstalls.
+- **The app install is skipped** when the build is the one toets installed on that device last time and the device still has that install: a content hash of the `.apk`, or of every file and symbolic link in the `.app`, plus what the device reports about the installed app. Any change to the build or another install in between reinstalls, and so does a device toets stopped or booted afresh.
 - **Leftovers are undone.** A worker that dies mid-test can leave device state behind: network turned off, a screen recording, `adb reverse` ports, a tvOS launch payload. toets notes each one per device before making it and undoes what is left when the next worker starts on that device.
-- **Killed sessions are cleaned up.** A session that ends without its teardown (a crash, a killed UI mode) leaves its devices running; the next session adopts them and stops them when it ends.
+- **Killed sessions are cleaned up.** A session that ends without its teardown (a crash, a killed UI mode) leaves its devices running; the next session that uses devices adopts them or stops them when it ends. A device that does not stop stays registered, and the next session tries again. A web-only run never waits on any of this.
 - **State** (registry, locks, sessions, install records) lives in `TOETS_STATE_DIR`, default `~/Library/Caches/toets/state` on macOS and `$XDG_CACHE_HOME/toets/state` (`~/.cache/toets/state`) elsewhere. It is per user, because devices are per machine. Deleting it is safe while nothing runs.
 
 ### Trap: warm devices keep device state

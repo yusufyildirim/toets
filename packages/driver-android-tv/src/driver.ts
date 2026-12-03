@@ -262,15 +262,29 @@ export class AndroidTvDriver implements Driver {
       await this.journal.clear(NETWORK_OFF);
     }
     if (pending[SCREENRECORD]) {
-      await this.adb.run(['shell', 'pkill', '-INT', '-x', 'screenrecord']).catch(() => null);
+      // The recording is thrown away, so the recorder is killed (not finalized) before its
+      // files go.
+      await this.adb.run(['shell', 'pkill', '-KILL', '-x', 'screenrecord']).catch(() => null);
       await this.adb.run(['shell', 'rm -f /sdcard/toets-*.mp4']).catch(() => null);
       await this.journal.clear(SCREENRECORD);
     }
     const reversed = pending[REVERSE];
     if (Array.isArray(reversed)) {
-      for (const port of reversed) if (typeof port === 'number') await this.adb.removeReverse(port);
-      await this.journal.clear(REVERSE);
+      await this.removeReverses(reversed.filter((p): p is number => typeof p === 'number'));
     }
+  }
+
+  /**
+   * Removes port reverses and keeps the journal in step: ports whose removal failed stay in it,
+   * so the next driver on this device tries again.
+   */
+  private async removeReverses(ports: readonly number[]): Promise<void> {
+    const left: number[] = [];
+    for (const port of ports) {
+      if (!(await this.adb.removeReverse(port).catch(() => false))) left.push(port);
+    }
+    if (left.length) await this.journal.mark(REVERSE, left);
+    else await this.journal.clear(REVERSE);
   }
 
   private startServer(): Promise<AppiumServer> {
@@ -345,9 +359,9 @@ export class AndroidTvDriver implements Driver {
     if (session) await attempt(() => session.deleteSession());
     if (server) await attempt(() => server.stop());
     if (this.logcat) await attempt(() => this.logcat!.stop());
-    for (const port of this.reversedPorts) await attempt(() => this.adb.removeReverse(port));
-    if (this.reversedPorts.size) await attempt(() => this.journal.clear(REVERSE));
+    const reversed = [...this.reversedPorts];
     this.reversedPorts.clear();
+    if (reversed.length) await attempt(() => this.removeReverses(reversed));
     for (const e of errors) this.ctx.log(`android-tv: cleanup error: ${(e as Error).message}`);
   }
 

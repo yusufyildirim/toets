@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DevicePool, type DeviceReuse } from '@toets/core';
+import { DevicePool, type DeviceReuse, type DeviceStopCommand } from '@toets/core';
 import { describe, expect, it } from 'vitest';
 import androidTv from '../src/index.js';
 import {
@@ -55,8 +55,19 @@ function setup(
     });
   const busy = new Set(extra.busyPorts ?? []);
   const stateDir = extra.stateDir ?? mkdtempSync(join(tmpdir(), 'toets-state-'));
-  const pool = (reuse: DeviceReuse = extra.reuse ?? 'never', session = extra.session ?? 's1') =>
-    new DevicePool({ platform: 'android-tv', reuse, session, stateDir });
+  // Session `s1` is open (owned by this process).
+  mkdirSync(join(stateDir, 'sessions'), { recursive: true });
+  writeFileSync(
+    join(stateDir, 'sessions', 's1.json'),
+    JSON.stringify({ pid: process.pid, startedAt: 0 }),
+  );
+  // Stop commands of dead devices go through the fake too.
+  const runStop = async (stop: DeviceStopCommand) =>
+    (await runner.run(stop.command, stop.args)).exitCode === 0;
+  const pool = (
+    reuse: DeviceReuse = extra.reuse ?? 'never',
+    session = extra.session === undefined ? 's1' : extra.session,
+  ) => new DevicePool({ platform: 'android-tv', reuse, session, stateDir, runStop });
   const provider = new ManagedDeviceProvider({ abi: 'arm64-v8a', avdHome, ...opts }, sdkRoot, {
     runner,
     env: {},
@@ -165,7 +176,13 @@ describe('ManagedDeviceProvider', () => {
     await t.provider.dispose();
     expect(kills()).toBe(1);
     expect(await t.pool().list()).toMatchObject([
-      { key: 'android-tv:5554', address: 'emulator-5554', reuse: 'session', session: 's1' },
+      {
+        key: 'android-tv:emulator-5554',
+        address: 'emulator-5554',
+        reuse: 'session',
+        session: 's1',
+        resetsOnStop: true,
+      },
     ]);
 
     const next = t.another();
@@ -217,6 +234,41 @@ describe('ManagedDeviceProvider', () => {
     expect(t.runner.lines('run')).toContain('adb -s emulator-5554 emu kill');
     expect(t.emulatorSpawns().at(-1)).not.toContain('-no-window');
     expect(await t.pool().list()).toMatchObject([{ address: lease.address }]);
+  });
+
+  it('releases the port when the emulator can not be started', async () => {
+    const t = setup();
+    mkdirSync(join(t.avdHome, `${AVD}.avd`, 'snapshots', CLEAN_SNAPSHOT), { recursive: true });
+    writeFileSync(join(t.avdHome, `${AVD}.ini`), '');
+    const spawn = t.runner.spawn.bind(t.runner);
+    t.runner.spawn = () => {
+      throw new Error('EMFILE: too many open files');
+    };
+    await expect(t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 })).rejects.toThrow(
+      'EMFILE',
+    );
+    t.runner.spawn = spawn;
+    const lease = await t.another().acquire(spec, { workerIndex: 1, parallelIndex: 0 });
+    expect(lease.address).toBe('emulator-5554');
+  });
+
+  it('leaves emulators kept under always alone when the window mode changes', async () => {
+    const t = setup({}, { reuse: 'always' });
+    const headless = await t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
+    t.running.push(headless.address);
+    t.runner.on('emu avd name', `${AVD}\nOK\n`);
+    await t.provider.dispose();
+    const kills = () => t.runner.lines('run').filter((l) => l.endsWith('emu kill')).length;
+    const before = kills();
+
+    const headed = t.another({ headless: false }, 'session');
+    const lease = await headed.acquire(spec, { workerIndex: 1, parallelIndex: 0 });
+    expect(lease.address).toBe('emulator-5556');
+    expect(kills()).toBe(before);
+    expect((await t.pool().list()).map((d) => [d.address, d.reuse]).sort()).toEqual([
+      ['emulator-5554', 'always'],
+      ['emulator-5556', 'session'],
+    ]);
   });
 
   it('acts as never under session when there is no session', async () => {
