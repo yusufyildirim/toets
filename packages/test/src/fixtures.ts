@@ -15,6 +15,15 @@ import {
 } from '@toets/core';
 import type { ToetsOptions, ToetsProjectConfig } from './config.js';
 import { explainForRunner, withExplainedErrors } from './errors.js';
+import {
+  inspectorActive,
+  Mirror,
+  MirrorHost,
+  mirrorUnavailable,
+  setMirror,
+  traceRecords,
+  type TraceOption,
+} from './mirror.js';
 import { requiredCapabilities, requiresSkipReason } from './requires.js';
 import { serialGroupOf } from './serial.js';
 import { startVideo } from './video.js';
@@ -98,6 +107,8 @@ export interface ToetsWorkerFixtures {
   toets: ToetsProjectConfig | undefined;
   /** @internal */
   _toetsWorker: ToetsWorkerHandle;
+  /** @internal The worker's mirror page browser (native traces), started on first use. */
+  _toetsMirror: MirrorHost;
 }
 
 const debug = (workerIndex: number) => (message: string) => {
@@ -111,10 +122,20 @@ function notAToetsProject(project: string): ToetsError {
   });
 }
 
-/** Turns every action into a boxed `test.step`, with optional per-step artifacts. */
-function stepHooks(runtime: AppRuntime, testInfo: TestInfo, options: ToetsOptions): ActionHooks {
+/**
+ * Turns every action into a boxed `test.step`, with optional per-step artifacts. With a mirror
+ * page (a native trace), the screen after each top-level action is shown on it: nested actions
+ * (the keys of a `fill`) show their parent's.
+ */
+function stepHooks(
+  runtime: AppRuntime,
+  testInfo: TestInfo,
+  options: ToetsOptions,
+  mirror: Mirror | undefined,
+): ActionHooks {
   const overrides = new Set<string>();
   let artifacts = 0;
+  let depth = 0;
   /**
    * Attaches to the step itself (not the test), so UI mode, the trace viewer and the HTML report
    * show it on the action it belongs to. From a file, not a body: bodies travel inline through
@@ -147,11 +168,23 @@ function stepHooks(runtime: AppRuntime, testInfo: TestInfo, options: ToetsOption
               description: `${info.override.key} = ${info.override.performedAs}`,
             });
           }
-          const result = await withExplainedErrors(run);
+          const showScreen = mirror && depth === 0 ? mirror : undefined;
+          depth++;
+          let result: Awaited<ReturnType<typeof run>>;
+          try {
+            result = await withExplainedErrors(run);
+          } catch (e) {
+            depth--;
+            // The screen the action failed on.
+            await showScreen?.sync('failure');
+            throw e;
+          }
+          depth--;
+          const shown = (await showScreen?.sync('step')) ?? null;
           const summary = info.summary?.();
           if (summary) step.annotations.push({ type: 'toets', description: summary });
           if (options.steps?.screenshot) {
-            const png = screenshotPng(await runtime.app.screenshot());
+            const png = shown ?? screenshotPng(await runtime.app.screenshot());
             await attachToStep(step, 'screenshot', 'image/png', '.png', png);
           }
           if (options.steps?.snapshot) {
@@ -206,6 +239,37 @@ async function attachNetwork(runtime: AppRuntime, testInfo: TestInfo): Promise<v
     body: JSON.stringify(body, null, 2),
     contentType: 'application/json',
   });
+}
+
+/** Longest the failure screen of a failed test may take to reach the mirror page. */
+const MIRROR_FAILURE_MAX_MS = 10_000;
+
+/**
+ * The test's mirror page, when Playwright records a trace of a native test (see `mirror.ts`).
+ * Chromium that can not start leaves the trace without one and adds a `warning`.
+ */
+async function openMirror(
+  host: MirrorHost,
+  runtime: AppRuntime,
+  opts: {
+    readonly trace: TraceOption;
+    readonly testIdAttribute: string;
+    readonly contextOptions: object | undefined;
+    readonly testInfo: TestInfo;
+    readonly warn: (message: string) => void;
+  },
+): Promise<Mirror | undefined> {
+  const platform = runtime.driver.platform;
+  // Web traces record the app's own page.
+  if (platform === 'web') return undefined;
+  if (!traceRecords(opts.trace, opts.testInfo) || inspectorActive()) return undefined;
+  try {
+    const page = await host.open(platform, Object.keys(opts.contextOptions ?? {}));
+    return new Mirror(page, runtime, opts.testIdAttribute, opts.warn);
+  } catch (e) {
+    opts.warn(mirrorUnavailable(e));
+    return undefined;
+  }
 }
 
 /**
@@ -301,8 +365,21 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
     { auto: true, box: true },
   ],
 
+  _toetsMirror: [
+    async ({ playwright }, use) => {
+      const host = new MirrorHost(playwright);
+      await use(host);
+      await host.close();
+    },
+    { scope: 'worker', box: true },
+  ],
+
   app: [
-    async ({ _toetsWorker, keyboards, video }, use, testInfo) => {
+    async (
+      { _toetsWorker, _toetsMirror, keyboards, video, trace, testIdAttribute, contextOptions },
+      use,
+      testInfo,
+    ) => {
       const worker = await acquireWorker(_toetsWorker, testInfo);
       const runtime = worker.runtime;
       const options = worker.config.options;
@@ -326,9 +403,18 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
       const recording = runtime.capabilities.has('video')
         ? await startVideo(driver, video, testInfo, warn)
         : undefined;
+      let mirror: Mirror | undefined;
       try {
+        mirror = await openMirror(_toetsMirror, runtime, {
+          trace,
+          testIdAttribute,
+          contextOptions,
+          testInfo,
+          warn,
+        });
+        setMirror(testInfo, mirror);
         runtime.setKeyboards(keyboards);
-        runtime.setHooks(stepHooks(runtime, testInfo, options));
+        runtime.setHooks(stepHooks(runtime, testInfo, options, mirror));
         try {
           await use(runtime.app);
         } finally {
@@ -340,6 +426,12 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
         // dump. Its video follows Playwright's modes (`retain-on-failure` keeps it).
         const failed =
           testInfo.status !== testInfo.expectedStatus && testInfo.status !== 'interrupted';
+        if (failed && mirror) {
+          // The trace ends on the screen the test failed on.
+          await mirror.syncFailure(Math.min(failureDumpBudget(testInfo), MIRROR_FAILURE_MAX_MS));
+        }
+        setMirror(testInfo, undefined);
+        await mirror?.close();
         if (failed) await attachFailure(runtime, testInfo, warn);
         const logs = await runtime.takeLogs();
         if (logs.length)
@@ -349,6 +441,8 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
           });
         await attachNetwork(runtime, testInfo);
       } finally {
+        setMirror(testInfo, undefined);
+        await mirror?.close();
         await recording?.finish(testInfo);
       }
     },

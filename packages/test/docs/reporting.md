@@ -34,17 +34,42 @@ export default defineConfig({
 });
 ```
 
-| Option                          | web                   | Android TV                                  | tvOS                                         |
-| ------------------------------- | --------------------- | ------------------------------------------- | -------------------------------------------- |
-| `video` (every mode)            | page screencast, WebM | `screenrecord`, MP4                         | `simctl io recordVideo`, MP4                 |
-| `video: { size, fps }`          | frame size and rate   | ignored: the device resolution and rate     | ignored: the device resolution and rate      |
-| `headless` (`--headed`)         | browser window        | emulator window, for emulators toets boots  | no effect: the Simulator window always shows |
-| `trace` (`--trace on`, UI mode) | full Playwright trace | steps, attachments, step artifacts          | steps, attachments, step artifacts           |
-| `screenshot`                    | Playwright's own      | no effect: use `steps` and the failure dump | no effect: use `steps` and the failure dump  |
+| Option                          | web                   | Android TV                                          | tvOS                                                |
+| ------------------------------- | --------------------- | --------------------------------------------------- | --------------------------------------------------- |
+| `video` (every mode)            | page screencast, WebM | `screenrecord`, MP4                                 | `simctl io recordVideo`, MP4                        |
+| `video: { size, fps }`          | frame size and rate   | ignored: the device resolution and rate             | ignored: the device resolution and rate             |
+| `headless` (`--headed`)         | browser window        | emulator window, for emulators toets boots          | no effect: the Simulator window always shows        |
+| `trace` (`--trace on`, UI mode) | full Playwright trace | [mirror page](#native-traces-the-mirror-page) trace | [mirror page](#native-traces-the-mirror-page) trace |
+| `screenshot`                    | Playwright's own      | the mirror page, while a trace records              | the mirror page, while a trace records              |
 
 Video follows Playwright's modes exactly (`on`, `retain-on-failure`, `on-first-retry`, ...): the recording runs while the `app` fixture is in use and is moved to the test's output folder as `video.webm` or `video.mp4`. As in Playwright, any outcome other than the expected one counts as a failure for the `retain-*` modes: a timed-out or stopped (`interrupted`) test keeps its video, showing what the app was doing, while a `test.fail()` test that fails as expected does not. `video: { show }` (Playwright's action overlay) applies to Playwright's own browser videos only.
 
 Video is a report artifact and never changes a test's result. A recording that fails to start, stop or move (some emulator images have no video encoder; a very short tvOS recording can come out empty) leaves the test as it was and adds a `warning` annotation, such as `video: the recording could not be stopped: ...`, shown in the HTML report and UI mode.
+
+## Native traces: the mirror page
+
+On Android TV and tvOS, a recording `trace` (`--trace on`, `retain-on-failure`, UI mode, ...) shows the device in Playwright's trace viewer and UI mode as it does a web page: a filmstrip, before and after snapshots of each action, element highlighting, Pick locator, and a live view of the running test in UI mode.
+
+toets shows the device screen on a hidden page of a headless Chromium, the mirror page. After every top-level action (`launch`, `press`, `pressUntilFocused`, ...) it takes a screenshot and the UI tree, and shows both on the page: the screenshot, with one transparent element per tree node laid over it at its bounds. Playwright traces that page like any other, so a snapshot is the device screen with the tree on top. The focused element has a magenta outline.
+
+- **Pick locator gives toets locators.** The tree's elements carry only the test ID (in `testIdAttribute`) and their text, so picked locators are `getByTestId(...)` and `getByText(...)`, which work on every platform. State is in `data-toets-*` attributes (`data-toets-focused`, `data-toets-disabled`, ...), never in roles or labels.
+- **What a snapshot shows.** An action's snapshot is the screen once it finished. Nested actions (inside `pressUntilFocused`, a page object step) show their parent's screen. An assertion shows the screen of the action before it, unless it fails: a failed assertion or action shows the screen at the failure.
+- **Evaluate steps.** Each sync is an `Evaluate` call on the mirror page, listed under its action, and the page loads once per test (a `Navigate` step in Before Hooks).
+- **Costs.** One screenshot and one tree per top-level action while the trace records, and about 0.7 MB per action at 1920x1080. Prefer `on-first-retry` or `retain-on-failure` over `on` outside UI mode. No trace recording, no mirror page: nothing changes in an untraced run.
+- **Needs Playwright's Chromium.** The mirror page runs in the Chromium of the `playwright` package (`npx playwright install chromium`), launched once per worker. Without it the test runs on and gets a `warning` annotation (`trace: no mirror page, Playwright's Chromium is not installed ...`); the trace then has steps and attachments only.
+- **Playwright's `screenshot` captures the mirror page** while a trace records: the device screen at the last action or failure. Without a trace it has no effect; use `steps` and the failure dump.
+- **Not in Playwright Inspector.** Under `PWDEBUG=1` toets starts no mirror page, so Inspector does not step through it.
+
+```ts
+// playwright.config.ts
+import { defineConfig, platforms } from '@toets/test';
+
+export default defineConfig({
+  app: { tvOS: { bundleId: 'com.example.tv', app: './build/Example.app' } },
+  use: { trace: 'on-first-retry' },
+  projects: [platforms.tvOS()],
+});
+```
 
 ## Parity matrix
 
@@ -68,4 +93,5 @@ Configure with `parityReport: { outputFile, summary }` (`outputFile` is relative
 
 - **A running device keeps its window.** `headless` applies when toets boots the device; a warm emulator is adopted only with the same window mode (others are stopped and booted again), and an `external` device stays as it is. tvOS always shows the Simulator window: XCUITest's headless mode would quit the Simulator app and every other simulator window with it.
 - **Video costs device time.** Recording runs on the device during the test; prefer `retain-on-failure` or `on-first-retry` over `on`.
+- **A native snapshot is a picture, not the app.** Text the tree does not report (an image's words, a video frame) is in the screenshot but cannot be picked, and a highlighted element sits where the tree says it is, which is where the driver presses.
 - **`--reporter` replaces the config's reporters.** Passing `--reporter=list` on the command line replaces every configured reporter, including the parity reporter. Configure reporters in the config file instead.

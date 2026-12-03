@@ -1,0 +1,125 @@
+/**
+ * The HTML of the mirror page (see `mirror.ts`): a native screen as a web page, so Playwright's
+ * trace viewer and UI mode can show it. Pure functions, no browser.
+ */
+import { normalizeText, type UINode, type UITree } from '@toets/core';
+
+/** Tag of every UI tree node in the pseudo-DOM: a custom element has no ARIA role. */
+export const NODE_TAG = 'toets-node';
+
+/**
+ * The mirror page itself, loaded once per test. `toetsMirror(n)` shows frame `n`: it loads the
+ * frame's screenshot and pseudo-DOM, swaps both in and resolves once they are painted, so the
+ * snapshot Playwright takes after the call shows the new screen. It never rejects: it resolves
+ * to `true`, or to why the frame could not be shown.
+ */
+export function mirrorShell(title: string): string {
+  return `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>${escapeHtml(title)}</title>
+<style>
+html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }
+.toets-screen { position: absolute; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none; user-select: none; }
+.toets-tree { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
+${NODE_TAG} { position: absolute; display: block; box-sizing: border-box; color: transparent; font: 1px/1 sans-serif; white-space: pre; visibility: visible; }
+${NODE_TAG}[data-toets-hidden] { visibility: hidden; }
+${NODE_TAG}[data-toets-focused] { outline: 2px solid rgba(255, 0, 255, 0.85); outline-offset: -2px; }
+</style>
+</head>
+<body>
+<img class="toets-screen" alt="">
+<div class="toets-tree"></div>
+<script>
+window.toetsMirror = async (n) => {
+  const show = async () => {
+    const image = new Image();
+    image.className = 'toets-screen';
+    image.alt = '';
+    image.src = '/frames/' + n + '.png';
+    const [html] = await Promise.all([
+      fetch('/frames/' + n + '.html').then((r) => (r.ok ? r.text() : Promise.reject(new Error('HTTP ' + r.status)))),
+      image.decode(),
+    ]);
+    const tree = document.createElement('div');
+    tree.className = 'toets-tree';
+    tree.innerHTML = html;
+    document.querySelector('.toets-screen').replaceWith(image);
+    document.querySelector('.toets-tree').replaceWith(tree);
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    return true;
+  };
+  const timeout = new Promise((r) => setTimeout(() => r('timed out'), 10000));
+  return Promise.race([show(), timeout]).catch((e) => String(e && e.message || e));
+};
+</script>
+</body>
+</html>
+`;
+}
+
+/**
+ * The text a node adds itself, without its children's: DOM text is always the concatenation of
+ * descendants, while a UI tree node's `text` already includes its visible children (drivers and
+ * `protocolToTree` put the own text first). When the two do not decompose (tvOS: an accessible
+ * element's label speaks for its subtree), the children keep their text and the node adds none.
+ * @internal
+ */
+export function ownText(node: UINode): string | null {
+  if (!node.visible || !node.text) return null;
+  const children = node.children.filter((c) => c.visible && c.text).map((c) => c.text);
+  if (!children.length) return node.text;
+  const joined = normalizeText(children.join(' '));
+  if (!joined || node.text === joined) return null;
+  if (node.text.endsWith(` ${joined}`)) return normalizeText(node.text.slice(0, -joined.length));
+  return null;
+}
+
+const round = (n: number): number => Math.round(n * 100) / 100;
+
+/**
+ * The pseudo-DOM of a UI tree: one `<toets-node>` per node, nested like the tree, positioned over
+ * the screenshot at its bounds (tree coordinates = CSS pixels of the mirror page). Only what
+ * toets selects by becomes something Playwright's locator generator uses: the test ID (in
+ * `testIdAttribute`) and the node's own text. State goes in `data-toets-*` attributes, which no
+ * generated locator uses; no roles or labels (VISION decision 6).
+ * @internal
+ */
+export function mirrorTree(tree: UITree, testIdAttribute: string): string {
+  const out: string[] = [];
+  const render = (node: UINode, parent: { x: number; y: number }): void => {
+    const b = node.bounds;
+    const attrs: string[] = [];
+    if (node.testId !== null) attrs.push(`${testIdAttribute}="${escapeHtml(node.testId)}"`);
+    if (!node.visible) attrs.push('data-toets-hidden');
+    if (node.focused) attrs.push('data-toets-focused');
+    if (node.focusable) attrs.push('data-toets-focusable');
+    if (node.selected) attrs.push('data-toets-selected');
+    if (!node.enabled) attrs.push('data-toets-disabled');
+    if (node.busy) attrs.push('data-toets-busy');
+    if (node.editable) attrs.push('data-toets-editable');
+    if (node.label !== null) attrs.push(`data-toets-label="${escapeHtml(node.label)}"`);
+    const style =
+      `left:${round(b.x - parent.x)}px;top:${round(b.y - parent.y)}px;` +
+      `width:${round(Math.max(0, b.width))}px;height:${round(Math.max(0, b.height))}px`;
+    attrs.push(`style="${style}"`);
+    out.push(`<${NODE_TAG} ${attrs.join(' ')}>`);
+    const text = ownText(node);
+    if (text) out.push(escapeHtml(text));
+    for (const child of node.children) render(child, b);
+    out.push(`</${NODE_TAG}>`);
+  };
+  render(tree.root, { x: 0, y: 0 });
+  return out.join('');
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}

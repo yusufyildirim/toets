@@ -17,13 +17,13 @@ export default defineConfig({
 
 **Host:** the Android SDK with an Android TV system image, and hardware acceleration (macOS, or Linux with KVM). See [Android TV on Linux](../ci/android.md) for CI.
 
-| Aspect    | Android TV                                                                            |
-| --------- | ------------------------------------------------------------------------------------- |
-| Test ID   | view resource ID                                                                      |
-| Focus     | the focused view, or the SDK's focus when connected                                   |
-| Keys      | Android keycodes; all TV keys including color, numeric, channel and media             |
-| Launch    | launch payload as the `__toets` intent extra; host ports forwarded with `adb reverse` |
-| Artifacts | logcat, screen recording (Playwright's `video`)                                       |
+| Aspect    | Android TV                                                                                                                  |
+| --------- | --------------------------------------------------------------------------------------------------------------------------- |
+| Test ID   | view resource ID                                                                                                            |
+| Focus     | the focused view, or the SDK's focus when connected                                                                         |
+| Keys      | Android keycodes; all TV keys including color, numeric, channel and media                                                   |
+| Launch    | launch payload as the `__toets` intent extra; host ports forwarded with `adb reverse`                                       |
+| Artifacts | logcat, screen recording (Playwright's `video`), [trace](../reference/test/docs/reporting.md#native-traces-the-mirror-page) |
 
 Options (SDK path, Appium, remote profile, logcat, managed emulators): [Android TV setup](../reference/driver-android-tv/docs/setup.md) and [devices](../reference/driver-android-tv/docs/devices.md).
 

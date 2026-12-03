@@ -27,6 +27,8 @@ interface RunResult {
   status: number | null;
   output: string;
   dir: string;
+  /** From the stop (Ctrl+C) until the runner exited, for stopped runs. */
+  stopMs?: number;
 }
 
 function playwright(dir: string, args: string[], env: Record<string, string> = {}): RunResult {
@@ -80,8 +82,10 @@ async function playwrightStopped(
     await exited;
     throw new Error(`The test never started (exit code ${child.exitCode}):\n${output}`);
   }
+  const stoppedAt = Date.now();
   child.kill('SIGINT');
-  return { status: await exited, output, dir: out };
+  const status = await exited;
+  return { status, output, dir: out, stopMs: Date.now() - stoppedAt };
 }
 
 interface JsonAttachment {
@@ -153,6 +157,44 @@ function filesMatching(dir: string, pattern: RegExp): string[] {
   return readdirSync(dir, { recursive: true, encoding: 'utf8' }).filter((f) => pattern.test(f));
 }
 
+/** Entry names of a zip (Info-ZIP `unzip`, on every CI image). */
+const zipEntries = (zip: string): string[] =>
+  spawnSync('unzip', ['-Z1', zip], { encoding: 'utf8' }).stdout.split('\n').filter(Boolean);
+
+/** Text of one zip entry. */
+const zipText = (zip: string, name: string): string =>
+  spawnSync('unzip', ['-p', zip, name], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 }).stdout;
+
+/**
+ * Every step a trace records (Playwright API calls and assertions included, which the JSON
+ * reporter leaves out), by title path: `press SELECT > Evaluate`.
+ */
+function tracedSteps(zip: string): string[] {
+  const steps = new Map<string, { title: string; parentId?: string }>();
+  for (const line of zipText(zip, 'test.trace').split('\n')) {
+    if (!line) continue;
+    const event = JSON.parse(line) as {
+      type: string;
+      callId?: string;
+      parentId?: string;
+      title?: string;
+    };
+    if (event.type === 'before' && event.callId) {
+      steps.set(event.callId, {
+        title: event.title ?? '',
+        ...(event.parentId ? { parentId: event.parentId } : {}),
+      });
+    }
+  }
+  const path = (id: string | undefined): string => {
+    const step = id ? steps.get(id) : undefined;
+    if (!step) return '';
+    const parent = path(step.parentId);
+    return parent ? `${parent} > ${step.title}` : step.title;
+  };
+  return [...steps.keys()].map(path);
+}
+
 const driverContext = (dir: string, platform: string): unknown =>
   JSON.parse(readFileSync(join(dir, `${platform}-driver-context.json`), 'utf8'));
 
@@ -219,6 +261,14 @@ describe('@toets/test end to end', () => {
     ).toBe('PNG');
     expect(readFileSync(yaml?.path ?? '', 'utf8')).toContain('details_title');
     expect(filesMatching(join(first.dir, 'test-results'), /\.toets-step-/)).toEqual([]);
+  });
+
+  it('starts no mirror page while no trace is recorded', () => {
+    const tvos = tests(first.dir).filter((t) => t.project === 'tvos');
+    const titles = tvos.flatMap((t) => stepTitles(t.result.steps));
+    expect(titles).toContain('press SELECT');
+    expect(titles).not.toContain('Launch browser');
+    expect(titles).not.toContain('Evaluate');
   });
 
   it("follows Playwright's video and headless options", () => {
@@ -339,5 +389,105 @@ describe('@toets/test end to end', () => {
     // app was doing when the run was stopped.
     expect(names).toContain('video');
     expect(filesMatching(join(stopped.dir, 'test-results'), /video\.mp4$/)).toHaveLength(1);
+  });
+});
+
+describe('native traces: the mirror page', () => {
+  /** The trace of the run's only test, with its result. */
+  function traced(run: RunResult): { result: JsonResult; zip: string; entries: string[] } {
+    const [t] = tests(run.dir);
+    if (!t) throw new Error(`no test ran:\n${run.output}`);
+    const zip = t.result.attachments.find((a) => a.name === 'trace')?.path ?? '';
+    expect(zip, run.output).toMatch(/trace\.zip$/);
+    return { result: t.result, zip, entries: zipEntries(zip) };
+  }
+
+  it('records every action on the device screen with its elements', { timeout: 150_000 }, () => {
+    const run = playwright('trace', ['--project=tvos', '--trace=on', '-g', 'opens details']);
+    expect(run.status, run.output).toBe(0);
+    const { result, zip, entries } = traced(run);
+    expect(result.annotations.filter((a) => a.description?.startsWith('trace:'))).toEqual([]);
+
+    // One snapshot-taking call per top-level action, inside it: its before/after snapshots are
+    // the screens before and after the action. Nested steps show their parent's.
+    const paths = tracedSteps(zip);
+    expect(paths).toContain('launch > Evaluate');
+    expect(paths).toContain("pressUntilFocused RIGHT getByTestId('card_2') > Evaluate");
+    expect(paths).not.toContain(
+      "pressUntilFocused RIGHT getByTestId('card_2') > press RIGHT > Evaluate",
+    );
+    expect(paths).toContain('press SELECT > Evaluate');
+    expect(paths).toContain('press BACK > Evaluate');
+
+    // Screenshots are trace resources (stored once), the pseudo-DOM carries test IDs and state.
+    expect(entries.filter((e) => /^resources\/\w+\.png$/.test(e)).length).toBeGreaterThan(1);
+    const frames = entries
+      .filter((e) => /^resources\/\w+\.html$/.test(e))
+      .map((e) => zipText(zip, e));
+    expect(frames.some((f) => f.includes('data-testid="card_2" data-toets-focused'))).toBe(true);
+    expect(frames.some((f) => /data-testid="details_title"[^>]*>Movie 2</.test(f))).toBe(true);
+    const events = entries
+      .filter((e) => e.endsWith('.trace'))
+      .map((e) => zipText(zip, e))
+      .join('\n');
+    expect(events).toContain('"type":"frame-snapshot"');
+    expect(events).toContain('"type":"screencast-frame"');
+    expect(events).toContain('toetsMirror(');
+  });
+
+  it('shows the screen a failed assertion saw', { timeout: 150_000 }, () => {
+    const run = playwright('trace-fail', ['--project=tvos', '--trace=on', '-g', 'focus mismatch'], {
+      TOETS_SMOKE_MODE: 'fail',
+    });
+    expect(run.status).toBe(1);
+    const { result, zip } = traced(run);
+    expect(result.status).toBe('failed');
+    const paths = tracedSteps(zip);
+    expect(
+      paths.some((p) => /^Expect "toBeFocused" > Evaluate$/.test(p)),
+      paths.join('\n'),
+    ).toBe(true);
+    // The failed assertion already showed the final screen: no second update in teardown.
+    expect(paths.filter((p) => p.endsWith('> Evaluate'))).toHaveLength(3);
+    // Playwright's error context gets no page snapshot of the mirror page.
+    const context = result.attachments.find((a) => a.name === 'error-context');
+    if (context?.path) expect(readFileSync(context.path, 'utf8')).not.toContain('Page snapshot');
+  });
+
+  it(
+    'leaves the trace without it, and says so, when Chromium is missing',
+    { timeout: 150_000 },
+    () => {
+      const browsers = mkdtempSync(join(tmpdir(), 'toets-no-browsers-'));
+      try {
+        const run = playwright(
+          'trace-no-chromium',
+          ['--project=tvos', '--trace=on', '-g', 'opens details'],
+          { PLAYWRIGHT_BROWSERS_PATH: browsers },
+        );
+        expect(run.status, run.output).toBe(0);
+        const [t] = tests(run.dir);
+        expect(t?.result.annotations).toContainEqual({
+          type: 'warning',
+          description: expect.stringMatching(
+            /^trace: no mirror page, Playwright's Chromium is not installed/,
+          ),
+        });
+      } finally {
+        rmSync(browsers, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('stops a traced run quickly', { timeout: 150_000 }, async () => {
+    const stopped = await playwrightStopped('trace-interrupt', ['--project=tvos', '--trace=on'], {
+      TOETS_SMOKE_MODE: 'interrupt',
+    });
+    expect(stopped.status, stopped.output).not.toBe(0);
+    expect(stopped.stopMs).toBeLessThan(10_000);
+    const statuses = JSON.parse(
+      readFileSync(join(stopped.dir, 'statuses.json'), 'utf8'),
+    ) as ResultStatus[];
+    expect(statuses[0]?.status).toBe('interrupted');
   });
 });
