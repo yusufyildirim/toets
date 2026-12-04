@@ -74,6 +74,7 @@ test('shows the empty state when the watchlist is empty', async ({ app }) => {
 - App-specific setup (splash, sign-in) lives in a fixture in the project. (`guides/writing-tests`)
 - Enter text with `fill` and `app.keyboard`, never by pressing keys one by one. An app-drawn keyboard (OSK, PIN pad) must be declared with `defineKeyboard()` in the `keyboards` option, in a file that imports only `defineKeyboard`; pass `{ mask: true }` for PINs and passwords. (`concepts/text-input`)
 - Deep links: one canonical URL in tests (`myapp://details/42`), `requires('deeplink.launch')` / `requires('deeplink.open')`, and assert focus right after landing. Platform forms (web path, Fire TV intent) go in the config's `deepLink` mappers, never in the test. (`concepts/deep-links`)
+- The app's saved data (sign-in, onboarding, settings) carries over between tests in a worker. Launch with `clearData: true` when a test writes it or needs a clean start; never rely on an earlier test having signed in. (`reference/test/docs/app-fixture`)
 - Serial flows only for journeys that can not be set up directly; prefer named states. (`guides/serial-flows`)
 - No `sleep`, no `waitForTimeout`, no raw keycodes, no `if (platform)`, no `platformOnly` unless a maintainer asks for it.
 - Keep text snapshot assertions to a region, with mocked data. (`concepts/text-snapshots`)

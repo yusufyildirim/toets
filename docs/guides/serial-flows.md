@@ -4,7 +4,7 @@ description: Serial flows run tests in order on one shared app instance, with Pl
 
 # Serial flows
 
-By default every test is independent. A **serial flow** groups tests that run in order, in one worker, on **one shared `app`**: each test continues where the previous one left off. The semantics are Playwright's serial mode, identical on every platform.
+By default every test gets a terminated app, though its saved data carries over within the worker ([app data](../reference/test/docs/app-fixture.md#tv-trap-app-data-carries-over-within-a-worker)). A **serial flow** groups tests that run in order, in one worker, on **one shared `app`**: each test continues where the previous one left off. The semantics are Playwright's serial mode, identical on every platform.
 
 ```ts run
 import { test, expect, Key } from '@toets/test';

@@ -224,7 +224,11 @@ export interface LaunchOptions {
   /** Named app state to launch into (`app.state`). */
   readonly state?: string;
   readonly flags?: Readonly<Record<string, string | number | boolean>>;
-  /** Clear app data before launching. Default false. */
+  /**
+   * Clear app data before launching, as `reset()` does. Default false: the app's saved data
+   * (storage, sign-in, settings) otherwise carries over from earlier tests in the worker, and on
+   * a reused device from earlier runs.
+   */
   readonly clearData?: boolean;
   /**
    * Launches the app from this deep link instead of its launcher entry (`deeplink.launch`): the
@@ -260,7 +264,12 @@ export interface App {
    * await app.openDeepLink('myapp://details/42');
    */
   openDeepLink(url: string): Promise<void>;
+  /** Stops the app. Its saved data stays, as when a user closes a TV app. */
   terminate(): Promise<void>;
+  /**
+   * Stops the app and clears its data (web: cookies and storage, the HTTP cache stays; Android
+   * TV: `pm clear`; tvOS: the app's data container). Device-level state is not touched.
+   */
   reset(): Promise<void>;
 
   getByTestId(testId: string): Locator;

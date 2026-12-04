@@ -17,7 +17,7 @@ toets uses Appium underneath on Android TV and tvOS, but tests never see it. Ses
 | `el.waitForDisplayed()`, `browser.waitUntil(...)`   | `await expect(locator).toBeVisible()`                                            |
 | `driver.activateApp(id)`, `driver.terminateApp(id)` | `app.launch()`, `app.terminate()`                                                |
 | `mobile: shell` with `dumpsys` for player state     | `await expect(app.media).toBePlaying()` (`media.state`)                          |
-| Booting emulators and port math in scripts          | the device pool: one device per worker, reset between tests                      |
+| Booting emulators and port math in scripts          | the device pool: one device per worker, kept warm locally                        |
 
 ## Principles
 

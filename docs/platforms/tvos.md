@@ -37,3 +37,4 @@ The remote has up, down, left, right, select, back (the Menu button), play/pause
 - **Presses right after a screen change are lost.** Until the new screen holds focus, the remote does nothing. Assert focus on it (`toBeFocused`), not just visibility, before the next press.
 - **First run builds WebDriverAgent.** It takes about a minute once per Xcode version (cached in `~/Library/Caches/toets/tvos-wda`); cache that folder in CI.
 - **`BACK` on the home screen leaves the app.** As on a real Apple TV.
+- **The app's data outlives the run.** Simulators are reused, never erased: a test can start with data from an earlier test, worker or run. Launch with `clearData` when it needs a clean start ([app data](../reference/test/docs/app-fixture.md#tv-trap-app-data-carries-over-within-a-worker)).

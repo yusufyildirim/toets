@@ -15,7 +15,7 @@ A good toets test drives the app the way a user does with a remote, checks what 
 ## Principles
 
 - **One behavior per test.** Name it after the behavior: `'remembers focus when returning to a rail'`.
-- **Independent tests.** Each test sets up what it needs. Share state only through [serial flows](./serial-flows.md), and only when it is the point.
+- **Independent tests.** Each test sets up what it needs. Share state only through [serial flows](./serial-flows.md), and only when it is the point. The app's saved data carries over between tests in a worker; launch with `clearData` when a test writes it or needs a clean start ([app data](../reference/test/docs/app-fixture.md#tv-trap-app-data-carries-over-within-a-worker)).
 - **Navigate like a user.** Focus and keys only; there is no click. Use [`navigateTo`](../concepts/focus.md) to get somewhere, explicit presses when navigation is the behavior.
 - **Locate by test ID.** Text for user-facing copy only. See [Locators and assertions](../concepts/locators-and-assertions.md).
 - **Let assertions wait.** Never sleep, never poll by hand. Anchor negative assertions on a positive one. See [Idle](../concepts/idle.md).

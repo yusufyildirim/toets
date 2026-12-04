@@ -38,3 +38,5 @@ Everything toets runs then targets that set (`simctl --set`, XCUITest's `simulat
 ## Trap
 
 Never share one simulator between workers or with a human: focus is global to the device, so two drivers on one simulator steal each other's focus.
+
+A simulator keeps the app and its data under every reuse policy: toets never erases it, and installing a changed `.app` keeps the data, so a run can start with data an earlier run left, `never` runs included. Tests that need a clean start launch with `clearData` ([app data](../../test/docs/app-fixture.md#tv-trap-app-data-carries-over-within-a-worker)).
