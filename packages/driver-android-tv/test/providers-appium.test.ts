@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync } from '
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   ensureAppiumHome,
   externalAppiumServer,
@@ -69,7 +69,7 @@ describe('Appium server', () => {
     try {
       const starting = startAppiumServer({ runner, env: { ANDROID_HOME: '/sdk' }, port });
       // Only the server's own line proves it owns the port.
-      await new Promise((r) => setTimeout(r, 20));
+      await vi.waitFor(() => expect(runner.processes).toHaveLength(1), { interval: 1 });
       runner.processes[0]!.emit(`REST http interface listener started on http://127.0.0.1:${port}`);
       const server = await starting;
       expect(server).toMatchObject({ hostname: '127.0.0.1', port });
@@ -104,7 +104,7 @@ describe('Appium server', () => {
       port: await freePort(),
       startTimeoutMs: 5000,
     });
-    await new Promise((r) => setTimeout(r, 20));
+    await vi.waitFor(() => expect(runner.processes).toHaveLength(1), { interval: 1 });
     runner.processes[0]!.emit('Error: Could not load driver uiautomator2');
     runner.processes[0]!.exit(1);
     const err = await pending.catch((e: unknown) => e);

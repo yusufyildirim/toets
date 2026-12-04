@@ -18,6 +18,44 @@ env:
   ANDROID_TV_ABI: x86
 
 jobs:
+  # Whether the device jobs (Android TV, tvOS) have anything to test. A pull request that only
+  # touches docs, skills, changesets or Markdown skips them; pushes to main always run them (and
+  # keep their caches warm for pull requests). Skipping with `if:` rather than `paths-ignore`
+  # keeps the workflow, and its required `Check` and `E2E (web, Chromium)`, running for every
+  # pull request.
+  changes:
+    name: Changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      native: ${{ steps.filter.outputs.native }}
+    steps:
+      # The pull request's merge commit, with its base as the first parent.
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          native=true
+          # When the diff can not be read, run everything rather than skip.
+          if [ "$EVENT" = pull_request ] && files=$(git diff --name-only HEAD^1 HEAD); then
+            native=false
+            while IFS= read -r file; do
+              case "$file" in
+                '' | docs/* | skills/* | .changeset/* | *.md | LICENSE | .github/workflows/docs.yml | .github/workflows/release.yml) ;;
+                *)
+                  echo "Device jobs run: $file changed"
+                  native=true
+                  break
+                  ;;
+              esac
+            done <<< "$files"
+          fi
+          echo "native=$native" >> "$GITHUB_OUTPUT"
+
   check:
     name: Check
     runs-on: ubuntu-24.04
@@ -32,8 +70,9 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
-      # driver-web unit tests launch headless Chromium.
+      # driver-web unit tests and the mirror page tests launch headless Chromium.
       - uses: ./.github/actions/setup-chromium
+        timeout-minutes: 10
       # Format, lint, typecheck, API docs, unit tests (packages and examples) and the docs checks
       # (examples run against the docs' in-memory demo app, no browser).
       - run: pnpm check
@@ -59,6 +98,7 @@ jobs:
       - run: pnpm build
         working-directory: .
       - uses: ./.github/actions/setup-chromium
+        timeout-minutes: 10
       - run: pnpm build:web
       # Both web projects run in Chromium: with the in-app SDK and black-box.
       - run: pnpm e2e --project=web --project=web-blackbox
@@ -76,6 +116,8 @@ jobs:
 
   build-android:
     name: Build Android TV app
+    needs: [changes]
+    if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -144,8 +186,14 @@ jobs:
             args: --project=android-tv-blackbox --shard=1/2
           - name: android-tv-blackbox-2
             args: --project=android-tv-blackbox --shard=2/2
-          - name: fire-tv
-            args: --project=fire-tv
+          # The shortest job also proves native traces on a real device: every test traced, and
+          # scripts/check-traces.ts fails the job unless each trace shows the device through the
+          # mirror page. Elsewhere traces are recorded only on a retry, and a mirror page that
+          # could not open only warns. Both tree sources: the SDK (fire-tv) and black-box (the
+          # deep link tests again, without the SDK).
+          - name: fire-tv-traced
+            args: --project=fire-tv --project=android-tv-blackbox --trace=on deep-links.spec.ts
+            check-traces: true
     defaults:
       run:
         working-directory: examples/tv-app
@@ -167,15 +215,24 @@ jobs:
           image: system-images;android-${{ env.ANDROID_TV_API }};android-tv;${{ env.ANDROID_TV_ABI }}
       - run: pnpm install --frozen-lockfile
         working-directory: .
-      # Retries record a trace: the mirror page needs Playwright's Chromium. Optional here (a
-      # missing one only costs the trace a warning), so a stuck apt mirror cannot hang the job.
+      # The tests run from the sources; only the process reaper (which stops emulators a hard
+      # killed run leaves behind) runs built, from @toets/core's dist.
+      - name: Build the process reaper
+        run: pnpm --filter '@toets/core...' build
+        working-directory: .
+      # The mirror page needs Playwright's Chromium. Optional where traces are only recorded on a
+      # retry (a missing one costs those traces a warning, not the run); required where they are
+      # checked.
       - uses: ./.github/actions/setup-chromium
-        timeout-minutes: 5
-        continue-on-error: true
+        timeout-minutes: 10
+        continue-on-error: ${{ !matrix.check-traces }}
       - name: Run Android TV E2E
         env:
           TOETS_DEBUG: 1
         run: pnpm e2e ${{ matrix.args }}
+      - name: Check the traces show the device
+        if: ${{ !cancelled() && matrix.check-traces }}
+        run: node scripts/check-traces.ts test-results/results.json
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
@@ -188,18 +245,35 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  build-tvos:
-    name: Build tvOS app
+  # tvOS runs on 2 macOS jobs, each building the app itself when the cache misses. Hosted macOS
+  # arm64 runners are scarce: a job left unassigned is cancelled after 15 minutes, failing the
+  # run, so every macOS job is another chance of that. A separate build job (one more runner, in
+  # series) and a third shard cost more in such failures than they saved in time: each shard
+  # pays ~4 minutes of setup and simulator boot for ~2-3 minutes of tests.
+  e2e-tvos:
+    name: E2E (tvOS ${{ matrix.shard }})
+    needs: [changes]
+    if: needs.changes.outputs.native == 'true'
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ['1/2', '2/2']
+    defaults:
+      run:
+        working-directory: examples/tv-app
     steps:
       - uses: actions/checkout@v7
-      - name: Read Xcode build
+      - name: Ensure tvOS simulator runtime and read Xcode build
         id: xcode
+        working-directory: .
         run: |
           xcodebuild -version
           build=$(xcodebuild -version | awk '/Build version/ {print $3}')
           echo "build=$build" >> "$GITHUB_OUTPUT"
+          runtimes=$(xcrun simctl list runtimes)
+          grep -q tvOS <<< "$runtimes" || xcodebuild -downloadPlatform tvOS
       - name: Compute tvOS app cache key
         id: app-key
         run: echo "value=tvos-app-v2-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('pnpm-lock.yaml', '.tool-versions', 'tsconfig.base.json', 'tsdown.shared.ts', 'packages/protocol/package.json', 'packages/protocol/tsdown.config.ts', 'packages/protocol/tsconfig.json', 'packages/protocol/src/**', 'packages/sdk/package.json', 'packages/sdk/tsdown.config.ts', 'packages/sdk/tsconfig.json', 'packages/sdk/src/**', 'packages/sdk-react-native/package.json', 'packages/sdk-react-native/tsdown.config.ts', 'packages/sdk-react-native/tsconfig.json', 'packages/sdk-react-native/src/**', 'examples/tv-app/app.config.ts', 'examples/tv-app/metro.config.ts', 'examples/tv-app/index.ts', 'examples/tv-app/package.json', 'examples/tv-app/src/**', 'examples/tv-app/modules/**', 'examples/tv-app/scripts/build-native.ts') }}" >> "$GITHUB_OUTPUT"
@@ -210,15 +284,12 @@ jobs:
           path: examples/tv-app/dist/tvos/toetsTV.app
           key: ${{ steps.app-key.outputs.value }}
       - uses: pnpm/action-setup@v6
-        if: steps.app-cache.outputs.cache-hit != 'true'
       - uses: actions/setup-node@v7
-        if: steps.app-cache.outputs.cache-hit != 'true'
         with:
           node-version-file: .tool-versions
           cache: pnpm
-      - name: Install dependencies
-        if: steps.app-cache.outputs.cache-hit != 'true'
-        run: pnpm install --frozen-lockfile
+      - run: pnpm install --frozen-lockfile
+        working-directory: .
       - name: Cache CocoaPods
         if: steps.app-cache.outputs.cache-hit != 'true'
         uses: actions/cache@v6
@@ -227,66 +298,27 @@ jobs:
           key: cocoapods-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'examples/tv-app/package.json') }}
           restore-keys: |
             cocoapods-v1-${{ runner.os }}-${{ runner.arch }}-
+      # On a cache miss both shards build (in parallel, as fast as one); the first saves it.
       - name: Build tvOS simulator app (arm64)
         if: steps.app-cache.outputs.cache-hit != 'true'
-        working-directory: examples/tv-app
         env:
           TVOS_ARCHS: arm64
         run: pnpm build:tvos
       - name: Save built tvOS simulator app
-        if: steps.app-cache.outputs.cache-hit != 'true'
+        if: steps.app-cache.outputs.cache-hit != 'true' && strategy.job-index == 0
         uses: actions/cache/save@v6
         with:
           path: examples/tv-app/dist/tvos/toetsTV.app
           key: ${{ steps.app-key.outputs.value }}
-      - name: Archive tvOS simulator app for E2E jobs
-        run: tar -cf examples/tv-app/dist/tvos/toetsTV.app.tar -C examples/tv-app/dist/tvos toetsTV.app
-      - name: Upload tvOS simulator app for E2E jobs
-        uses: actions/upload-artifact@v7
-        with:
-          name: tvos-app
-          path: examples/tv-app/dist/tvos/toetsTV.app.tar
-          retention-days: 1
-
-  e2e-tvos:
-    name: E2E (tvOS ${{ matrix.shard }})
-    needs: [build-tvos]
-    runs-on: macos-26
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ['1/3', '2/3', '3/3']
-    defaults:
-      run:
-        working-directory: examples/tv-app
-    steps:
-      - uses: actions/checkout@v7
-      - name: Ensure tvOS simulator runtime and read Xcode build
-        id: xcode
-        run: |
-          build=$(xcodebuild -version | awk '/Build version/ {print $3}')
-          echo "build=$build" >> "$GITHUB_OUTPUT"
-          xcrun simctl list runtimes | grep -q tvOS || xcodebuild -downloadPlatform tvOS
-      - name: Download tvOS simulator app
-        uses: actions/download-artifact@v7
-        with:
-          name: tvos-app
-          path: examples/tv-app/dist/tvos
-      - name: Extract tvOS simulator app
+      # The tests run from the sources; only the process reaper (which stops simulators a hard
+      # killed run leaves behind) runs built, from @toets/core's dist.
+      - name: Build the process reaper
+        run: pnpm --filter '@toets/core...' build
         working-directory: .
-        run: tar -xf examples/tv-app/dist/tvos/toetsTV.app.tar -C examples/tv-app/dist/tvos && rm examples/tv-app/dist/tvos/toetsTV.app.tar
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
-        with:
-          node-version-file: .tool-versions
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-        working-directory: .
-      # Retries record a trace: the mirror page needs Playwright's Chromium. Optional here (a
-      # missing one only costs the trace a warning), so a stuck apt mirror cannot hang the job.
+      # The mirror page needs Playwright's Chromium. Optional here: traces are only recorded on
+      # a retry, and a missing Chromium costs them a warning, not the run.
       - uses: ./.github/actions/setup-chromium
-        timeout-minutes: 5
+        timeout-minutes: 10
         continue-on-error: true
       - name: Read WebDriverAgent version
         id: wda
@@ -306,7 +338,7 @@ jobs:
         run: pnpm e2e --project=tvos --shard=${{ matrix.shard }}
       - name: Check for built WebDriverAgent
         id: wda-ready
-        if: ${{ !cancelled() && steps.wda-cache.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && steps.wda-cache.outputs.cache-hit != 'true' && strategy.job-index == 0 }}
         run: |
           if ls ~/Library/Caches/toets/tvos-wda/*/.toets-complete-* >/dev/null 2>&1; then
             echo "ready=true" >> "$GITHUB_OUTPUT"

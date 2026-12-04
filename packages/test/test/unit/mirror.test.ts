@@ -344,6 +344,7 @@ describe('mirror page text in Chromium', () => {
       // Frame 1 loads slowly; frame 2 is asked for while it loads.
       let release: () => void = () => {};
       const slow = new Promise<void>((r) => (release = r));
+      const loading = deferred<void>();
       const png = Buffer.from(
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
         'base64',
@@ -354,14 +355,17 @@ describe('mirror page text in Chromium', () => {
           return route.fulfill({ contentType: 'text/html', body: mirrorShell('x') });
         const frame = /^\/frames\/(\d+)\.(png|html)$/.exec(path);
         if (!frame) return route.fulfill({ status: 404 });
-        if (frame[1] === '1') await slow;
+        if (frame[1] === '1') {
+          loading.resolve();
+          await slow;
+        }
         return frame[2] === 'png'
           ? route.fulfill({ contentType: 'image/png', body: png })
           : route.fulfill({ contentType: 'text/html', body: `<i>frame ${frame[1]}</i>` });
       });
       await page.goto('http://mirror.test/mirror/x');
       const first = page.evaluate('toetsMirror(1)');
-      await page.waitForTimeout(100);
+      await loading.promise;
       expect(await page.evaluate('toetsMirror(2)')).toBe(true);
       release();
       expect(await first).toBe('a newer frame is shown');
@@ -441,21 +445,32 @@ describe('mirror page updates', () => {
     const warnings: string[] = [];
     const { mirrorPage, calls } = fakePage();
     const mirror = new Mirror(mirrorPage, runtime as never, 'data-testid', (m) => warnings.push(m));
-    // A step update whose screenshot hangs past its timeout.
-    const stuck = mirror.sync('step', 200);
-    const started = Date.now();
-    // The failure update queued behind it resolves within its own budget all the same.
-    await mirror.syncFailure(100);
-    expect(Date.now() - started).toBeLessThan(180);
-    expect(await stuck).toBeNull();
-    expect(warnings).toEqual([
-      'trace: the mirror page could not show the screen: it took longer than 100ms',
-    ]);
-    // The timed-out update shows nothing once its screenshot arrives; the next one does.
-    screenshot.resolve(pngHeader(10, 10));
-    expect(await mirror.sync('step', 1_000)).not.toBeNull();
-    await new Promise((r) => setTimeout(r, 20));
-    expect(calls).toEqual([1]);
+    // Timers on the test's clock: a busy machine can not stretch the budgets.
+    vi.useFakeTimers();
+    try {
+      // A step update whose screenshot hangs past its timeout.
+      const stuck = mirror.sync('step', 200);
+      // The failure update queued behind it resolves within its own budget all the same.
+      let failureDone = false;
+      const failure = mirror.syncFailure(100).then(() => (failureDone = true));
+      await vi.advanceTimersByTimeAsync(99);
+      expect(failureDone).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(failureDone).toBe(true);
+      await failure;
+      await vi.advanceTimersByTimeAsync(100);
+      expect(await stuck).toBeNull();
+      expect(warnings).toEqual([
+        'trace: the mirror page could not show the screen: it took longer than 100ms',
+      ]);
+      // The timed-out update shows nothing once its screenshot arrives; the next one does.
+      screenshot.resolve(pngHeader(10, 10));
+      expect(await mirror.sync('step', 1_000)).not.toBeNull();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(calls).toEqual([1]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

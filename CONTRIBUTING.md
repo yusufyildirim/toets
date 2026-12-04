@@ -16,7 +16,7 @@ pnpm check
 
 The example app's suite runs in Chromium with `pnpm build:web && pnpm e2e --project=web` in `examples/tv-app`. Device projects need an emulator or simulator; see its [README](./examples/tv-app/README.md).
 
-CI ([`ci.yml`](./.github/workflows/ci.yml)) runs `pnpm check` and the web E2E suite; device platforms are verified locally.
+CI ([`ci.yml`](./.github/workflows/ci.yml)) runs `pnpm check` and the web E2E suite on every pull request; both are required. Unless a pull request only changes docs, skills, changesets or Markdown, it also runs the suite on Android TV emulators and tvOS simulators, and one Android TV job traces all its tests and fails unless the traces show the device. The workflow's comments explain its layout.
 
 ## Pull requests
 
