@@ -417,13 +417,15 @@ describe('ManagedDeviceProvider', () => {
   it('registers the snapshot emulator as not ready while it makes the snapshot', async () => {
     const t = setup();
     let during: unknown;
-    t.runner.on('emu avd snapshot save', () => {
-      during = t.pool().list();
+    // Read the pool before the snapshot "finishes": a list still pending then may only see the
+    // registry after the emulator was marked ready or removed.
+    t.runner.on('emu avd snapshot save', async () => {
+      during = await t.pool().list();
       mkdirSync(join(t.avdHome, `${AVD}.avd`, 'snapshots', CLEAN_SNAPSHOT), { recursive: true });
       return 'OK\n';
     });
     await t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
-    expect(await during).toMatchObject([
+    expect(during).toMatchObject([
       { address: 'emulator-5554', ready: false, meta: { purpose: CLEAN_SNAPSHOT } },
     ]);
   });
