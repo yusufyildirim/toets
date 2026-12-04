@@ -39,6 +39,8 @@ function playwright(dir: string, args: string[], env: Record<string, string> = {
       ...process.env,
       NODE_OPTIONS: '--conditions=@toets/source',
       TOETS_SMOKE_DIR: join(root, dir),
+      // Device sessions and their state stay in the test's directory, away from the machine's.
+      TOETS_STATE_DIR: join(root, 'state'),
       CI: '',
       ...env,
     },
@@ -64,6 +66,7 @@ async function playwrightStopped(
       ...process.env,
       NODE_OPTIONS: '--conditions=@toets/source',
       TOETS_SMOKE_DIR: out,
+      TOETS_STATE_DIR: join(root, 'state'),
       CI: '',
       ...env,
     },

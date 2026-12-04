@@ -62,7 +62,12 @@ export default defineConfig({
   // Playwright's own options, on every platform: a CI retry records the screen and a trace (on
   // devices, through the mirror page when Playwright's Chromium is installed).
   use: { video: 'on-first-retry', trace: 'on-first-retry' },
-  reporter: [['list'], ['html', { open: 'never', outputFolder: '../playwright-report' }]],
+  reporter: [
+    ['list'],
+    ['html', { open: 'never', outputFolder: '../playwright-report' }],
+    // CI checks the device traces in it (scripts/check-traces.ts).
+    ...(process.env.CI ? [['json', { outputFile: '../test-results/results.json' }] as const] : []),
+  ],
   parityReport: { outputFile: '../toets-report/parity.md' },
   // The API (8091) and the web build (8090). Mocked runs proxy unhandled API calls here. Ready
   // once the API answers (it starts last); native projects need no web build.

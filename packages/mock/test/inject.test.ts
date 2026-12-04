@@ -51,10 +51,26 @@ describe('latency()', () => {
     const slow = await timed(() =>
       viaMock(server.url, '/echo', { origin: upstream.origin, method: 'POST', body: 'x' }),
     );
-    const fast = await timed(() => viaMock(server.url, '/echo', { origin: upstream.origin }));
     expect(slow).toBeGreaterThanOrEqual(95);
-    expect(fast).toBeLessThan(90);
-    expect(server.requests().map((r) => r.mocked)).toEqual([false, false]);
+    // Requests that do not match are never held: with matching ones held for good (no stopwatch
+    // to flake on a busy machine), one still gets its answer.
+    server.use(latency('infinite', { method: 'post' }));
+    const controller = new AbortController();
+    const held = viaMock(server.url, '/echo', {
+      origin: upstream.origin,
+      method: 'POST',
+      body: 'x',
+      signal: controller.signal,
+    });
+    await until(() => server.requests().length === 2);
+    expect((await viaMock(server.url, '/echo', { origin: upstream.origin })).status).toBe(200);
+    controller.abort();
+    await expect(held).rejects.toThrow();
+    expect(server.requests().map((r) => [r.method, r.mocked])).toEqual([
+      ['POST', false],
+      ['POST', false],
+      ['GET', false],
+    ]);
   });
 
   it("'infinite' never answers; the app's abort is recorded", async () => {

@@ -1,5 +1,10 @@
 name: Setup Chromium
-description: Install Playwright Chromium and its system dependencies (Linux), cached per Playwright version and OS.
+description: Install Playwright's headless Chromium shell, cached per Playwright version and OS.
+# Only the headless shell: every Chromium CI launches is headless (driver-web's default, the
+# mirror page always). No `--with-deps`: on ubuntu-24.04 every shared library Chromium needs is
+# preinstalled (`install-deps` only added fonts no test reads), and its apt step stalled on the
+# runners' mirror for whole jobs. Should an image ever drop a library, launching Chromium fails
+# with Playwright's list of the missing ones. Users' CI recipes keep `--with-deps` (docs/ci).
 runs:
   using: composite
   steps:
@@ -13,14 +18,8 @@ runs:
       with:
         # Where Playwright keeps browsers: ~/Library/Caches on macOS, ~/.cache on Linux.
         path: ${{ runner.os == 'macOS' && '~/Library/Caches/ms-playwright' || '~/.cache/ms-playwright' }}
-        key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-chromium
+        key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-chromium-headless-shell
     - name: Install Chromium
       if: steps.browsers.outputs.cache-hit != 'true'
       shell: bash
-      run: |
-        pnpm --dir examples/tv-app exec playwright install chromium
-        if [ "$RUNNER_OS" = Linux ]; then "$GITHUB_ACTION_PATH/install-deps.sh"; fi
-    - name: Install Chromium system dependencies
-      if: steps.browsers.outputs.cache-hit == 'true' && runner.os == 'Linux'
-      shell: bash
-      run: '"$GITHUB_ACTION_PATH/install-deps.sh"'
+      run: pnpm --dir examples/tv-app exec playwright install --only-shell chromium

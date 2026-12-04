@@ -8,7 +8,8 @@ export default defineConfig({
   outputDir: join(out, 'test-results'),
   workers: 1,
   retries: 0,
-  reporter: [['json', { outputFile: join(out, 'report.json') }]],
+  // `line`: what failed and why, in the output the stop test prints when a run fails.
+  reporter: [['line'], ['json', { outputFile: join(out, 'report.json') }]],
   use: { video: 'retain-on-failure' },
   parityReport: { outputFile: join(out, 'parity.md'), summary: false },
   app: { tvOS: { bundleId: 'com.example.tv' } },

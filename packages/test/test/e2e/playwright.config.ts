@@ -19,6 +19,8 @@ export default defineConfig({
       ? { grep: /@interrupted/ }
       : { grepInvert: /@failing|@interrupted/ }),
   reporter: [
+    // What failed and why, in the output the smoke test prints when a run fails.
+    ['line'],
     ['json', { outputFile: join(out, 'report.json') }],
     ['./smoke-reporter.ts', { outputDir: out }],
   ],

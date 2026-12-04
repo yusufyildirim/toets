@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DevicePool, type DeviceReuse, type DeviceStopCommand } from '@toets/core';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import androidTv from '../src/index.js';
 import {
   avdName,
@@ -98,6 +98,20 @@ function setup(
 }
 
 const spec = { platform: 'android-tv' as const, model: 'tv_1080p', osVersion: '33' };
+
+/** Waits until the provider got as far as `reached` says, however slow the machine is. */
+async function until(reached: () => boolean): Promise<void> {
+  await vi.waitFor(
+    () => {
+      if (!reached()) throw new Error('not reached yet');
+    },
+    { timeout: 10_000, interval: 1 },
+  );
+}
+
+/** Whether the provider polled `adb` for `command` (`sys.boot_completed`: the emulator boots). */
+const polled = (t: { runner: { lines(kind: 'run'): string[] } }, command: string) => () =>
+  t.runner.lines('run').some((l) => l.includes(command));
 
 describe('ManagedDeviceProvider', () => {
   it('creates the AVD and its clean snapshot once, then boots read-only instances from it', async () => {
@@ -394,7 +408,7 @@ describe('ManagedDeviceProvider', () => {
     readyAvd(t.avdHome);
     t.runner.on('get-state', { exitCode: 1, stderr: 'offline' });
     const pending = t.provider.acquire(spec, { workerIndex: 0, parallelIndex: 0 });
-    await new Promise((r) => setTimeout(r, 10));
+    await until(() => t.runner.processes.length > 0);
     t.runner.processes[0]!.exit(1);
     await expect(pending).rejects.toMatchObject({ code: 'ANDROID_EMULATOR_FAILED' });
   });
@@ -440,7 +454,7 @@ describe('ManagedDeviceProvider', () => {
       parallelIndex: 0,
       signal: abort.signal,
     });
-    await new Promise((r) => setTimeout(r, 20));
+    await until(polled(t, 'sys.boot_completed'));
     const started = Date.now();
     abort.abort();
     await expect(pending).rejects.toMatchObject({ code: 'RUN_STOPPED' });
@@ -465,7 +479,8 @@ describe('ManagedDeviceProvider', () => {
     });
     const abort = new AbortController();
     const pending = slow.acquire(spec, { workerIndex: 0, parallelIndex: 0, signal: abort.signal });
-    await new Promise((r) => setTimeout(r, 50));
+    // Booted (the last boot check ran): settling now.
+    await until(polled(t, 'service check activity'));
     abort.abort();
     await expect(pending).rejects.toMatchObject({ code: 'RUN_STOPPED' });
     expect(t.runner.lines('run')).toContain('adb -s emulator-5554 emu kill');
@@ -485,7 +500,7 @@ describe('ManagedDeviceProvider', () => {
       parallelIndex: 0,
       signal: abort.signal,
     });
-    await new Promise((r) => setTimeout(r, 20));
+    await until(polled(t, 'sys.boot_completed'));
     const started = Date.now();
     abort.abort();
     await expect(pending).rejects.toMatchObject({ code: 'RUN_STOPPED' });
