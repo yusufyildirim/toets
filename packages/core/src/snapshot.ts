@@ -48,8 +48,17 @@ export interface UINode extends ElementSnapshot {
 
 export interface UITree {
   readonly root: UINode;
-  /** Viewport size in the tree's coordinate space. */
-  readonly viewport: { readonly width: number; readonly height: number };
+  /**
+   * Viewport size in the tree's coordinate space, and `pixelRatio`, the screenshot pixels per
+   * tree unit, when the source knows it (an SDK's `viewport.pixelRatio`, a driver whose bounds
+   * are screen pixels). Without it, the screenshot's size over the viewport's is the scale when
+   * that is uniform, else 1.
+   */
+  readonly viewport: {
+    readonly width: number;
+    readonly height: number;
+    readonly pixelRatio?: number;
+  };
 }
 
 export interface LogEntry {

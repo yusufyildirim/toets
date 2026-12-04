@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { formatFailureDump, Key, screenshotPng, type ActionInfo } from '../src/index.js';
 import type { ProtocolNode } from '@toets/protocol';
 import { FakeMockServer } from '../src/testing/index.js';
+import { screenshotWidth } from '../src/runtime/screenshot.js';
 import { setup } from './fixtures.js';
 
 const smallScreen = {
@@ -242,6 +243,29 @@ describe('network events', () => {
   });
 });
 
+describe('the tree behind a read', () => {
+  it('is what the latest read saw, from the driver or the SDK, and counts reads', async () => {
+    const { app, runtime, driver } = setup();
+    await app.launch();
+    const target = runtime.target;
+    const before = target.reads;
+    await expect(app.getByTestId('rail_trending').count()).resolves.toBe(1);
+    expect(target.reads).toBeGreaterThan(before);
+    expect(target.lastTree()).toBe(driver.lastTree());
+    expect(target.lastTree()?.root.children.length).toBeGreaterThan(0);
+    // The fake answers `focused` without a whole tree: nothing to reuse.
+    await target.focused();
+    expect(target.lastTree()).toBeNull();
+
+    const sdk = setup({ sdk: true });
+    await sdk.app.launch();
+    await sdk.runtime.target.query([{ kind: 'testId', value: 'rail_trending' }]);
+    const seen = sdk.runtime.target.lastTree();
+    expect(seen).not.toBeNull();
+    expect(seen).not.toBe(sdk.driver.lastTree());
+  });
+});
+
 describe('screenshots', () => {
   it('crops elements and paints masks', async () => {
     const { app } = setup({ screen: smallScreen });
@@ -256,6 +280,22 @@ describe('screenshots', () => {
     );
     expect([...masked.data.subarray(0, 4)]).toEqual([255, 0, 255, 255]);
     expect([...full.data.subarray(0, 4)]).toEqual([255, 255, 255, 255]);
+  });
+
+  it('scales by the pixel ratio when the tree reports one', () => {
+    const png = PNG.sync.write(new PNG({ width: 1920, height: 1080 }));
+    // A viewport derived from a dialog (smaller than the screen) does not skew the scale.
+    expect(screenshotWidth(png, { width: 1440, height: 810, pixelRatio: 1 })).toBe(1920);
+    expect(screenshotWidth(png, { width: 960, height: 540, pixelRatio: 2 })).toBe(960);
+    expect(screenshotWidth(png, { width: 1440, height: 810 })).toBe(1440);
+    // No ratio and no uniform scale: bounds are taken to be screenshot pixels.
+    expect(screenshotWidth(png, { width: 1500, height: 700 })).toBe(1920);
+    // A ratio that is no positive number is ignored.
+    expect(screenshotWidth(png, { width: 960, height: 540, pixelRatio: Number.NaN })).toBe(960);
+    expect(screenshotWidth(png, { width: 960, height: 540, pixelRatio: -2 })).toBe(960);
+    expect(screenshotWidth(png, { width: 960, height: 540, pixelRatio: Infinity })).toBe(960);
+    // Not a PNG: the viewport width.
+    expect(screenshotWidth(new Uint8Array(8), { width: 960, height: 540 })).toBe(960);
   });
 
   it('rejects foreign screenshot values', () => {

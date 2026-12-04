@@ -105,6 +105,7 @@ export class FakeDriver implements Driver {
   private focusedId: string | null = null;
   private logs: LogEntry[] = [];
   private viewport = { width: 1920, height: 1080 };
+  private latestTree: UITree | null = null;
   private counter = 0;
 
   constructor(
@@ -213,12 +214,20 @@ export class FakeDriver implements Driver {
   }
 
   async focused(): Promise<ElementSnapshot | null> {
+    // Read without a whole tree, like a driver with a native focus query.
+    this.latestTree = null;
     const n = this.focusedId ? this.nodes.get(this.focusedId) : undefined;
     return n ? this.snapshotOf(n) : null;
   }
 
   async tree(): Promise<UITree> {
-    return { root: this.uiNode(this.rootNode), viewport: this.viewport };
+    this.latestTree = { root: this.uiNode(this.rootNode), viewport: this.viewport };
+    return this.latestTree;
+  }
+
+  /** The tree `query` or `tree` last read; `null` after `focused`, which reads none. */
+  lastTree(): UITree | null {
+    return this.latestTree;
   }
 
   async press(key: Key, opts?: PressOptions): Promise<void> {

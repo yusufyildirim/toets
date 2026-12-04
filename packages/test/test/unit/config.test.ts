@@ -142,6 +142,29 @@ describe('defineConfig', () => {
     expect(toetsOf(tvos).options.mock).toEqual({ handlers, onUnhandledRequest: 'reject' });
   });
 
+  it("takes Playwright's screenshot option on device projects, not on web", () => {
+    const config = defineConfig({
+      use: { screenshot: 'only-on-failure' },
+      projects: [
+        platforms.web(),
+        platforms.androidTV(),
+        platforms.tvOS({ use: { screenshot: { mode: 'on', fullPage: true } } }),
+      ],
+    });
+    const [web, android, tvos] = config.projects ?? [];
+    expect(web?.use?.screenshot).toBeUndefined();
+    expect(toetsOf(web).screenshot).toBeUndefined();
+    // Off in the object form: a plain `'off'` from a file's `test.use` still turns it off.
+    expect(android?.use?.screenshot).toEqual({ mode: 'off' });
+    expect(toetsOf(android).screenshot).toBe('only-on-failure');
+    expect(tvos?.use?.screenshot).toEqual({ mode: 'off' });
+    expect(toetsOf(tvos).screenshot).toEqual({ mode: 'on', fullPage: true });
+    // Unset: nothing to take, Playwright's stays off on devices.
+    const unset = defineConfig({ projects: [platforms.tvOS()] }).projects?.[0];
+    expect(unset?.use?.screenshot).toEqual({ mode: 'off' });
+    expect(toetsOf(unset)).not.toHaveProperty('screenshot');
+  });
+
   it('defaults toets projects to host-independent snapshot paths', () => {
     const template =
       '{snapshotDir}/{testFileDir}/{testFileName}-snapshots/{arg}{-projectName}{ext}';

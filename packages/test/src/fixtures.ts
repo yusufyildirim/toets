@@ -28,6 +28,7 @@ import {
 } from './mirror.js';
 import { MirrorReplay } from './mirror-replay.js';
 import { requiredCapabilities, requiresSkipReason } from './requires.js';
+import { attachScreenshot, deviceScreenshotMode, shouldCapture } from './screenshot.js';
 import { serialGroupOf } from './serial.js';
 import { startVideo } from './video.js';
 import { ToetsWorker, workerArtifactsDir } from './worker.js';
@@ -215,14 +216,14 @@ async function attachFailure(
   runtime: AppRuntime,
   testInfo: TestInfo,
   warn: (message: string) => void,
-): Promise<void> {
+): Promise<Uint8Array | null> {
   const budget = failureDumpBudget(testInfo);
   const dumping = runtime.failureDump();
   const dump = Number.isFinite(budget) ? await withTimeout(dumping, budget, null) : await dumping;
   if (!dump) {
     dumping.catch(() => {});
     warn(`toets: the failure dump did not finish within ${budget}ms and was left out`);
-    return;
+    return null;
   }
   const dumpPath = testInfo.outputPath('toets-failure.md');
   await writeFile(dumpPath, formatFailureDump(dump));
@@ -232,7 +233,39 @@ async function attachFailure(
     await writeFile(pngPath, dump.screenshot);
     await testInfo.attach('toets-screenshot', { path: pngPath, contentType: 'image/png' });
   }
+  return dump.screenshot?.length ? dump.screenshot : null;
 }
+
+/** Longest the end-of-test screenshot of a passing test may take. */
+const SCREENSHOT_MAX_MS = 10_000;
+
+/**
+ * Playwright's `screenshot` option on a device project, from the device (see `./screenshot.ts`):
+ * a failed test reuses the failure dump's screenshot, a passing one takes one. Like video, it
+ * never fails the test: a screenshot that can not be taken is a `warning`.
+ */
+async function attachDeviceScreenshot(
+  runtime: AppRuntime,
+  testInfo: TestInfo,
+  failurePng: Uint8Array | null,
+  failed: boolean,
+  warn: (message: string) => void,
+): Promise<void> {
+  try {
+    let png = failurePng;
+    if (!png && !failed) {
+      png = await withTimeout(runtime.driver.screenshot(), SCREENSHOT_MAX_MS, null);
+      if (!png) throw new Error(`it took longer than ${SCREENSHOT_MAX_MS}ms`);
+    }
+    // A failure without the dump's screenshot already has a warning about the dump.
+    if (png) await attachScreenshot(png, testInfo);
+  } catch (e) {
+    warn(`screenshot: the device screenshot could not be taken: ${firstLine(e)}`);
+  }
+}
+
+const firstLine = (e: unknown): string =>
+  (e instanceof Error ? e.message : String(e)).split('\n')[0] ?? '';
 
 /** The test's mock server traffic as `toets-network.har` (HAR 1.2), when there was any. */
 async function attachNetwork(runtime: AppRuntime, testInfo: TestInfo): Promise<void> {
@@ -273,7 +306,13 @@ async function openMirror(
   try {
     const replay = new MirrorReplay(traceRecordsNetwork(opts.trace), opts.warn);
     const page = await host.open(platform, Object.keys(opts.contextOptions ?? {}), replay);
-    const mirror = new Mirror(page, runtime, opts.testIdAttribute, opts.warn);
+    const mirror = new Mirror(
+      page,
+      runtime,
+      opts.testIdAttribute,
+      opts.warn,
+      () => opts.testInfo.errors.length,
+    );
     if (opts.continued) await mirror.sync('step');
     return mirror;
   } catch (e) {
@@ -386,7 +425,16 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
 
   app: [
     async (
-      { _toetsWorker, _toetsMirror, keyboards, video, trace, testIdAttribute, contextOptions },
+      {
+        _toetsWorker,
+        _toetsMirror,
+        keyboards,
+        video,
+        trace,
+        screenshot,
+        testIdAttribute,
+        contextOptions,
+      },
       use,
       testInfo,
     ) => {
@@ -444,7 +492,15 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
         }
         setMirror(testInfo, undefined);
         await mirror?.close(mirrorCloseBudget(testInfo));
-        if (failed) await attachFailure(runtime, testInfo, warn);
+        const failurePng = failed ? await attachFailure(runtime, testInfo, warn) : null;
+        // Playwright's `screenshot`, from the device: web keeps Playwright's own.
+        const shotMode =
+          driver.platform === 'web'
+            ? 'off'
+            : deviceScreenshotMode(worker.config.screenshot, screenshot);
+        if (shouldCapture(shotMode, testInfo)) {
+          await attachDeviceScreenshot(runtime, testInfo, failurePng, failed, warn);
+        }
         const logs = await runtime.takeLogs();
         if (logs.length)
           await testInfo.attach('toets-logs', {

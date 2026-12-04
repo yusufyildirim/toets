@@ -5,6 +5,8 @@ import { registry } from './fake-app.js';
 
 const out = process.env.TOETS_SMOKE_DIR ?? join(import.meta.dirname, '.out');
 const mode = process.env.TOETS_SMOKE_MODE ?? 'pass';
+/** Playwright's `screenshot` option, for the runs that test it. */
+const screenshot = process.env.TOETS_SMOKE_SCREENSHOT as 'on' | 'only-on-failure' | undefined;
 
 const fakeMock = { createServer: async () => (registry.mock = new FakeMockServer()) };
 const fakeSdk = {
@@ -27,7 +29,9 @@ export default defineConfig({
       ? { grep: /@interrupted/ }
       : mode === 'replay'
         ? { grep: /@replay/ }
-        : { grepInvert: /@failing|@interrupted|@replay/ }),
+        : mode === 'screenshot-use'
+          ? { grep: /@screenshot-use/ }
+          : { grepInvert: /@failing|@interrupted|@replay|@screenshot-use/ }),
   reporter: [
     // What failed and why, in the output the smoke test prints when a run fails.
     ['line'],
@@ -35,7 +39,7 @@ export default defineConfig({
     ['./smoke-reporter.ts', { outputDir: out }],
   ],
   // Playwright's own option: kept for failed tests only.
-  use: { video: 'retain-on-failure' },
+  use: { video: 'retain-on-failure', ...(screenshot ? { screenshot } : {}) },
   parityReport: { outputFile: join(out, 'parity.md'), summary: false },
   app: { web: { url: 'http://localhost:3000' }, tvOS: { bundleId: 'com.example.tv' } },
   toets: {

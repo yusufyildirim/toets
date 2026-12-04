@@ -1,7 +1,7 @@
 import { PNG } from 'pngjs';
 import type { Screenshot } from '../api.js';
 import { ToetsError, packageDocsLink } from '../errors.js';
-import type { Rect } from '../snapshot.js';
+import type { Rect, UITree } from '../snapshot.js';
 
 const PNG_BYTES = Symbol('toets.png');
 
@@ -24,6 +24,52 @@ export function screenshotPng(shot: Screenshot): Uint8Array {
     });
   }
   return bytes;
+}
+
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+/**
+ * Width and height from a PNG header, or `null` when `png` is not a PNG.
+ * @internal
+ */
+export function pngSize(png: Uint8Array): { width: number; height: number } | null {
+  if (png.length < 24 || PNG_SIGNATURE.some((byte, i) => png[i] !== byte)) return null;
+  const view = new DataView(png.buffer, png.byteOffset, png.byteLength);
+  const width = view.getUint32(16);
+  const height = view.getUint32(20);
+  return width > 0 && height > 0 ? { width, height } : null;
+}
+
+const positive = (n: number | undefined): n is number =>
+  n !== undefined && Number.isFinite(n) && n > 0;
+
+/**
+ * Screenshot pixels per tree unit, for a viewport screenshot `png` of a tree with `viewport`:
+ * the tree's `pixelRatio` when it is a positive number, so a viewport a driver derived from
+ * what is on screen (smaller than the screen behind a dialog) does not skew the scale; else
+ * the screenshot's size over the viewport's when that is one uniform scale (within 1%); else 1
+ * (bounds in screenshot pixels, the viewport a part of the screen). `null` when `png` is not a
+ * PNG. Element screenshots, masks and the native trace's mirror page all scale by it.
+ * @internal
+ */
+export function screenshotScale(png: Uint8Array, viewport: UITree['viewport']): number | null {
+  const size = pngSize(png);
+  if (!size) return null;
+  if (positive(viewport.pixelRatio)) return viewport.pixelRatio;
+  if (!positive(viewport.width) || !positive(viewport.height)) return 1;
+  const x = size.width / viewport.width;
+  const y = size.height / viewport.height;
+  return Math.abs(x - y) <= 0.01 * Math.max(x, y) ? x : 1;
+}
+
+/**
+ * The width, in tree units, of a viewport screenshot: what {@link maskPng} and {@link cropPng}
+ * scale by (see {@link screenshotScale}). The tree's viewport width when `png` is not a PNG.
+ */
+export function screenshotWidth(png: Uint8Array, viewport: UITree['viewport']): number {
+  const scale = screenshotScale(png, viewport);
+  const size = pngSize(png);
+  return scale === null || !size ? viewport.width : size.width / scale;
 }
 
 function decode(png: Uint8Array): PNG {

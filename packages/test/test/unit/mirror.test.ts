@@ -1,6 +1,7 @@
 import { chromium, type Browser, type Page } from '@playwright/test';
 import {
   evaluateChain,
+  pngSize,
   type ElementRef,
   type Rect,
   type SelectorChain,
@@ -16,14 +17,15 @@ import {
   mirrorCloseBudget,
   MirrorHost,
   MirrorPage,
+  MirrorPausedError,
   mirrorUnavailable,
   mirrorViewport,
-  pngSize,
   traceRecords,
   traceRecordsNetwork,
 } from '../../src/mirror.js';
 
 let refs = 0;
+const noop = (): void => {};
 
 /** The first 24 bytes of a PNG of the given size. */
 function pngHeader(width: number, height: number): Uint8Array {
@@ -201,19 +203,47 @@ describe('mirror page gating', () => {
     expect(inspectorActive({ PWDEBUG: 'console' })).toBe(false);
   });
 
-  it('sizes the page in tree units, falling back to the screenshot', () => {
-    const png = pngHeader(3840, 2160);
-    expect(pngSize(png)).toEqual({ width: 3840, height: 2160 });
+  it('reads the size of a PNG', () => {
+    expect(pngSize(pngHeader(3840, 2160))).toEqual({ width: 3840, height: 2160 });
     // Not a PNG (a JPEG, an error page): no size.
-    const notPng = png.slice();
+    const notPng = pngHeader(3840, 2160);
     notPng[1] = 0;
     expect(pngSize(notPng)).toBeNull();
+  });
+
+  it('sizes the page in tree units, so the screenshot fills it at any scale', () => {
     const tree = home();
-    expect(mirrorViewport(tree, png)).toEqual({ width: 1920, height: 1080 });
-    expect(mirrorViewport({ ...tree, viewport: { width: 0, height: 0 } }, png)).toEqual({
-      width: 3840,
-      height: 2160,
+    const at = (viewport: UITree['viewport'], png = pngHeader(1920, 1080)) =>
+      mirrorViewport({ ...tree, viewport }, png);
+    // tvOS 1080p: points are pixels. tvOS 4K: two pixels per point, one uniform scale.
+    expect(at({ width: 1920, height: 1080 })).toEqual({ width: 1920, height: 1080 });
+    expect(at({ width: 1920, height: 1080 }, pngHeader(3840, 2160))).toEqual({
+      width: 1920,
+      height: 1080,
     });
+    // Android TV with the SDK: dp with the SDK's pixel ratio, even when the window it reports
+    // leaves out system bars (not a uniform scale of the screenshot).
+    expect(at({ width: 960, height: 540, pixelRatio: 2 })).toEqual({ width: 960, height: 540 });
+    expect(at({ width: 960, height: 508, pixelRatio: 2 })).toEqual({ width: 960, height: 540 });
+    // Android TV black-box: pixels (`pixelRatio: 1`) and a viewport derived from what is on
+    // screen, here a centered dialog, whose extent is by chance a uniform scale of the screen.
+    expect(at({ width: 1440, height: 810, pixelRatio: 1 })).toEqual({ width: 1920, height: 1080 });
+    // No ratio and no uniform scale: the tree is taken to be in screenshot pixels.
+    expect(at({ width: 1500, height: 700 })).toEqual({ width: 1920, height: 1080 });
+    // A ratio that is no positive number is ignored, as for element screenshots.
+    expect(at({ width: 960, height: 540, pixelRatio: Number.NaN })).toEqual({
+      width: 960,
+      height: 540,
+    });
+    expect(at({ width: 960, height: 540, pixelRatio: 0 })).toEqual({ width: 960, height: 540 });
+    // An odd ratio still gives a whole-pixel page.
+    expect(at({ width: 1280, height: 720, pixelRatio: 1.5 })).toEqual({ width: 1280, height: 720 });
+    // No PNG size: the tree's viewport, else the default.
+    const notPng = pngHeader(1920, 1080);
+    notPng[1] = 0;
+    expect(at({ width: 1280.4, height: 720 }, notPng)).toEqual({ width: 1280, height: 720 });
+    expect(at({ width: 0, height: 0 }, notPng)).toEqual({ width: 1920, height: 1080 });
+    expect(at({ width: Infinity, height: 720 }, notPng)).toEqual({ width: 1920, height: 1080 });
   });
 
   it('bounds closing the page only for a stopped or timed-out test', () => {
@@ -409,35 +439,57 @@ const smallTree: UITree = {
   viewport: { width: 10, height: 10 },
 };
 
-/** A MirrorPage over fakes: the frame server's frames and the page's `toetsMirror` calls. */
+/**
+ * A MirrorPage over fakes: the frame server's frames, the page's `toetsMirror` calls (through
+ * the CDP session), its viewport changes and its snapshots (attribute reads).
+ */
 function fakePage(evaluate: (n: number) => Promise<unknown> = () => Promise.resolve(true)) {
   const served = new Set<number>();
   const calls: number[] = [];
+  const viewports: { width: number; height: number }[] = [];
+  let snapshots = 0;
+  let painted = 0;
   const server = {
     putFrame: (n: number) => served.add(n),
     dropFrame: (n: number) => served.delete(n),
   };
-  const page = {
-    viewportSize: () => ({ width: 10, height: 10 }),
-    setViewportSize: () => Promise.resolve(),
-    evaluate: (expression: string) => {
-      const n = Number(/toetsMirror\((\d+)\)/.exec(expression)?.[1]);
+  const cdp = {
+    send: async (method: string, params: Record<string, unknown>) => {
+      if (method === 'Emulation.setDeviceMetricsOverride') {
+        viewports.push({ width: params.width as number, height: params.height as number });
+        return {};
+      }
+      const n = Number(/toetsMirror\((\d+)\)/.exec(String(params.expression))?.[1]);
       calls.push(n);
-      return evaluate(n);
+      const value = await evaluate(n);
+      if (value === true) painted = n;
+      return { result: { value } };
     },
+  };
+  const page = {
+    locator: () => ({
+      getAttribute: () => {
+        snapshots++;
+        return Promise.resolve(String(painted));
+      },
+    }),
     close: () => Promise.resolve(),
   };
   const context = { close: () => Promise.resolve() };
   let frames = 0;
   const host = { viewport: { width: 10, height: 10 }, nextFrame: () => ++frames };
+  const debug = { paused: false };
   const mirrorPage = new MirrorPage(
     host as unknown as MirrorHost,
     server as never,
     context as never,
     page as never,
+    cdp as never,
+    debug,
+    { width: 10, height: 10 },
     new MirrorReplay(false, () => {}),
   );
-  return { mirrorPage, served, calls };
+  return { mirrorPage, served, calls, viewports, debug, snapshots: () => snapshots };
 }
 
 describe('mirror page updates', () => {
@@ -446,9 +498,10 @@ describe('mirror page updates', () => {
     const { mirrorPage, served } = fakePage((n) =>
       n === 2 ? pending.promise : Promise.resolve(true),
     );
-    expect(await mirrorPage.show(pngHeader(10, 10), smallTree, 'data-testid')).toBe(true);
+    const viewport = { width: 10, height: 10 };
+    expect(await mirrorPage.show(pngHeader(10, 10), '', viewport)).toBe(true);
     expect([...served]).toEqual([1]);
-    const showing = mirrorPage.show(pngHeader(10, 10), smallTree, 'data-testid');
+    const showing = mirrorPage.show(pngHeader(10, 10), '', viewport);
     await vi.waitFor(() => expect([...served]).toEqual([1, 2]));
     await mirrorPage.close();
     pending.resolve(true);
@@ -461,12 +514,18 @@ describe('mirror page updates', () => {
     const shots = [screenshot.promise, Promise.resolve(pngHeader(10, 10))];
     const runtime = {
       driver: { screenshot: () => shots.shift() ?? Promise.resolve(pngHeader(10, 10)) },
-      target: { tree: () => Promise.resolve(smallTree) },
+      target: { tree: () => Promise.resolve(smallTree), reads: 0, lastTree: () => null },
       onLog: () => () => {},
     };
     const warnings: string[] = [];
     const { mirrorPage, calls } = fakePage();
-    const mirror = new Mirror(mirrorPage, runtime as never, 'data-testid', (m) => warnings.push(m));
+    const mirror = new Mirror(
+      mirrorPage,
+      runtime as never,
+      'data-testid',
+      (m) => warnings.push(m),
+      () => 0,
+    );
     // Timers on the test's clock: a busy machine can not stretch the budgets.
     vi.useFakeTimers();
     try {
@@ -494,14 +553,260 @@ describe('mirror page updates', () => {
       vi.useRealTimers();
     }
   });
+
+  it('lets a timed-out update neither snapshot nor record what the page shows', async () => {
+    // The first paint hangs past its update's timeout, then completes.
+    const paint = deferred<unknown>();
+    const { mirrorPage, calls, snapshots } = fakePage((n) =>
+      n === 1 ? paint.promise : Promise.resolve(true),
+    );
+    const { runtime, counts, show } = fakeRuntime(smallTree);
+    const mirror = new Mirror(mirrorPage, runtime as never, 'data-testid', noop, () => 0);
+    expect(await mirror.sync('step', 100)).toBeNull();
+    // The next update paints a new screen while the first is still in flight.
+    show({ root: node(rect(0, 0, 10, 10), { testId: 'next' }), viewport: smallTree.viewport });
+    expect(await mirror.sync('step', 1_000)).not.toBeNull();
+    expect(calls).toEqual([1, 2]);
+    expect(snapshots()).toBe(1);
+    paint.resolve(true);
+    await new Promise((r) => setTimeout(r, 20));
+    // The stale paint took no snapshot, and left the next update's state alone: an assertion
+    // on the same tree reuses the frame the page shows.
+    expect(snapshots()).toBe(1);
+    const mark = mirror.mark();
+    runtime.target.read();
+    await mirror.syncAssertion({ mark, failed: false, subject: 'tree' });
+    expect(calls).toEqual([1, 2]);
+    expect(counts.screenshots).toBe(2);
+    expect(snapshots()).toBe(2);
+  });
+});
+
+/** A runtime whose target counts reads like the core's, over a screen tests can change. */
+function fakeRuntime(initial: UITree) {
+  let screen = initial;
+  const counts = { screenshots: 0, trees: 0 };
+  const target = {
+    reads: 0,
+    latest: null as UITree | null,
+    lastTree(): UITree | null {
+      return this.latest;
+    },
+    /** What an assertion does: reads the tree. */
+    read(): void {
+      this.reads++;
+      this.latest = screen;
+    },
+    tree(): Promise<UITree> {
+      counts.trees++;
+      this.read();
+      return Promise.resolve(screen);
+    },
+  };
+  const driver = {
+    screenshot: () => {
+      counts.screenshots++;
+      return Promise.resolve(pngHeader(10, 10));
+    },
+  };
+  return {
+    runtime: { driver, target, onLog: () => () => {} },
+    counts,
+    show: (tree: UITree) => (screen = tree),
+  };
+}
+
+describe('mirror page per assertion', () => {
+  const other: UITree = {
+    root: node(rect(0, 0, 10, 10), { testId: 'y' }),
+    viewport: { width: 10, height: 10 },
+  };
+
+  it('reuses the tree an assertion read: no device call while the page shows it', async () => {
+    const { mirrorPage, calls, snapshots } = fakePage();
+    const { runtime, counts, show } = fakeRuntime(smallTree);
+    const mirror = new Mirror(mirrorPage, runtime as never, 'data-testid', noop, () => 0);
+    await mirror.sync('step');
+    expect(counts).toEqual({ screenshots: 1, trees: 1 });
+
+    // Passed, same tree: a snapshot of the page as it is.
+    let mark = mirror.mark();
+    runtime.target.read();
+    await mirror.syncAssertion({ mark, failed: false, subject: 'tree' });
+    expect(counts).toEqual({ screenshots: 1, trees: 1 });
+    expect(calls).toEqual([1]);
+    expect(snapshots()).toBe(2);
+
+    // The screen changed under the assertion: a screenshot for its tree, no second tree.
+    show(other);
+    mark = mirror.mark();
+    runtime.target.read();
+    await mirror.syncAssertion({ mark, failed: false, subject: 'tree' });
+    expect(counts).toEqual({ screenshots: 2, trees: 1 });
+    expect(calls).toEqual([1, 2]);
+
+    // Read no tree (network, media) or checks pixels: a screenshot and a tree.
+    await mirror.syncAssertion({ mark: mirror.mark(), failed: false, subject: 'tree' });
+    expect(counts).toEqual({ screenshots: 3, trees: 2 });
+    mark = mirror.mark();
+    runtime.target.read();
+    await mirror.syncAssertion({ mark, failed: false, subject: 'pixels' });
+    expect(counts).toEqual({ screenshots: 4, trees: 3 });
+    expect(calls).toEqual([1, 2, 3, 4]);
+  });
+
+  it('counts a failed assertion as the final screen, and refreshes after a failed update', async () => {
+    let fail = false;
+    const { mirrorPage, calls } = fakePage(() => Promise.resolve(fail ? 'boom' : true));
+    const { runtime, counts } = fakeRuntime(smallTree);
+    const warnings: string[] = [];
+    let errors = 0;
+    const mirror = new Mirror(
+      mirrorPage,
+      runtime as never,
+      'data-testid',
+      (m) => warnings.push(m),
+      () => errors,
+    );
+    await mirror.sync('step');
+    const mark = mirror.mark();
+    runtime.target.read();
+    await mirror.syncAssertion({ mark, failed: true, subject: 'tree' });
+    errors = 1;
+    // Same tree: nothing new to paint, and teardown has nothing to add.
+    await mirror.syncFailure(1_000);
+    expect(calls).toEqual([1]);
+    expect(counts.screenshots).toBe(1);
+
+    // An update that fails leaves the page unknown: the next assertion paints, even unchanged.
+    fail = true;
+    await mirror.sync('step');
+    fail = false;
+    const again = mirror.mark();
+    runtime.target.read();
+    await mirror.syncAssertion({ mark: again, failed: false, subject: 'tree' });
+    expect(calls).toEqual([1, 2, 3]);
+    expect(warnings).toEqual(['trace: the mirror page could not show the screen: boom']);
+  });
+
+  it('snapshots the shown screen for a passed assertion about nothing on screen', async () => {
+    const { mirrorPage, calls, snapshots } = fakePage();
+    const { runtime, counts } = fakeRuntime(smallTree);
+    const mirror = new Mirror(mirrorPage, runtime as never, 'data-testid', noop, () => 0);
+    // Nothing shown yet: a screenshot and a tree.
+    await mirror.syncAssertion({ mark: mirror.mark(), failed: false, subject: 'none' });
+    expect(counts).toEqual({ screenshots: 1, trees: 1 });
+    // Shown: a snapshot of it, no device call.
+    await mirror.syncAssertion({ mark: mirror.mark(), failed: false, subject: 'none' });
+    expect(counts).toEqual({ screenshots: 1, trees: 1 });
+    expect(snapshots()).toBe(2);
+    // Failed: the screen the test failed on.
+    await mirror.syncAssertion({ mark: mirror.mark(), failed: true, subject: 'none' });
+    expect(counts).toEqual({ screenshots: 2, trees: 2 });
+    expect(calls).toEqual([1, 2]);
+  });
+
+  it('shows the final screen after a soft failure, unless its error ended the test', async () => {
+    const { mirrorPage } = fakePage();
+    const { runtime, counts } = fakeRuntime(smallTree);
+    let errors = 0;
+    const mirror = new Mirror(mirrorPage, runtime as never, 'data-testid', noop, () => errors);
+    // A failed assertion whose error is the test's only one: its screen is the final one.
+    await mirror.syncAssertion({ mark: mirror.mark(), failed: true, subject: 'pixels' });
+    errors = 1;
+    await mirror.syncFailure(1_000);
+    expect(counts.screenshots).toBe(1);
+    // A soft one, and then a failure toets does not see (a plain `expect`, a timeout).
+    await mirror.syncAssertion({ mark: mirror.mark(), failed: true, subject: 'pixels' });
+    errors = 3;
+    await mirror.syncFailure(1_000);
+    expect(counts.screenshots).toBe(3);
+  });
+});
+
+describe('mirror page viewport and debugger', () => {
+  it('resizes the page through CDP only when the size changes', async () => {
+    const { mirrorPage, viewports } = fakePage();
+    const png = pngHeader(10, 10);
+    await mirrorPage.show(png, '', { width: 10, height: 10 });
+    await mirrorPage.show(png, '', { width: 20, height: 10 });
+    await mirrorPage.show(png, '', { width: 20, height: 10 });
+    expect(viewports).toEqual([{ width: 20, height: 10 }]);
+  });
+
+  it('stops updating a page the debugger paused', async () => {
+    const { mirrorPage, calls, debug, snapshots } = fakePage();
+    (debug as { paused: boolean }).paused = true;
+    expect(await mirrorPage.show(pngHeader(10, 10), '', { width: 10, height: 10 })).toBe(
+      "Playwright's debugger paused the mirror page",
+    );
+    expect(await mirrorPage.snapshot()).toBe("Playwright's debugger paused the mirror page");
+    expect(calls).toEqual([]);
+    expect(snapshots()).toBe(0);
+    expect(mirrorUnavailable(new MirrorPausedError())).toMatch(
+      /^trace: no mirror page, Playwright's debugger paused it \(`--debug=cli`\)/,
+    );
+  });
+});
+
+describe('mirror page coordinates in Chromium', () => {
+  it('lays the pseudo-DOM over the screenshot at the tree pixel ratio', async () => {
+    // The real host, with the browser it launches kept for inspection.
+    let launched: Browser | undefined;
+    const playwright = {
+      chromium: {
+        launch: async (options: object) => (launched = await chromium.launch(options)),
+      },
+    };
+    const host = new MirrorHost(playwright as never);
+    try {
+      const page = await host.open('android-tv', [], new MirrorReplay(false, () => {}));
+      // A real 40x20 PNG: the device screenshot at two pixels per tree unit.
+      const shooter = await launched?.newPage({ viewport: { width: 40, height: 20 } });
+      const png = new Uint8Array((await shooter?.screenshot()) ?? []);
+      await shooter?.close();
+      const tree: UITree = {
+        root: node(rect(0, 0, 20, 10), {}, [node(rect(5, 2, 10, 4), { testId: 'card' })]),
+        viewport: { width: 20, height: 10, pixelRatio: 2 },
+      };
+      const runtime = {
+        driver: { screenshot: () => Promise.resolve(png) },
+        target: { tree: () => Promise.resolve(tree), reads: 0, lastTree: () => null },
+        onLog: () => () => {},
+      };
+      const mirror = new Mirror(
+        page,
+        runtime as never,
+        'data-testid',
+        (m) => {
+          throw new Error(m);
+        },
+        () => 0,
+      );
+      expect(await mirror.sync('step')).toBe(png);
+      const shown = launched?.contexts().at(-1)?.pages()[0];
+      const box = (selector: string) => shown?.locator(selector).boundingBox();
+      expect(await shown?.evaluate(() => [innerWidth, innerHeight])).toEqual([20, 10]);
+      expect(await box('.toets-screen')).toEqual({ x: 0, y: 0, width: 20, height: 10 });
+      expect(await box('[data-testid="card"]')).toEqual({ x: 5, y: 2, width: 10, height: 4 });
+      expect(host.viewport).toEqual({ width: 20, height: 10 });
+      await mirror.close();
+    } finally {
+      await host.close();
+    }
+  }, 60_000);
 });
 
 describe('mirror browser', () => {
   const replay = () => new MirrorReplay(false, () => {});
 
-  /** A MirrorHost over a fake `playwright` whose launches play out `outcomes`. */
-  function fakeHost(outcomes: (Error | 'ok')[]) {
+  /**
+   * A MirrorHost over a fake `playwright` whose launches play out `outcomes`. With `pauseOnGoto`,
+   * Playwright's debugger pauses the page's navigation, as `--debug=cli` does.
+   */
+  function fakeHost(outcomes: (Error | 'ok')[], pauseOnGoto = false) {
     let launches = 0;
+    const closed: string[] = [];
     const browsers: { emit: () => void }[] = [];
     const playwright = {
       chromium: {
@@ -512,15 +817,41 @@ describe('mirror browser', () => {
           let onDisconnected = () => {};
           const browser = {
             on: (_event: string, listener: () => void) => (onDisconnected = listener),
-            newContext: () =>
-              Promise.resolve({
+            newContext: () => {
+              let paused = false;
+              let onPause = () => {};
+              let resumed: () => void = () => {};
+              const context = {
+                debugger: {
+                  on: (_event: string, listener: () => void) => (onPause = listener),
+                  pausedDetails: () =>
+                    paused ? { title: 'Navigate', location: { file: '' } } : null,
+                  resume: () => {
+                    paused = false;
+                    resumed();
+                    return Promise.resolve();
+                  },
+                },
                 newPage: () =>
                   Promise.resolve({
-                    goto: () => Promise.resolve(),
+                    goto: () => {
+                      if (!pauseOnGoto) return Promise.resolve();
+                      paused = true;
+                      // Hangs until resumed, like a paused call.
+                      const waiting = new Promise<void>((r) => (resumed = r));
+                      onPause();
+                      return waiting;
+                    },
                     exposeFunction: () => Promise.resolve(),
                   }),
-                close: () => Promise.resolve(),
-              }),
+                newCDPSession: () => Promise.resolve({}),
+                close: () => {
+                  closed.push('context');
+                  return Promise.resolve();
+                },
+              };
+              return Promise.resolve(context);
+            },
             close: () => Promise.resolve(),
           };
           browsers.push({ emit: () => onDisconnected() });
@@ -529,8 +860,21 @@ describe('mirror browser', () => {
       },
     };
     const host = new MirrorHost(playwright as never);
-    return { host, browsers, launches: () => launches };
+    return { host, browsers, closed, launches: () => launches };
   }
+
+  it('resumes a page the debugger paused while it loaded, and opens none', async () => {
+    const { host, closed } = fakeHost([], true);
+    try {
+      const paused = replay();
+      await expect(host.open('tvos', [], paused)).rejects.toBeInstanceOf(MirrorPausedError);
+      expect(closed).toEqual(['context']);
+      // Its replay is stopped too: the page would poll a closed stream.
+      expect(await paused.channel.next()).toBeNull();
+    } finally {
+      await host.close();
+    }
+  });
 
   it('launches again after a crash or a failed start, not after a missing Chromium', async () => {
     const { host, browsers, launches } = fakeHost([new Error('Timeout 30000ms exceeded')]);

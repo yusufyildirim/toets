@@ -14,7 +14,7 @@ describe('parsePageSource', () => {
   const tree = parsePageSource(homeXml);
 
   it('reads the viewport from the hierarchy root', () => {
-    expect(tree.viewport).toEqual({ width: 1920, height: 1080 });
+    expect(tree.viewport).toEqual({ width: 1920, height: 1080, pixelRatio: 1 });
     expect(tree.root).toMatchObject({ testId: null, visible: true, inViewport: true });
     expect(tree.root.bounds).toEqual({ x: 0, y: 0, width: 1920, height: 1080 });
   });
@@ -107,11 +107,24 @@ describe('parsePageSource', () => {
   </node>
 </hierarchy>`;
     const t = parsePageSource(xml);
-    expect(t.viewport).toEqual({ width: 1280, height: 720 });
+    expect(t.viewport).toEqual({ width: 1280, height: 720, pixelRatio: 1 });
     expect(byTestId(t.root, 'title')?.text).toBe('Tom & Jerry S1');
     expect(byTestId(t.root, 'search')).toMatchObject({ text: null, focused: true });
     expect(byTestId(t.root, 'gone')).toMatchObject({ visible: false, text: 'hidden' });
     expect(t.root.children[0]?.text).toBe('Tom & Jerry S1');
+  });
+
+  it('keeps bounds in screen pixels when a dump has no root size', () => {
+    // A centered dialog over an app that draws nothing else: the derived viewport is the
+    // dialog's extent, smaller than the screen; `pixelRatio: 1` keeps screenshots unscaled.
+    const xml = `<hierarchy rotation="0">
+  <node index="0" text="" class="android.widget.FrameLayout" bounds="[480,270][1440,810]">
+    <node index="0" text="Sign out?" resource-id="com.x:id/title" class="android.widget.TextView" bounds="[520,300][1400,360]" />
+  </node>
+</hierarchy>`;
+    const t = parsePageSource(xml);
+    expect(t.viewport).toEqual({ width: 1440, height: 810, pixelRatio: 1 });
+    expect(byTestId(t.root, 'title')?.bounds).toEqual({ x: 520, y: 300, width: 880, height: 60 });
   });
 
   it('reports text fields as editable with their value, passwords as secure', () => {

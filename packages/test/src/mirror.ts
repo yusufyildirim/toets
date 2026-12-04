@@ -4,11 +4,17 @@
  * Native runs never touch a browser, so Playwright's tracing has nothing to record. While a
  * trace is recorded, toets keeps a hidden headless Chromium page that shows the device: its
  * screenshot, with the UI tree as a transparent pseudo-DOM on top (`mirror-html.ts`). After each
- * action (and a failed assertion) toets updates the page with one `page.evaluate`, so
- * Playwright's own tracing takes the before/after snapshots, the filmstrip and the live view,
- * and Pick locator works on elements toets can select. The page also replays the app's console
- * and mock server traffic as they happen (`mirror-replay.ts`), for the Console and Network tabs.
- * Public Playwright API only: the trace format stays Playwright's business.
+ * action and assertion toets updates the page, so Playwright's own tracing takes the
+ * before/after snapshots, the filmstrip and the live view, and Pick locator works on elements
+ * toets can select. The page also replays the app's console and mock server traffic as they
+ * happen (`mirror-replay.ts`), for the Console and Network tabs. Public Playwright API only: the
+ * trace format stays Playwright's business.
+ *
+ * An update paints through a CDP session and then reads one attribute: Playwright files both
+ * calls under API call groups (`configuration`, `getter`) that its trace viewer and UI mode hide
+ * by default and reporters never see, while the read still takes the before/after snapshots
+ * that the action or assertion around it shows. The replay goes through bindings and a route,
+ * which add no steps either.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -16,14 +22,15 @@ import type {
   Browser,
   BrowserContext,
   BrowserContextOptions,
+  CDPSession,
   LaunchOptions,
   Page,
   PlaywrightWorkerArgs,
   PlaywrightWorkerOptions,
   TestInfo,
 } from '@playwright/test';
-import { withTimeout, type AppRuntime, type UITree } from '@toets/core';
-import { FRAME_BINDING, mirrorShell, mirrorTree } from './mirror-html.js';
+import { pngSize, screenshotScale, withTimeout, type AppRuntime, type UITree } from '@toets/core';
+import { FRAME_ATTRIBUTE, FRAME_BINDING, mirrorShell, mirrorTree } from './mirror-html.js';
 import { DRAIN_MS, REPLAY_BINDINGS, type MirrorReplay } from './mirror-replay.js';
 
 /** Playwright's `trace` option: a mode, or `{ mode, snapshots, screenshots, ... }`. */
@@ -183,25 +190,29 @@ export function inspectorActive(env: NodeJS.ProcessEnv = process.env): boolean {
   return !!value && value !== '0' && value !== 'false' && value !== 'console';
 }
 
-const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+/** Page size in tree units. */
+type Viewport = { readonly width: number; readonly height: number };
 
-/** Width and height from a PNG header, or `null` when `png` is not a PNG. */
-export function pngSize(png: Uint8Array): { width: number; height: number } | null {
-  if (png.length < 24 || PNG_SIGNATURE.some((byte, i) => png[i] !== byte)) return null;
-  const view = new DataView(png.buffer, png.byteOffset, png.byteLength);
-  const width = view.getUint32(16);
-  const height = view.getUint32(20);
-  return width > 0 && height > 0 ? { width, height } : null;
-}
-
-/** The mirror page's size: the tree's viewport (logical units), else the screenshot's. */
-export function mirrorViewport(
-  tree: UITree,
-  png: Uint8Array,
-): { readonly width: number; readonly height: number } {
+/**
+ * The mirror page's size. One CSS pixel is one tree unit, so the pseudo-DOM takes the tree's
+ * bounds as they are and the screenshot fills the page: the page is the screenshot's size over
+ * the screenshot pixels per tree unit (`screenshotScale` from `@toets/core`, the scale element
+ * screenshots and masks use too). Without a PNG, the tree's viewport.
+ */
+export function mirrorViewport(tree: UITree, png: Uint8Array): Viewport {
   const { width, height } = tree.viewport;
-  if (width >= 1 && height >= 1) return { width: Math.round(width), height: Math.round(height) };
-  return pngSize(png) ?? DEFAULT_VIEWPORT;
+  const scale = screenshotScale(png, tree.viewport);
+  const size = scale === null ? null : pngSize(png);
+  if (scale === null || !size) {
+    if (Number.isFinite(width) && Number.isFinite(height) && width >= 1 && height >= 1) {
+      return { width: Math.round(width), height: Math.round(height) };
+    }
+    return DEFAULT_VIEWPORT;
+  }
+  return {
+    width: Math.max(1, Math.round(size.width / scale)),
+    height: Math.max(1, Math.round(size.height / scale)),
+  };
 }
 
 const firstLine = (e: unknown): string =>
@@ -225,7 +236,7 @@ export function mirrorCloseBudget(testInfo: Pick<TestInfo, 'status' | 'timeout'>
 
 /**
  * Serves the mirror page and its frames (screenshot, pseudo-DOM) on 127.0.0.1. The page loads
- * frames over HTTP rather than inline, so a trace stores each screenshot once as a resource
+ * screenshots over HTTP rather than inline, so a trace stores each one once as a resource
  * instead of inside every snapshot.
  */
 class FrameServer {
@@ -357,6 +368,8 @@ export class MirrorHost {
    * across tests carries its network resources and last screen into the next trace). Every
    * context option is passed explicitly; `extraOptionKeys` are the keys of the user's
    * `contextOptions`, so those are cleared too. `replay` is installed before the page loads.
+   * Rejects with {@link MirrorPausedError} when Playwright's debugger paused the page while it
+   * loaded (`--debug=cli`).
    */
   async open(
     platform: string,
@@ -368,20 +381,24 @@ export class MirrorHost {
     const server = await this.frameServer();
     const clean: Record<string, undefined> = {};
     for (const key of extraOptionKeys) clean[key] = undefined;
+    const viewport = this.viewport;
     const context = await browser.newContext({
       ...clean,
       ...CONTEXT_OPTIONS,
-      viewport: this.viewport,
+      viewport,
     } as unknown as BrowserContextOptions);
     try {
+      const paused = resumeWhenPaused(context);
       const page = await context.newPage();
       await page.exposeFunction(FRAME_BINDING, (n: unknown) => server.frameHtml(n));
       await replay.install(page, server.origin);
+      const cdp = await context.newCDPSession(page);
       // Its own timeout: Playwright Test gives every context the user's `navigationTimeout`.
       await page.goto(`${server.origin}/mirror/${encodeURIComponent(platform)}`, {
         timeout: LAUNCH_TIMEOUT_MS,
       });
-      return new MirrorPage(this, server, context, page, replay);
+      if (paused.paused) throw new MirrorPausedError();
+      return new MirrorPage(this, server, context, page, cdp, paused, viewport, replay);
     } catch (e) {
       await replay.close(0);
       await withTimeout(context.close(), CLOSE_MAX_MS, undefined).catch(() => {});
@@ -407,6 +424,31 @@ export class MirrorHost {
   }
 }
 
+/** Playwright's debugger paused the mirror page. */
+export class MirrorPausedError extends Error {
+  constructor() {
+    super("Playwright's debugger paused the mirror page");
+    this.name = 'MirrorPausedError';
+  }
+}
+
+/**
+ * Resumes the mirror context whenever Playwright's debugger pauses it, and remembers that it
+ * did. `--debug=cli` pauses the first context a test creates, and an attached `playwright-cli`
+ * can pause any; nothing would resume the mirror page (the test drives a device, not this
+ * page), so its next call would hang until it timed out. A paused page is not updated again.
+ */
+function resumeWhenPaused(context: BrowserContext): { readonly paused: boolean } {
+  const state = { paused: false };
+  const resume = (): void => {
+    if (!context.debugger.pausedDetails()) return;
+    state.paused = true;
+    context.debugger.resume().catch(() => {});
+  };
+  context.debugger.on('pausedstatechanged', resume);
+  return state;
+}
+
 /** A test's mirror page. */
 export class MirrorPage {
   /** Frames on the frame server: the newest, and any a show still in flight may load. */
@@ -418,6 +460,10 @@ export class MirrorPage {
     private readonly server: FrameServer,
     private readonly context: BrowserContext,
     private readonly page: Page,
+    private readonly cdp: CDPSession,
+    private readonly debug: { readonly paused: boolean },
+    /** The page's size now. */
+    private viewport: Viewport,
     /** The page's console and network replay. */
     readonly replay: MirrorReplay,
   ) {}
@@ -426,40 +472,81 @@ export class MirrorPage {
     return this.closed;
   }
 
+  /** Why the page can not be updated, or `null`. */
+  private blocked(): string | null {
+    if (this.closed) return 'the mirror page is closed';
+    if (this.debug.paused) return "Playwright's debugger paused the mirror page";
+    return null;
+  }
+
   /**
-   * Shows a screen: one `page.evaluate` that resolves once the screenshot and pseudo-DOM are
-   * painted, so Playwright's before/after snapshots of that call are the screens before and
+   * Shows a screen, then takes a {@link snapshot} of it. Painting goes through the CDP session
+   * and resolves once the screenshot and pseudo-DOM are painted, so the snapshot's before and
+   * after are the new screen and the action or assertion around it shows the screens before and
    * after. Resolves to why it could not, or `true`. `cancelled` is checked before each step: an
    * update that timed out does not paint over the one after it (the page also ignores frames
    * older than the newest it was asked for).
    */
   async show(
     png: Uint8Array,
-    tree: UITree,
-    testIdAttribute: string,
+    html: string,
+    viewport: Viewport,
     cancelled: () => boolean = () => false,
   ): Promise<true | string> {
-    if (this.closed) return 'the mirror page is closed';
-    if (cancelled()) return 'cancelled';
-    const viewport = mirrorViewport(tree, png);
-    const current = this.page.viewportSize();
-    if (current?.width !== viewport.width || current.height !== viewport.height) {
-      await this.page.setViewportSize(viewport);
+    const why = (): string | null => this.blocked() ?? (cancelled() ? 'cancelled' : null);
+    let stop = why();
+    if (stop) return stop;
+    if (this.viewport.width !== viewport.width || this.viewport.height !== viewport.height) {
+      // Not `page.setViewportSize`: that is a step in the trace and the report.
+      await this.cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: viewport.width,
+        height: viewport.height,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      this.viewport = viewport;
+      this.host.viewport = viewport;
+      stop = why();
+      if (stop) return stop;
     }
-    if (this.closed) return 'the mirror page is closed';
-    if (cancelled()) return 'cancelled';
-    this.host.viewport = viewport;
     const n = this.host.nextFrame();
-    this.server.putFrame(n, png, mirrorTree(tree, testIdAttribute));
+    this.server.putFrame(n, png, html);
     this.served.add(n);
     try {
-      const result: unknown = await this.page.evaluate(`toetsMirror(${n})`);
-      return result === true ? true : String(result);
+      const { result, exceptionDetails } = await this.cdp.send('Runtime.evaluate', {
+        expression: `toetsMirror(${n})`,
+        awaitPromise: true,
+        returnByValue: true,
+      });
+      if (exceptionDetails)
+        return firstLine(exceptionDetails.exception?.description ?? exceptionDetails.text);
+      if (result.value !== true) return String(result.value);
+      // A cancelled update leaves the snapshot to the update after it.
+      stop = why();
+      if (stop) return stop;
+      return await this.snapshot(n);
     } finally {
       // Playwright has the frame by now (the trace keeps it as a resource): older ones are
       // dropped, the newest stays served for a page that loads again. A closed page keeps none.
       this.dropFrames((m) => m < n || this.closed);
     }
+  }
+
+  /**
+   * Takes a snapshot of what the page shows: one read of {@link FRAME_ATTRIBUTE}, a call that
+   * Playwright traces with before and after snapshots (and hides, as a getter). The action or
+   * assertion it runs in shows it. With `frame`, checks that the page shows that frame.
+   */
+  async snapshot(frame?: number): Promise<true | string> {
+    const stop = this.blocked();
+    if (stop) return stop;
+    const shown = await this.page
+      .locator('html')
+      .getAttribute(FRAME_ATTRIBUTE, { timeout: SYNC_TIMEOUT_MS });
+    if (frame !== undefined && shown !== String(frame)) {
+      return `the page shows frame ${shown ?? 'none'} instead of ${frame}`;
+    }
+    return true;
   }
 
   /**
@@ -498,6 +585,15 @@ interface SyncOutcome {
   readonly problem: string | null;
 }
 
+/** What an update is for: an action, an assertion, or a failure (a failed one of either). */
+export type SyncReason = 'step' | 'assertion' | 'failure';
+
+/**
+ * What an assertion's result rests on, for {@link Mirror.syncAssertion}: the UI tree it read,
+ * pixels or media state (`pixels`), or nothing on screen (`none`: recorded network requests).
+ */
+export type AssertionSubject = 'tree' | 'pixels' | 'none';
+
 const TIMED_OUT = Symbol('timed out');
 
 /**
@@ -507,8 +603,16 @@ const TIMED_OUT = Symbol('timed out');
 export class Mirror {
   private queue: Promise<unknown> = Promise.resolve();
   private warned = false;
-  /** The last update was for a failed assertion: the test's final screen is already shown. */
-  private failureShown = false;
+  /**
+   * The last update showed a failure: the test's errors then, before that failure's own is
+   * recorded. `null` otherwise.
+   */
+  private failureShown: number | null = null;
+  /**
+   * What the page shows: the frame's tree (as its pseudo-DOM and viewport) and screenshot, or
+   * `null` when unknown (none yet, or an update that failed or timed out).
+   */
+  private shown: { readonly key: string; readonly png: Uint8Array } | null = null;
 
   /** Stops the console and network replay. */
   private readonly unsubscribe: () => void;
@@ -519,6 +623,8 @@ export class Mirror {
     private readonly runtime: AppRuntime,
     private readonly testIdAttribute: string,
     private readonly warn: (message: string) => void,
+    /** How many errors the test has recorded (`testInfo.errors.length`). */
+    private readonly errors: () => number,
   ) {
     const replay = page.replay;
     const stopLogs = runtime.onLog((entry) => replay.log(entry));
@@ -532,14 +638,62 @@ export class Mirror {
   }
 
   /**
-   * Shows the current screen. Resolves to the screenshot it showed (reused for step
-   * attachments), or `null`. Updates run one at a time; each resolves within `timeoutMs` of the
-   * call, waiting for the one before included, and one that times out is cancelled: it shows
-   * nothing once it gets its screenshot.
+   * Shows the current screen: a screenshot and a tree. Resolves to the screenshot it showed
+   * (reused for step attachments), or `null`. Updates run one at a time; each resolves within
+   * `timeoutMs` of the call, waiting for the one before included, and one that times out is
+   * cancelled: it shows nothing once it gets its screenshot.
    */
-  sync(reason: 'step' | 'failure', timeoutMs = SYNC_TIMEOUT_MS): Promise<Uint8Array | null> {
+  sync(reason: SyncReason, timeoutMs = SYNC_TIMEOUT_MS): Promise<Uint8Array | null> {
+    return this.enqueue(reason, null, timeoutMs);
+  }
+
+  /** The target's read count, before an assertion: what {@link syncAssertion} compares to. */
+  mark(): number {
+    return this.runtime.target.reads;
+  }
+
+  /**
+   * Shows the screen an assertion saw, so its `Expect` step has its own snapshot. When the
+   * assertion read a tree since `mark` and its `subject` is that tree, the tree is reused: no
+   * device round trip when the page already shows it (only pixels that changed without the
+   * tree, such as video, can be older), a screenshot only when not. A passed assertion about
+   * nothing on screen (`none`) snapshots what the page shows, when that is known. Otherwise a
+   * screenshot and a tree.
+   */
+  async syncAssertion(
+    opts: { readonly mark: number; readonly failed: boolean; readonly subject: AssertionSubject },
+    timeoutMs = SYNC_TIMEOUT_MS,
+  ): Promise<void> {
+    const target = this.runtime.target;
+    const reuse: Reuse =
+      opts.subject === 'none' && !opts.failed
+        ? 'shown'
+        : opts.subject === 'tree' && target.reads !== opts.mark
+          ? target.lastTree()
+          : null;
+    await this.enqueue(opts.failed ? 'failure' : 'assertion', reuse, timeoutMs);
+  }
+
+  /**
+   * Shows the final screen of a failed test, unless the failed assertion or action that ended
+   * it already did: one whose error is the only one recorded since. After a soft assertion
+   * failed, or an error was caught, a later failure still gets its screen.
+   */
+  async syncFailure(timeoutMs: number): Promise<void> {
+    if (this.failureShown !== null && this.errors() === this.failureShown + 1) return;
+    await this.sync('failure', timeoutMs);
+  }
+
+  /** Stops the replay and closes the page within `timeoutMs` (see {@link mirrorCloseBudget}). */
+  close(timeoutMs?: number): Promise<void> {
+    this.unsubscribe();
+    return this.page.close(timeoutMs);
+  }
+
+  private enqueue(reason: SyncReason, reuse: Reuse, timeoutMs: number): Promise<Uint8Array | null> {
     const token = { cancelled: false };
-    const work = this.queue.then(() => this.update(token));
+    const errors = this.errors();
+    const work = this.queue.then(() => this.update(token, reuse));
     const run = withTimeout(work, timeoutMs, TIMED_OUT)
       .catch((e: unknown): SyncOutcome => ({ png: null, problem: firstLine(e) }))
       .then((result) => {
@@ -550,11 +704,13 @@ export class Mirror {
         } else {
           outcome = result;
         }
+        // What a failed or abandoned update left on the page is unknown.
+        if (outcome.png === null) this.shown = null;
         if (outcome.problem !== null && !this.page.isClosed && !this.warned) {
           this.warned = true;
           this.warn(`trace: the mirror page could not show the screen: ${outcome.problem}`);
         }
-        this.failureShown = reason === 'failure' && outcome.png !== null;
+        this.failureShown = reason === 'failure' && outcome.png !== null ? errors : null;
         return outcome.png;
       });
     // Never rejects; the next update waits for this one at most `timeoutMs`.
@@ -562,29 +718,46 @@ export class Mirror {
     return run;
   }
 
-  /** Shows the final screen of a failed test, unless a failed assertion already did. */
-  async syncFailure(timeoutMs: number): Promise<void> {
-    if (!this.failureShown) await this.sync('failure', timeoutMs);
-  }
-
-  /** Stops the replay and closes the page within `timeoutMs` (see {@link mirrorCloseBudget}). */
-  close(timeoutMs?: number): Promise<void> {
-    this.unsubscribe();
-    return this.page.close(timeoutMs);
-  }
-
-  private async update(token: { readonly cancelled: boolean }): Promise<SyncOutcome> {
+  private async update(token: { readonly cancelled: boolean }, reuse: Reuse): Promise<SyncOutcome> {
     const skipped = { png: null, problem: null };
     if (this.page.isClosed || token.cancelled) return skipped;
-    const [png, tree] = await Promise.all([
-      this.runtime.driver.screenshot(),
-      this.runtime.target.tree(),
-    ]);
+    const known =
+      reuse && reuse !== 'shown'
+        ? { tree: reuse, html: mirrorTree(reuse, this.testIdAttribute) }
+        : null;
+    const shown = this.shown;
+    if (shown && (reuse === 'shown' || (known && shown.key === key(known.tree, known.html)))) {
+      const done = await this.page.snapshot();
+      return done === true ? { png: shown.png, problem: null } : { png: null, problem: done };
+    }
+    let png: Uint8Array;
+    let tree: UITree;
+    let html: string;
+    if (known) {
+      png = await this.runtime.driver.screenshot();
+      ({ tree, html } = known);
+    } else {
+      [png, tree] = await Promise.all([
+        this.runtime.driver.screenshot(),
+        this.runtime.target.tree(),
+      ]);
+      html = mirrorTree(tree, this.testIdAttribute);
+    }
     if (this.page.isClosed || token.cancelled) return skipped;
-    const shown = await this.page.show(png, tree, this.testIdAttribute, () => token.cancelled);
-    return shown === true ? { png, problem: null } : { png: null, problem: shown };
+    const done = await this.page.show(png, html, mirrorViewport(tree, png), () => token.cancelled);
+    if (done !== true) return { png: null, problem: done };
+    // A cancelled update leaves what the page shows to the update after it.
+    if (token.cancelled) return skipped;
+    this.shown = { key: key(tree, html), png };
+    return { png, problem: null };
   }
 }
+
+/** What an update can reuse: a tree an assertion read, what the page shows, or nothing. */
+type Reuse = UITree | 'shown' | null;
+
+/** What a page that shows `tree` as `html` shows: its pseudo-DOM and viewport. */
+const key = (tree: UITree, html: string): string => `${JSON.stringify(tree.viewport)}\n${html}`;
 
 const mirrors = new WeakMap<TestInfo, Mirror>();
 
@@ -594,13 +767,9 @@ export function setMirror(testInfo: TestInfo, mirror: Mirror | undefined): void 
   else mirrors.delete(testInfo);
 }
 
-/**
- * Shows the screen of a failed toets assertion on the mirror page, so the trace shows what the
- * assertion saw instead of the screen after the last action. A no-op without a mirror.
- */
-export async function syncMirrorOnFailure(testInfo: TestInfo | null): Promise<void> {
-  const mirror = testInfo ? mirrors.get(testInfo) : undefined;
-  await mirror?.sync('failure');
+/** The running test's mirror, or `undefined` (no native trace, or outside a test). */
+export function mirrorOf(testInfo: TestInfo | null): Mirror | undefined {
+  return testInfo ? mirrors.get(testInfo) : undefined;
 }
 
 /** Why the mirror page could not open, for the `warning` annotation. */
@@ -608,6 +777,9 @@ export function mirrorUnavailable(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   if (chromiumMissing(error)) {
     return "trace: no mirror page, Playwright's Chromium is not installed (run `npx playwright install chromium`); the trace has steps and attachments only";
+  }
+  if (error instanceof MirrorPausedError) {
+    return "trace: no mirror page, Playwright's debugger paused it (`--debug=cli`), and a device test has no page to debug; the trace has steps and attachments only";
   }
   return `trace: no mirror page (${firstLine(message)}); the trace has steps and attachments only`;
 }
