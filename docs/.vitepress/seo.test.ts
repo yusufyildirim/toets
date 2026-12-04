@@ -1,5 +1,9 @@
+import { globSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import matter from 'gray-matter';
 import { describe, expect, it } from 'vitest';
-import { headTags, leadDescription, pageUrl, plainText, type SiteMeta } from './seo.ts';
+import { repoDir } from './packages.ts';
+import { clip, headTags, leadDescription, pageUrl, plainText, type SiteMeta } from './seo.ts';
 
 const site: SiteMeta = {
   url: 'https://x.dev/toets',
@@ -19,6 +23,11 @@ describe('pageUrl', () => {
       'https://x.dev/toets/reference/core/docs/errors',
     );
   });
+
+  it('works on a root domain', () => {
+    expect(pageUrl('https://toets.dev', 'index.md')).toBe('https://toets.dev/');
+    expect(pageUrl('https://toets.dev', 'ci/index.md')).toBe('https://toets.dev/ci/');
+  });
 });
 
 describe('plainText', () => {
@@ -32,6 +41,16 @@ describe('plainText', () => {
     expect(plainText('Spread on `<Video>`<br>.')).toBe('Spread on <Video>.');
   });
 
+  it('unwraps emphasis around code spans and keeps double-backtick spans', () => {
+    expect(plainText('Use **`app.focus`** and ``<Video>`` here.')).toBe(
+      'Use app.focus and <Video> here.',
+    );
+  });
+
+  it('drops linked images', () => {
+    expect(plainText('See [![logo](a.png)](./b.md) here.')).toBe('See here.');
+  });
+
   it('keeps underscores inside identifiers', () => {
     expect(plainText('Reads `TOETS_ANDROID_SERIAL` and snake_case_names.')).toBe(
       'Reads TOETS_ANDROID_SERIAL and snake_case_names.',
@@ -39,7 +58,39 @@ describe('plainText', () => {
   });
 });
 
+describe('clip', () => {
+  it('cuts at a word boundary', () => {
+    expect(clip('one two three four', 12)).toBe('one two…');
+    expect(clip('short', 12)).toBe('short');
+  });
+});
+
 describe('leadDescription', () => {
+  it('truncates the plain text, not the markdown', () => {
+    const code = '`' + 'x'.repeat(10) + '`';
+    const lead = `${'word '.repeat(34)}into an ${code} [link](./a.md).`;
+    expect(leadDescription(`# T\n\n${lead}`)).toBe(`${'word '.repeat(34)}into an xxxxxxxxxx link.`);
+    expect(leadDescription(`# T\n\n${'word '.repeat(50)}end.`)).toMatch(/^(word ){38}word…$/);
+  });
+
+  // Every page without a frontmatter description falls back to its lead sentence.
+  it.each(
+    globSync(['docs/**/*.md', 'packages/*/docs/**/*.md', 'skills/*/SKILL.md'], {
+      cwd: repoDir,
+      // `[pkg].md` is a dynamic route: its description comes from the package.
+      exclude: (f) => /node_modules|templates|README|\[/.test(f),
+    }),
+  )('%s has a clean fallback description', (file) => {
+    const { data, content } = matter(readFileSync(join(repoDir, file), 'utf8'));
+    if (data.description) return;
+    const text = leadDescription(content);
+    if (text === undefined) return;
+    // Code spans may hold `<Video>`; markdown syntax must be gone.
+    expect(text).not.toMatch(/[`*]|\]\(/);
+    expect(text.length).toBeLessThanOrEqual(200);
+    expect(text).toMatch(/[.!?…]$/);
+  });
+
   it('is the first prose sentence, without comments', () => {
     expect(
       leadDescription('# Locators\n\n<!-- x -->\nA locator [finds](./a.md) things. More.'),

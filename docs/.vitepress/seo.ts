@@ -4,7 +4,11 @@
  * sentence instead of the site description, so no two pages share a snippet.
  */
 import type { HeadConfig } from 'vitepress';
-import { firstParagraph } from './llms.ts';
+import { leadSentence } from './llms.ts';
+
+/** What the social card (`SiteMeta.image`) shows. */
+const IMAGE_ALT =
+  'toets: end-to-end testing for TV apps on web, Android TV, Google TV, Fire TV and tvOS';
 
 export interface SiteMeta {
   /** Public site URL without a trailing slash, base path included (`https://x.dev/toets`). */
@@ -25,28 +29,40 @@ export function pageUrl(siteUrl: string, relativePath: string): string {
 
 /** A markdown sentence as plain text, for meta tags. */
 export function plainText(markdown: string): string {
-  const prose = (text: string) =>
-    text
-      .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
-      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-      .replace(/<[^>]+>/g, '')
-      .replace(/(\*\*|\*)(\S(?:.*?\S)?)\1/g, '$2')
-      .replace(/(?<!\w)(__|_)(\S(?:.*?\S)?)\1(?!\w)/g, '$2');
-  // Code spans stay verbatim (`<Video>` is text, not a tag); odd parts are inside backticks.
-  return markdown
-    .split('`')
-    .map((part, i) => (i % 2 === 1 ? part : prose(part)))
-    .join('')
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+  // Code spans stay verbatim (`<Video>` is text, not a tag): park them while the prose is cleaned.
+  const spans: string[] = [];
+  const masked = markdown.replace(
+    /(`+)([\s\S]*?[^`])\1(?!`)/g,
+    (_, _ticks: string, code: string) => {
+      spans.push(code.trim());
+      return `\uE000${spans.length - 1}\uE000`;
+    },
+  );
+  return masked
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/<[^>]+>/g, '')
+    .replace(/(\*\*|\*)(\S(?:.*?\S)?)\1/g, '$2')
+    .replace(/(?<!\w)(__|_)(\S(?:.*?\S)?)\1(?!\w)/g, '$2')
+    .replace(/\uE000(\d+)\uE000/g, (_, i: string) => spans[Number(i)]!)
     .replace(/\s+/g, ' ')
     .trim();
 }
 
+/** `text` cut at a word boundary to at most `max` characters, ellipsis included. */
+export function clip(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const cut = text.slice(0, max - 1);
+  const space = cut.lastIndexOf(' ');
+  return `${(space > max / 2 ? cut.slice(0, space) : cut).replace(/[\s,;:(-]+$/, '')}…`;
+}
+
 /** The page's lead sentence as plain text, if the page opens with prose. */
 export function leadDescription(content: string): string | undefined {
-  const lead = firstParagraph(content.replace(/<!--[\s\S]*?-->\n?/g, ''));
+  const lead = leadSentence(content.replace(/<!--[\s\S]*?-->\n?/g, ''));
   // A lead that introduces a block ("...spread on `<Video>`:") still reads as a sentence.
-  return lead ? plainText(lead).replace(/:$/, '.') : undefined;
+  const text = lead === undefined ? '' : plainText(lead).replace(/:$/, '.');
+  return text ? clip(text, 200) : undefined;
 }
 
 export interface PageMeta {
@@ -60,30 +76,34 @@ export interface PageMeta {
 export function headTags(site: SiteMeta, page: PageMeta): HeadConfig[] {
   const url = pageUrl(site.url, page.relativePath);
   const image = `${site.url}/${site.image}`;
+  // Search shows about 160 characters; social cards less. Skill descriptions run to 360.
+  const description = clip(page.description, 200);
   const tags: HeadConfig[] = [
     ['link', { rel: 'canonical', href: url }],
     ['meta', { property: 'og:type', content: page.isHome ? 'website' : 'article' }],
     ['meta', { property: 'og:site_name', content: site.name }],
     ['meta', { property: 'og:title', content: page.title }],
-    ['meta', { property: 'og:description', content: page.description }],
+    ['meta', { property: 'og:description', content: description }],
     ['meta', { property: 'og:url', content: url }],
     ['meta', { property: 'og:image', content: image }],
     ['meta', { property: 'og:image:width', content: '1280' }],
     ['meta', { property: 'og:image:height', content: '640' }],
-    ['meta', { property: 'og:image:alt', content: `${site.name}: ${site.description}` }],
+    ['meta', { property: 'og:image:alt', content: IMAGE_ALT }],
     ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
     ['meta', { name: 'twitter:title', content: page.title }],
-    ['meta', { name: 'twitter:description', content: page.description }],
+    ['meta', { name: 'twitter:description', content: description }],
     ['meta', { name: 'twitter:image', content: image }],
   ];
   if (page.isHome) {
-    tags.push(['script', { type: 'application/ld+json' }, JSON.stringify(structuredData(site))]);
+    // `<` escaped so no string in the data can close the script element.
+    const json = JSON.stringify(structuredData(site, page.description)).replace(/</g, '\\u003c');
+    tags.push(['script', { type: 'application/ld+json' }, json]);
   }
   return tags;
 }
 
 /** schema.org description of the site and the project, for the home page. */
-export function structuredData(site: SiteMeta): object {
+export function structuredData(site: SiteMeta, description = site.description): object {
   return {
     '@context': 'https://schema.org',
     '@graph': [
@@ -92,14 +112,14 @@ export function structuredData(site: SiteMeta): object {
         '@id': `${site.url}/#website`,
         url: `${site.url}/`,
         name: site.name,
-        description: site.description,
+        description,
         inLanguage: 'en-US',
       },
       {
         '@type': 'SoftwareSourceCode',
         '@id': `${site.url}/#software`,
         name: site.name,
-        description: site.description,
+        description,
         url: `${site.url}/`,
         codeRepository: site.repository,
         programmingLanguage: 'TypeScript',

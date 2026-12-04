@@ -38,7 +38,7 @@ const packages = new Map(listPackages().map((pkg) => [pkg.dir, pkg]));
 export default defineConfig({
   title,
   description,
-  titleTemplate: ':title | toets: E2E testing for TV apps',
+  titleTemplate: ':title | toets TV testing',
   lang: 'en-US',
   base,
   head: [
@@ -86,17 +86,22 @@ export default defineConfig({
     // suffix keeps them apart from a package's own `docs/index.md`, which is titled by its name.
     if (typeof page.params?.name === 'string') {
       page.title = `${page.params.name} overview`;
-      if (typeof page.params.description === 'string') page.description = page.params.description;
+      if (typeof page.params.description === 'string' && page.params.description) {
+        page.description = page.params.description;
+      }
       return;
     }
     // Package pages share titles (`Setup`, `Capabilities`): name the package in the title.
     const pkg = packages.get(/^reference\/([^/]+)\/docs\//.exec(page.relativePath)?.[1] ?? '');
-    if (pkg && !page.title.includes(pkg.name)) page.title = `${page.title} - ${pkg.name}`;
+    if (pkg && !page.title.includes(pkg.name)) {
+      page.title = page.title ? `${page.title} - ${pkg.name}` : pkg.name;
+    }
     // Without a frontmatter description every page would share the site's: use the lead sentence.
     if (!page.frontmatter.description) {
       const { content } = matter(readFileSync(join(siteConfig.srcDir, page.filePath), 'utf8'));
       page.description =
-        leadDescription(content) ?? (pkg ? `${page.title}: ${pkg.description}` : description);
+        leadDescription(content) ??
+        (pkg?.description ? `${page.title}: ${pkg.description}` : description);
     }
   },
   transformHead({ pageData, title, description: pageDescription }) {
