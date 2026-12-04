@@ -45,6 +45,7 @@ Concepts behind the rules: `concepts/focus`, `concepts/locators-and-assertions`,
 - **Old click-based tests can hide focus bugs.** When a ported test fails because focus can not reach an element, check the app before changing the test.
 - **No text input API in v1.** Tests that typed into fields drive the on-screen keyboard with focus and keys.
 - **Old assertions may have been too weak.** Keep the behavior the test name promises; do not port an assertion that checked nothing.
+- **No fresh context per test.** Playwright and Detox suites often expect a clean app per test; toets keeps the app's data within a worker. Port Detox's `delete: true` and fresh-context assumptions to `app.launch({ clearData: true })`. (`reference/test/docs/app-fixture`)
 - **Old retries may have hidden flakiness.** Run each migrated slice with `--repeat-each=5` on every platform before deleting the old tests.
 
 ## Report back

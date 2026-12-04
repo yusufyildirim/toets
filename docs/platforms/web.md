@@ -29,6 +29,7 @@ Options (test ID attribute, key map, viewport, launch transport): [web driver op
 
 ## Traps
 
+- **No fresh context per test.** Unlike Playwright's `page` fixture, a worker keeps one browser context: cookies and storage carry over to its next test, as on the TV platforms. Launch with `clearData` when a test needs a clean start ([app data](../reference/test/docs/app-fixture.md#tv-trap-app-data-carries-over-within-a-worker)).
 - **Desktop Chromium is not a TV browser.** It is modern Chromium, not the engine of a given TV OS. Old-engine coverage (Tizen, webOS) is a later phase.
 - **Apps that listen to `keyCode`.** Many TV web apps read legacy key codes (for example 461 for back on webOS). Configure the driver's [key map](../reference/driver-web/docs/keys.md) to match what your app expects.
 - **Virtual focus.** Apps whose JS focus engine highlights elements without moving DOM focus report focus through the [SDK](../concepts/sdk.md) with `reportFocus()`; without it, focus assertions see nothing.

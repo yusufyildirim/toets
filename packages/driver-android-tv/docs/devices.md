@@ -36,7 +36,7 @@ platforms.androidTV({
 
 ## external
 
-You start the emulators; toets hands them out by worker index (`TOETS_DEVICES=emulator-5554,emulator-5556`) (`devices: { mode: 'external' }`, see `@toets/test`). The driver waits for boot on start.
+You start the emulators and own their state: toets does not reset them, so app data from earlier runs stays until a test launches with `clearData` or calls `app.reset()`. toets hands them out by worker slot (Playwright's parallel index), so a replacement worker gets the same emulator (`TOETS_DEVICES=emulator-5554,emulator-5556`) (`devices: { mode: 'external' }`, see `@toets/test`). The driver waits for boot on start.
 
 ## command
 

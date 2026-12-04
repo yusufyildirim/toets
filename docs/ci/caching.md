@@ -27,5 +27,5 @@ Device-backed runs spend most of their setup time downloading and booting. Cache
 ## Traps
 
 - **Snapshots are not portable across CPUs.** An AVD snapshot taken on one host CPU or emulator version can fail or hang on boot on another VM. On heterogeneous cloud runners (such as GitHub-hosted Ubuntu runners), cache `$ANDROID_HOME/emulator` and the system image, not `~/.android/avd`. Only cache AVD snapshots on homogeneous self-hosted runners, and include the emulator version in the key.
-- **Do not cache app data or test results.** Each run must start from a clean device state; toets resets devices for that reason.
+- **Do not cache app data or test results.** A run must not depend on an earlier one. On CI (`reuse: 'never'`) managed Android TV emulators boot from the clean snapshot every run; tvOS simulators are never erased, so on a persistent macOS runner tests that need a clean start launch with `clearData`.
 - **Restore keys can hide breakage.** A partial match may restore a cache built for another image or Xcode. Prefer exact keys for device caches.
