@@ -1,7 +1,11 @@
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
+import matter from 'gray-matter';
 import { defineConfig } from 'vitepress';
 import { generateLlms } from './llms.ts';
+import { listPackages, repoDir } from './packages.ts';
+import { headTags, leadDescription, type SiteMeta } from './seo.ts';
 import { nav, sidebar } from './sidebar.ts';
 
 const title = 'toets';
@@ -17,11 +21,31 @@ const base = siteUrl ? `${new URL(siteUrl).pathname.replace(/\/$/, '')}/` : '/';
 // installed. Resolve it from the docs package for every page.
 const vueDir = dirname(createRequire(import.meta.url).resolve('vue/package.json'));
 
+const readJson = (path: string) =>
+  JSON.parse(readFileSync(join(repoDir, path), 'utf8')) as { version: string };
+const site: SiteMeta | undefined = siteUrl
+  ? {
+      url: siteUrl,
+      name: title,
+      description,
+      repository: 'https://github.com/yusufyildirim/toets',
+      version: readJson('packages/test/package.json').version,
+      image: 'og.png',
+    }
+  : undefined;
+const packages = new Map(listPackages().map((pkg) => [pkg.dir, pkg]));
+
 export default defineConfig({
   title,
   description,
+  titleTemplate: ':title | toets TV testing',
   lang: 'en-US',
   base,
+  head: [
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: `${base}favicon.svg` }],
+    ['link', { rel: 'apple-touch-icon', href: `${base}apple-touch-icon.png` }],
+    ['meta', { name: 'theme-color', content: '#5b3cc4' }],
+  ],
   ...(siteUrl ? { sitemap: { hostname: `${siteUrl}/` } } : {}),
   cleanUrls: true,
   lastUpdated: false,
@@ -45,18 +69,49 @@ export default defineConfig({
     'skills/:name/SKILL.md': 'skills/:name.md',
   },
   vite: {
+    // srcDir is the repository, so the default public dir would be `<repo>/public`.
+    publicDir: join(repoDir, 'docs', 'public'),
     resolve: { alias: [{ find: /^vue(?=$|\/)/, replacement: vueDir }] },
   },
   themeConfig: {
+    logo: '/favicon.svg',
     nav,
     sidebar: sidebar(),
     outline: { level: [2, 3] },
     search: { provider: 'local' },
     socialLinks: [{ icon: 'github', link: 'https://github.com/yusufyildirim/toets' }],
   },
-  transformPageData(page) {
-    // Package overview pages are generated from one dynamic route; title them per package.
-    if (typeof page.params?.name === 'string') page.title = page.params.name;
+  transformPageData(page, { siteConfig }) {
+    // Package overview pages are generated from one dynamic route; title them per package. The
+    // suffix keeps them apart from a package's own `docs/index.md`, which is titled by its name.
+    if (typeof page.params?.name === 'string') {
+      page.title = `${page.params.name} overview`;
+      if (typeof page.params.description === 'string' && page.params.description) {
+        page.description = page.params.description;
+      }
+      return;
+    }
+    // Package pages share titles (`Setup`, `Capabilities`): name the package in the title.
+    const pkg = packages.get(/^reference\/([^/]+)\/docs\//.exec(page.relativePath)?.[1] ?? '');
+    if (pkg && !page.title.includes(pkg.name)) {
+      page.title = page.title ? `${page.title} - ${pkg.name}` : pkg.name;
+    }
+    // Without a frontmatter description every page would share the site's: use the lead sentence.
+    if (!page.frontmatter.description) {
+      const { content } = matter(readFileSync(join(siteConfig.srcDir, page.filePath), 'utf8'));
+      page.description =
+        leadDescription(content) ??
+        (pkg?.description ? `${page.title}: ${pkg.description}` : description);
+    }
+  },
+  transformHead({ pageData, title, description: pageDescription }) {
+    if (!site || pageData.isNotFound) return [];
+    return headTags(site, {
+      relativePath: pageData.relativePath,
+      title,
+      description: pageDescription,
+      isHome: pageData.relativePath === 'index.md',
+    });
   },
   buildEnd(config) {
     generateLlms(config, {

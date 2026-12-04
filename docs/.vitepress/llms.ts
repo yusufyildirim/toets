@@ -100,14 +100,24 @@ export function cleanMarkdown(
  * it is prose. Pages that open with a list, table, fence or admonition get none.
  */
 export function firstParagraph(markdown: string): string | undefined {
+  const sentence = leadSentence(markdown);
+  return sentence === undefined ? undefined : truncate(sentence, 200);
+}
+
+/** The page's lead sentence, untruncated: see {@link firstParagraph}. */
+export function leadSentence(markdown: string): string | undefined {
   const lead = markdown
     .split(/\n\s*\n/)
     .map((block) => block.trim())
     .find((block) => block && !block.startsWith('#'));
   if (!lead || /^([-*+] |\d+\. |\||>|:::|<|!\[|`{3}|~{3})/.test(lead)) return undefined;
   const line = lead.replace(/\s*\n\s*/g, ' ');
-  const sentence = /^.+?[.!?](?=\s|$)/.exec(line)?.[0] ?? line;
-  return sentence.length > 200 ? `${sentence.slice(0, 199).trimEnd()}…` : sentence;
+  return /^.+?[.!?](?=\s|$)/.exec(line)?.[0] ?? line;
+}
+
+/** `text` cut to at most `max` characters, ellipsis included. */
+export function truncate(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text;
 }
 
 export function renderIndex(groups: readonly LlmsGroup[], opts: LlmsOptions): string {

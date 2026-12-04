@@ -19,3 +19,5 @@ Platform-neutral core of toets: driver contract, locators, matchers, focus, keys
 - [Error codes](./docs/errors.md): every `ToetsError` code, generated from the sources
 
 Project overview: [toets](https://github.com/yusufyildirim/toets#readme).
+
+Docs site: [`@toets/core` reference](https://yusufyildirim.github.io/toets/reference/core), part of [toets, end-to-end testing for TV apps](https://yusufyildirim.github.io/toets/).

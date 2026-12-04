@@ -25,7 +25,7 @@
     "url": "git+https://github.com/yusufyildirim/toets.git",
     "directory": "packages/driver-web"
   },
-  "homepage": "https://github.com/yusufyildirim/toets/tree/main/packages/driver-web#readme",
+  "homepage": "https://yusufyildirim.github.io/toets/reference/driver-web",
   "bugs": "https://github.com/yusufyildirim/toets/issues",
   "publishConfig": {
     "access": "public"

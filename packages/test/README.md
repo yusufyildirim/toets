@@ -24,3 +24,5 @@ test('opens details', async ({ app }) => {
 Concepts shared by every platform (locators, assertions, focus, remote, snapshots, SDK, mocking) are in the [`@toets/core` docs](https://github.com/yusufyildirim/toets/tree/main/packages/core/docs) (offline: `node_modules/@toets/core/docs`).
 
 Project overview: [toets](https://github.com/yusufyildirim/toets#readme).
+
+Docs site: [`@toets/test` reference](https://yusufyildirim.github.io/toets/reference/test), part of [toets, end-to-end testing for TV apps](https://yusufyildirim.github.io/toets/).

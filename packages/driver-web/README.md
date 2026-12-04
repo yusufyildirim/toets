@@ -13,3 +13,5 @@ Docs (shipped in `docs/`):
 - [TV traps](./docs/tv-traps.md)
 
 Project overview: [toets](https://github.com/yusufyildirim/toets#readme).
+
+Docs site: [`@toets/driver-web` reference](https://yusufyildirim.github.io/toets/reference/driver-web), part of [toets, end-to-end testing for TV apps](https://yusufyildirim.github.io/toets/).

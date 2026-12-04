@@ -4,6 +4,8 @@ toets driver for Android TV / Google TV / Fire TV emulators, built on Appium UiA
 
 Docs: [`docs/`](./docs/index.md). Project overview: [toets](https://github.com/yusufyildirim/toets#readme).
 
+Docs site: [`@toets/driver-android-tv` reference](https://yusufyildirim.github.io/toets/reference/driver-android-tv), part of [toets, end-to-end testing for TV apps](https://yusufyildirim.github.io/toets/).
+
 ## Development
 
 - `pnpm test`: unit tests (mocked `adb`, emulator and WebdriverIO).

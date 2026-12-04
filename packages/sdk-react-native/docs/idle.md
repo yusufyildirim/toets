@@ -1,3 +1,7 @@
+---
+description: What the React Native adapter counts as busy for idle sync - XHR, Animated, LayoutAnimation, InteractionManager and React Navigation transitions.
+---
+
 # Idle in React Native
 
 General rules: `@toets/sdk` docs, `idle.md`. What the adapter adds:
