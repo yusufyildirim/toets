@@ -57,4 +57,8 @@ export interface LogEntry {
   readonly message: string;
   readonly timestamp: number;
   readonly source: 'app' | 'device' | 'driver';
+  /** App entries (SDK `logs` domain): `console` output, or an `uncaught` error or rejection. */
+  readonly kind?: 'console' | 'uncaught';
+  /** The JS stack of an `uncaught` app entry, as the app's engine wrote it. */
+  readonly stack?: string;
 }

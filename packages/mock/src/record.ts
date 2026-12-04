@@ -89,6 +89,8 @@ export class Exchange {
   private cache: RecordedMockRequest | null = null;
   private requestText: { text: string | null; encoding: BodyEncoding } | null = null;
   private decoded: DecodedBody | null = null;
+  /** Called once, when the exchange finishes. */
+  onFinish: (() => void) | null = null;
 
   constructor(
     readonly id: string,
@@ -118,6 +120,9 @@ export class Exchange {
     this.durationMs = this.elapsed();
     if (error) this.error = error;
     this.cache = null;
+    const onFinish = this.onFinish;
+    this.onFinish = null;
+    onFinish?.();
   }
 
   get done(): boolean {

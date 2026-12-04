@@ -7,15 +7,23 @@ import { normalizeText, type UINode, type UITree } from '@toets/core';
 /** Tag of every UI tree node in the pseudo-DOM: a custom element has no ARIA role. */
 export const NODE_TAG = 'toets-node';
 
+/** Name of the binding the mirror page gets a frame's pseudo-DOM from. */
+export const FRAME_BINDING = '__toetsMirrorFrame';
+
 /**
  * The mirror page itself, loaded once per test. `toetsMirror(n)` shows frame `n`: it loads the
- * frame's screenshot and pseudo-DOM, swaps both in and resolves once they are painted, so the
- * snapshot Playwright takes after the call shows the new screen. Frames are numbered in the order
- * they are taken: a frame older than the newest one asked for is never painted, so a late update
- * can not paint over a newer screen. It never rejects: it resolves to `true`, or to why the frame
- * could not be shown.
+ * frame's screenshot (over HTTP, so the trace stores it once) and pseudo-DOM (through a binding,
+ * so it is no request in the trace's Network tab), swaps both in and resolves once they are
+ * painted, so the snapshot Playwright takes after the call shows the new screen. Frames are
+ * numbered in the order they are taken: a frame older than the newest one asked for is never
+ * painted, so a late update can not paint over a newer screen. It never rejects: it resolves to
+ * `true`, or to why the frame could not be shown.
+ *
+ * The page also replays the app's console and network (`mirror-replay.ts`): it polls
+ * `eventsBinding` for events and replays each one at once. Console entries come from a script
+ * named `app`, so the Console tab shows them as `app:1`.
  */
-export function mirrorShell(title: string): string {
+export function mirrorShell(title: string, eventsBinding: string): string {
   return `<!doctype html>
 <html>
 <head>
@@ -45,7 +53,7 @@ window.toetsMirror = async (n) => {
     image.alt = '';
     image.src = '/frames/' + n + '.png';
     const [html] = await Promise.all([
-      fetch('/frames/' + n + '.html').then((r) => (r.ok ? r.text() : Promise.reject(new Error('HTTP ' + r.status)))),
+      window.${FRAME_BINDING}(n).then((h) => (typeof h === 'string' ? h : Promise.reject(new Error('frame ' + n + ' is gone')))),
       image.decode(),
     ]);
     if (n !== newest) return 'a newer frame is shown';
@@ -60,6 +68,37 @@ window.toetsMirror = async (n) => {
   const timeout = new Promise((r) => setTimeout(() => r('timed out'), 10000));
   return Promise.race([show(), timeout]).catch((e) => String(e && e.message || e));
 };
+const replayLog = (0, eval)('(function (level, text) {\\n  console[level](text);\\n})\\n//# sourceURL=app');
+const replayError = (0, eval)('(function (name, message, stack) {\\n  const error = new Error(message);\\n  error.name = name;\\n  error.stack = stack;\\n  setTimeout(() => { throw error; });\\n})\\n//# sourceURL=app');
+const LEVELS = { debug: 'debug', info: 'info', warn: 'warn', error: 'error' };
+const request = (e) => {
+  const headers = new Headers();
+  for (const [name, value] of e.headers) {
+    try { headers.append(name, value); } catch {}
+  }
+  const body = e.body === null ? undefined : Uint8Array.from(atob(e.body), (c) => c.charCodeAt(0));
+  return new Request(e.url, { method: e.method, headers, body, cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'manual' });
+};
+(async () => {
+  const next = window.${eventsBinding};
+  if (typeof next !== 'function') return;
+  let dropped = [];
+  for (;;) {
+    let batch;
+    try { batch = await next(dropped); } catch { return; }
+    dropped = [];
+    if (!Array.isArray(batch)) return;
+    for (const e of batch) {
+      try {
+        if (e.kind === 'log') replayLog(LEVELS[e.level] || 'log', e.text);
+        else if (e.kind === 'error') replayError(e.name, e.message, e.stack);
+        else if (e.kind === 'request') fetch(request(e)).then((r) => r.arrayBuffer()).catch(() => {});
+      } catch {
+        if (e.kind === 'request') dropped.push(e.id);
+      }
+    }
+  }
+})();
 </script>
 </body>
 </html>

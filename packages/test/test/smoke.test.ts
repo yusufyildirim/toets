@@ -198,6 +198,47 @@ function tracedSteps(zip: string): string[] {
   return [...steps.keys()].map(path);
 }
 
+/** An event of a trace's context recording (`<n>-trace.trace`). */
+interface TraceEvent {
+  type: string;
+  method?: string;
+  text?: string;
+  messageType?: string;
+  time?: number;
+  location?: { url: string };
+  params?: { error?: { error?: { message: string; stack: string } } };
+}
+
+/** A network row of a trace (`<n>-trace.network`): a HAR entry with Playwright's extras. */
+interface HarSnapshot {
+  time: number;
+  _monotonicTime: number;
+  request: {
+    method: string;
+    url: string;
+    headers: { name: string; value: string }[];
+    postData?: { _file?: string };
+  };
+  response: {
+    status: number;
+    headers: { name: string; value: string }[];
+    content: { _file?: string };
+    _failureText?: string;
+  };
+}
+
+/** The test steps and API calls a trace records, with their times and groups. */
+function traceSteps(
+  zip: string,
+): { title: string; startTime: number; group?: string; parentId?: string }[] {
+  return zipText(zip, 'test.trace')
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as { type: string; title?: string; startTime: number })
+    .filter((e) => e.type === 'before')
+    .map((e) => ({ ...e, title: e.title ?? '' }));
+}
+
 const driverContext = (dir: string, platform: string): unknown =>
   JSON.parse(readFileSync(join(dir, `${platform}-driver-context.json`), 'utf8'));
 
@@ -422,21 +463,114 @@ describe('native traces: the mirror page', () => {
     expect(paths).toContain('press SELECT > Evaluate');
     expect(paths).toContain('press BACK > Evaluate');
 
-    // Screenshots are trace resources (stored once), the pseudo-DOM carries test IDs and state.
+    // Screenshots are trace resources (stored once); the pseudo-DOM, which carries test IDs and
+    // state, is in the snapshots and is no request of its own.
     expect(entries.filter((e) => /^resources\/\w+\.png$/.test(e)).length).toBeGreaterThan(1);
-    const frames = entries
-      .filter((e) => /^resources\/\w+\.html$/.test(e))
-      .map((e) => zipText(zip, e));
-    expect(frames.some((f) => f.includes('data-testid="card_2" data-toets-focused'))).toBe(true);
-    expect(frames.some((f) => /data-testid="details_title"[^>]*>Movie 2</.test(f))).toBe(true);
+    const rows = entries
+      .filter((e) => e.endsWith('.network'))
+      .map((e) => zipText(zip, e))
+      .join('\n');
+    expect(rows).toContain('/frames/1.png');
+    expect(rows).not.toMatch(/\/frames\/\d+\.html/);
     const events = entries
       .filter((e) => e.endsWith('.trace'))
       .map((e) => zipText(zip, e))
       .join('\n');
-    expect(events).toContain('"type":"frame-snapshot"');
+    const snapshots = events.split('\n').filter((e) => e.includes('"type":"frame-snapshot"'));
+    expect(snapshots.some((f) => f.includes('"data-testid":"card_2","data-toets-focused"'))).toBe(
+      true,
+    );
+    expect(snapshots.some((f) => /"data-testid":"details_title"[^\]]*\},"Movie 2"/.test(f))).toBe(
+      true,
+    );
     expect(events).toContain('"type":"screencast-frame"');
     expect(events).toContain('toetsMirror(');
   });
+
+  it(
+    "replays the app's console and network at the right place in the timeline",
+    { timeout: 150_000 },
+    () => {
+      const run = playwright('trace-replay', ['--project=tvos', '--trace=on'], {
+        TOETS_SMOKE_MODE: 'replay',
+      });
+      expect(run.status, run.output).toBe(0);
+      const { result, zip, entries } = traced(run);
+      expect(result.annotations.filter((a) => a.description?.startsWith('trace:'))).toEqual([]);
+
+      const contextTraces = entries.filter((e) => /^\d+-trace\.trace$/.test(e));
+      const events = contextTraces
+        .flatMap((e) => zipText(zip, e).split('\n'))
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as TraceEvent);
+      const steps = traceSteps(zip);
+      const select = steps.find((s) => s.title === 'press SELECT');
+      const back = steps.find((s) => s.title === 'press BACK');
+      if (!select || !back) throw new Error(`missing steps: ${steps.map((s) => s.title)}`);
+
+      // Console: the app's entries, from a script named `app`, during the action that logged them.
+      const consoleOf = (text: string) =>
+        events.find((e) => e.type === 'console' && e.text === text);
+      const opened = consoleOf('open details 2');
+      expect(opened).toMatchObject({ messageType: 'info', location: { url: 'app' } });
+      expect(opened?.time).toBeGreaterThanOrEqual(select.startTime);
+      expect(opened?.time).toBeLessThan(back.startTime);
+      const leaving = consoleOf('leaving details');
+      expect(leaving).toMatchObject({ messageType: 'warning' });
+      expect(leaving?.time).toBeGreaterThanOrEqual(back.startTime);
+      // An uncaught error is a page error with the app's own stack.
+      const pageError = events.find((e) => e.type === 'event' && e.method === 'pageError');
+      expect(pageError?.params?.error?.error).toMatchObject({
+        message: 'boom',
+        stack: expect.stringContaining('    at render (index.bundle:10:3)'),
+      });
+
+      // Network: each exchange as a request of the page, with its duration, status and body.
+      const network = entries
+        .filter((e) => e.endsWith('.network'))
+        .flatMap((e) => zipText(zip, e).split('\n'))
+        .filter(Boolean)
+        .map((line) => (JSON.parse(line) as { snapshot: HarSnapshot }).snapshot);
+      const row = (url: string) => network.find((n) => n.request.url === url);
+      const details = row('https://api.example.com/v1/details/2?lang=en');
+      expect(details?.response.status).toBe(200);
+      expect(details?.time).toBeGreaterThanOrEqual(140);
+      expect(details?._monotonicTime).toBeGreaterThanOrEqual(select.startTime);
+      expect(details?._monotonicTime).toBeLessThan(back.startTime);
+      const headers = (h: { name: string; value: string }[] = []) =>
+        Object.fromEntries(h.map(({ name, value }) => [name.toLowerCase(), value]));
+      expect(headers(details?.request.headers)).toMatchObject({ authorization: 'Bearer fake' });
+      expect(headers(details?.request.headers)).not.toHaveProperty('host');
+      // The body is decoded: no content-encoding left.
+      expect(headers(details?.response.headers)).not.toHaveProperty('content-encoding');
+      const file = details?.response.content._file ?? '';
+      expect(JSON.parse(zipText(zip, file))).toEqual({ id: '2', title: 'Movie 2' });
+      const post = row('https://api.example.com/v1/events');
+      expect(post?.request.method).toBe('POST');
+      expect(post?.response.status).toBe(204);
+      expect(post?.request.postData?._file).toBeTruthy();
+      expect(row('https://api.example.com/v1/recommendations')?.response._failureText).toBe(
+        'net::ERR_FAILED',
+      );
+      // Still in flight when the test ended.
+      expect(row('https://api.example.com/v1/poll')?.response._failureText).toBe(
+        'net::ERR_ABORTED',
+      );
+      // The mirror page's own requests: the document and screenshots, no frame fetches.
+      expect(network.filter((n) => /\/frames\/\d+\.html$/.test(n.request.url))).toEqual([]);
+
+      // Replaying adds no visible actions and no steps: route calls are in the trace viewer's
+      // hidden groups (`route` during the test, `configuration` in fixtures).
+      const routeCalls = steps.filter((s) => /request$/.test(s.title));
+      expect(routeCalls.length).toBeGreaterThan(0);
+      expect(routeCalls.filter((s) => s.group !== 'route' && s.group !== 'configuration')).toEqual(
+        [],
+      );
+      expect(routeCalls.filter((s) => s.group === 'route' && s.parentId)).toEqual([]);
+      expect(stepTitles(result.steps).filter((t) => /request/.test(t))).toEqual([]);
+      expect(tracedSteps(zip).filter((p) => p.endsWith('> Evaluate'))).toHaveLength(4);
+    },
+  );
 
   it('shows the screen a failed assertion saw', { timeout: 150_000 }, () => {
     const run = playwright('trace-fail', ['--project=tvos', '--trace=on', '-g', 'focus mismatch'], {

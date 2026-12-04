@@ -6,6 +6,14 @@ import { registry } from './fake-app.js';
 const out = process.env.TOETS_SMOKE_DIR ?? join(import.meta.dirname, '.out');
 const mode = process.env.TOETS_SMOKE_MODE ?? 'pass';
 
+const fakeMock = { createServer: async () => (registry.mock = new FakeMockServer()) };
+const fakeSdk = {
+  createHost: async () => {
+    if (!registry.driver) throw new Error('driver must exist before the SDK host');
+    return (registry.host = new FakeSdkHost(registry.driver));
+  },
+};
+
 export default defineConfig({
   testDir: './specs',
   outputDir: join(out, 'test-results'),
@@ -17,7 +25,9 @@ export default defineConfig({
     ? { grep: /@failing/ }
     : mode === 'interrupt'
       ? { grep: /@interrupted/ }
-      : { grepInvert: /@failing|@interrupted/ }),
+      : mode === 'replay'
+        ? { grep: /@replay/ }
+        : { grepInvert: /@failing|@interrupted|@replay/ }),
   reporter: [
     // What failed and why, in the output the smoke test prints when a run fails.
     ['line'],
@@ -35,21 +45,16 @@ export default defineConfig({
   projects: [
     platforms.web({
       driver: './fake-web-driver.ts',
-      toets: {
-        steps: { snapshot: true, screenshot: true },
-        mock: { createServer: async () => (registry.mock = new FakeMockServer()) },
-        sdk: {
-          createHost: async () => {
-            if (!registry.driver) throw new Error('driver must exist before the SDK host');
-            return (registry.host = new FakeSdkHost(registry.driver));
-          },
-        },
-      },
+      toets: { steps: { snapshot: true, screenshot: true }, mock: fakeMock, sdk: fakeSdk },
     }),
     platforms.tvOS({
       driver: './fake-tvos-driver.ts',
       devices: { mode: 'external', addresses: ['FAKE-APPLE-TV'] },
-      toets: { keyOverrides: { FAST_FORWARD: { as: Key.RIGHT, holdMs: 800 } } },
+      toets: {
+        keyOverrides: { FAST_FORWARD: { as: Key.RIGHT, holdMs: 800 } },
+        // The console and network of native traces come from the SDK and the mock server.
+        ...(mode === 'replay' ? { mock: fakeMock, sdk: fakeSdk } : {}),
+      },
     }),
   ],
 });

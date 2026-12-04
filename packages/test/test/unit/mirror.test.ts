@@ -8,7 +8,8 @@ import {
   type UITree,
 } from '@toets/core';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { mirrorShell, mirrorTree, ownText } from '../../src/mirror-html.js';
+import { FRAME_BINDING, mirrorShell, mirrorTree, ownText } from '../../src/mirror-html.js';
+import { MirrorReplay } from '../../src/mirror-replay.js';
 import {
   inspectorActive,
   Mirror,
@@ -154,7 +155,7 @@ describe('mirror page HTML', () => {
     expect(mirrorTree(tree, 'data-testid')).toContain(
       'data-testid="a&quot;b" style="left:0px;top:0px;width:10px;height:10px">&lt;b&gt;&amp;&lt;/b&gt;<',
     );
-    expect(mirrorShell('<x>')).toContain('<title>&lt;x&gt;</title>');
+    expect(mirrorShell('<x>', '__events')).toContain('<title>&lt;x&gt;</title>');
   });
 });
 
@@ -229,7 +230,7 @@ describe('mirror page in Chromium', () => {
   beforeAll(async () => {
     browser = await chromium.launch();
     page = await browser.newPage({ viewport: tree.viewport });
-    await page.setContent(mirrorShell('test'));
+    await page.setContent(mirrorShell('test', '__events'));
     await page.evaluate(
       (html) => {
         const layer = document.querySelector('.toets-tree');
@@ -319,7 +320,7 @@ describe('mirror page text in Chromium', () => {
     const browser = await chromium.launch();
     try {
       const page = await browser.newPage({ viewport: tree.viewport });
-      await page.setContent(mirrorShell('test'));
+      await page.setContent(mirrorShell('test', '__events'));
       await page.evaluate(
         (html) => {
           const layer = document.querySelector('.toets-tree');
@@ -349,19 +350,19 @@ describe('mirror page text in Chromium', () => {
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
         'base64',
       );
-      await page.route('http://mirror.test/**', async (route) => {
-        const path = new URL(route.request().url()).pathname;
-        if (path === '/mirror/x')
-          return route.fulfill({ contentType: 'text/html', body: mirrorShell('x') });
-        const frame = /^\/frames\/(\d+)\.(png|html)$/.exec(path);
-        if (!frame) return route.fulfill({ status: 404 });
-        if (frame[1] === '1') {
+      await page.exposeFunction(FRAME_BINDING, async (n: number) => {
+        if (n === 1) {
           loading.resolve();
           await slow;
         }
-        return frame[2] === 'png'
-          ? route.fulfill({ contentType: 'image/png', body: png })
-          : route.fulfill({ contentType: 'text/html', body: `<i>frame ${frame[1]}</i>` });
+        return `<i>frame ${n}</i>`;
+      });
+      await page.route('http://mirror.test/**', async (route) => {
+        const path = new URL(route.request().url()).pathname;
+        if (path === '/mirror/x')
+          return route.fulfill({ contentType: 'text/html', body: mirrorShell('x', '__events') });
+        if (!/^\/frames\/\d+\.png$/.test(path)) return route.fulfill({ status: 404 });
+        return route.fulfill({ contentType: 'image/png', body: png });
       });
       await page.goto('http://mirror.test/mirror/x');
       const first = page.evaluate('toetsMirror(1)');
@@ -415,6 +416,7 @@ function fakePage(evaluate: (n: number) => Promise<unknown> = () => Promise.reso
     server as never,
     context as never,
     page as never,
+    new MirrorReplay(false, () => {}),
   );
   return { mirrorPage, served, calls };
 }
@@ -441,6 +443,7 @@ describe('mirror page updates', () => {
     const runtime = {
       driver: { screenshot: () => shots.shift() ?? Promise.resolve(pngHeader(10, 10)) },
       target: { tree: () => Promise.resolve(smallTree) },
+      onLog: () => () => {},
     };
     const warnings: string[] = [];
     const { mirrorPage, calls } = fakePage();
@@ -475,6 +478,8 @@ describe('mirror page updates', () => {
 });
 
 describe('mirror browser', () => {
+  const replay = () => new MirrorReplay(false, () => {});
+
   /** A MirrorHost over a fake `playwright` whose launches play out `outcomes`. */
   function fakeHost(outcomes: (Error | 'ok')[]) {
     let launches = 0;
@@ -490,7 +495,11 @@ describe('mirror browser', () => {
             on: (_event: string, listener: () => void) => (onDisconnected = listener),
             newContext: () =>
               Promise.resolve({
-                newPage: () => Promise.resolve({ goto: () => Promise.resolve() }),
+                newPage: () =>
+                  Promise.resolve({
+                    goto: () => Promise.resolve(),
+                    exposeFunction: () => Promise.resolve(),
+                  }),
                 close: () => Promise.resolve(),
               }),
             close: () => Promise.resolve(),
@@ -507,12 +516,12 @@ describe('mirror browser', () => {
   it('launches again after a crash or a failed start, not after a missing Chromium', async () => {
     const { host, browsers, launches } = fakeHost([new Error('Timeout 30000ms exceeded')]);
     try {
-      await expect(host.open('tvos', [])).rejects.toThrow(/Timeout/);
-      await host.open('tvos', []);
-      await host.open('tvos', []);
+      await expect(host.open('tvos', [], replay())).rejects.toThrow(/Timeout/);
+      await host.open('tvos', [], replay());
+      await host.open('tvos', [], replay());
       expect(launches()).toBe(2);
       browsers[0]?.emit();
-      await host.open('tvos', []);
+      await host.open('tvos', [], replay());
       expect(launches()).toBe(3);
     } finally {
       await host.close();
@@ -520,8 +529,8 @@ describe('mirror browser', () => {
 
     const missing = fakeHost([new Error("browserType.launch: Executable doesn't exist at /x")]);
     try {
-      await expect(missing.host.open('tvos', [])).rejects.toThrow(/Executable/);
-      await expect(missing.host.open('tvos', [])).rejects.toThrow(/Executable/);
+      await expect(missing.host.open('tvos', [], replay())).rejects.toThrow(/Executable/);
+      await expect(missing.host.open('tvos', [], replay())).rejects.toThrow(/Executable/);
       expect(missing.launches()).toBe(1);
     } finally {
       await missing.host.close();

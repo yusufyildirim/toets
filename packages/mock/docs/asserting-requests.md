@@ -45,6 +45,22 @@ Bodies above `maxRecordedBodyBytes` (1 MiB) are recorded truncated (`bodyTruncat
 
 `MockServer.toHar(filter?)` exports the recorded traffic as HAR 1.2 (open it in browser devtools or any HAR viewer). toets attaches each test's HAR to its report; failed exchanges have `status: 0` or the error status plus `_toets.error`.
 
+## Live exchanges
+
+`MockServer.onExchange(listener)` reports each exchange as it starts (the request was read) and finishes (the response ended, or it failed), with the snapshot `requests()` would return. It returns a function that stops the reports. toets uses it to replay the traffic in native traces ([console and network](../../test/docs/reporting.md#console-and-network)).
+
+```ts
+import { createMockServer } from '@toets/mock';
+
+const server = await createMockServer();
+const stop = server.onExchange(({ type, exchange }) => {
+  if (type === 'finish') console.log(exchange.method, exchange.url, exchange.response?.status);
+});
+// ... run the app ...
+stop();
+await server.close();
+```
+
 ## TV trap
 
 A negative assertion ("never called `/v1/ads`") only proves the app did not call it **through the mock server**. Make sure every client in the app routes through `mockUrl` before relying on absence.

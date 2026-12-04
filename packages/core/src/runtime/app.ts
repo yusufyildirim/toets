@@ -19,7 +19,7 @@ import type { Capability } from '../capabilities.js';
 import type { Driver, TranslatedDeepLink } from '../driver.js';
 import { ToetsError, packageDocsLink, fromProtocolError } from '../errors.js';
 import type { Key, PressOptions } from '../keys.js';
-import type { MockServerLike } from '../mock.js';
+import type { MockExchangeEvent, MockServerLike } from '../mock.js';
 import type { Platform } from '../platform.js';
 import { withTimeout } from '../process/abort.js';
 import type { LogEntry, Rect } from '../snapshot.js';
@@ -90,6 +90,7 @@ export class AppRuntime implements RuntimeContext {
   private readonly sink: ((message: string) => void) | undefined;
   private keys: KeyLogEntry[] = [];
   private logBuffer: LogEntry[] = [];
+  private readonly logListeners = new Set<(entry: LogEntry) => void>();
   /** The app was launched and not stopped since: `openDeepLink` can reach it. */
   private launched = false;
   /** A launch was attempted since the app was last terminated: `isolate` and `dispose` stop it. */
@@ -251,6 +252,32 @@ export class AppRuntime implements RuntimeContext {
   private pushLog(entry: LogEntry): void {
     this.logBuffer.push(entry);
     if (this.logBuffer.length > LOG_BUFFER_SIZE) this.logBuffer.shift();
+    for (const listener of this.logListeners) {
+      try {
+        listener(entry);
+      } catch {
+        // A report must never break the test it reports on.
+      }
+    }
+  }
+
+  /**
+   * Calls `listener` with every log entry as it arrives, until the returned function is called:
+   * app entries (SDK `logs` domain) as the app sends them, toets debug messages as they happen,
+   * driver and device logs when they are drained (before failure dumps and at the end of a
+   * test). Reports (native traces) replay the app's console from it.
+   */
+  onLog(listener: (entry: LogEntry) => void): () => void {
+    this.logListeners.add(listener);
+    return () => this.logListeners.delete(listener);
+  }
+
+  /**
+   * Calls `listener` as the mock server's exchanges start and finish, until the returned
+   * function is called. A no-op without a mock server, or with one that does not report them.
+   */
+  onExchange(listener: (event: MockExchangeEvent) => void): () => void {
+    return this.mock?.onExchange?.(listener) ?? (() => {});
   }
 
   async captureScreen(opts?: ScreenshotOptions): Promise<CapturedScreen> {

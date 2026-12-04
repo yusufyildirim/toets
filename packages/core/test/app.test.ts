@@ -192,6 +192,54 @@ describe('SDK composition', () => {
       { level: 'error', message: 'boom', timestamp: 1, source: 'app' },
     ]);
   });
+
+  it('hands log entries to listeners as they arrive', async () => {
+    const { app, host, runtime } = setup({ sdk: true });
+    const seen: unknown[] = [];
+    runtime.onLog(() => {
+      throw new Error('a broken listener changes nothing');
+    });
+    const stop = runtime.onLog((entry) => seen.push(entry));
+    await app.launch();
+    host!.session!.notify('logs.entry', {
+      level: 'error',
+      message: 'Uncaught TypeError: boom',
+      timestamp: 1,
+      kind: 'uncaught',
+      stack: 'TypeError: boom\n    at f (app.js:1:2)',
+    });
+    expect(seen).toContainEqual({
+      level: 'error',
+      message: 'Uncaught TypeError: boom',
+      timestamp: 1,
+      source: 'app',
+      kind: 'uncaught',
+      stack: 'TypeError: boom\n    at f (app.js:1:2)',
+    });
+    stop();
+    const count = seen.length;
+    host!.session!.notify('logs.entry', { level: 'info', message: 'later', timestamp: 2 });
+    expect(seen).toHaveLength(count);
+    expect((await runtime.takeLogs()).map((l) => l.message)).toContain('later');
+  });
+});
+
+describe('network events', () => {
+  it("hands the mock server's exchanges to listeners, and nothing without one", () => {
+    const mock = new FakeMockServer();
+    const { runtime } = setup({ runtime: { mock } });
+    const seen: string[] = [];
+    const stop = runtime.onExchange((e) => seen.push(`${e.type} ${e.exchange.url}`));
+    const request = mock.begin({ url: 'https://api.example.com/a' });
+    request.finish({ status: 201 });
+    stop();
+    mock.record({ url: 'https://api.example.com/b' });
+    expect(seen).toEqual(['start https://api.example.com/a', 'finish https://api.example.com/a']);
+    expect(mock.requests()[0]?.status).toBe(201);
+
+    const { runtime: bare } = setup();
+    expect(() => bare.onExchange(() => {})()).not.toThrow();
+  });
 });
 
 describe('screenshots', () => {

@@ -43,6 +43,12 @@ import {
   type RequestFilter,
 } from './record.js';
 
+/** An exchange starting or finishing; see {@link MockServer.onExchange}. */
+export interface MockExchangeEvent {
+  readonly type: 'start' | 'finish';
+  readonly exchange: RecordedMockRequest;
+}
+
 /** Options for {@link createMockServer}. */
 export interface MockServerOptions {
   /** Port to listen on. Default `0`: the OS picks a free port (recommended). */
@@ -99,6 +105,13 @@ export interface MockServer {
   clearRequests(): void;
   /** Recorded traffic as a HAR 1.2 log, e.g. to attach to a test report. */
   toHar(filter?: RequestFilter): Har;
+  /**
+   * Calls `listener` when an exchange starts (the request was read) and when it finishes (the
+   * response ended, or the exchange failed), with a snapshot of it, until the returned function
+   * is called. Every `start` gets one `finish`, unless the server closes first. A listener that
+   * throws is ignored. `clearRequests()` does not stop events of exchanges in flight.
+   */
+  onExchange(listener: (event: MockExchangeEvent) => void): () => void;
   /** Stops listening, drops open connections and aborts in-flight work. Idempotent. */
   close(): Promise<void>;
 }
@@ -142,6 +155,7 @@ class MockServerImpl implements MockServer {
   private exchanges: Exchange[] = [];
   private seq = 0;
   private readonly inflight = new Set<AbortController>();
+  private readonly listeners = new Set<(event: MockExchangeEvent) => void>();
   private closing: Promise<void> | null = null;
   private readonly httpAgent = new http.Agent({ keepAlive: true });
   private readonly httpsAgent = new https.Agent({ keepAlive: true });
@@ -178,6 +192,23 @@ class MockServerImpl implements MockServer {
 
   toHar(filter?: RequestFilter): Har {
     return toHar(this.exchanges.filter(compileFilter(filter)));
+  }
+
+  onExchange(listener: (event: MockExchangeEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private emit(type: MockExchangeEvent['type'], exchange: Exchange): void {
+    if (!this.listeners.size) return;
+    const event: MockExchangeEvent = Object.freeze({ type, exchange: exchange.snapshot() });
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // A listener (a report) never breaks the app's traffic.
+      }
+    }
   }
 
   close(): Promise<void> {
@@ -300,6 +331,8 @@ class MockServerImpl implements MockServer {
       this.bodyLimit,
     );
     this.exchanges.push(exchange);
+    exchange.onFinish = () => this.emit('finish', exchange);
+    this.emit('start', exchange);
     // While a body streams, pipeBody() owns the outcome (it can tell an app abort from a failure).
     const onAbort = () => {
       if (!exchange.streaming) exchange.finish(abortError(signal));

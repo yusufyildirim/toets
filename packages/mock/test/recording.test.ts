@@ -192,3 +192,43 @@ describe('toHar()', () => {
     expect(har.log.entries[0]?.response._error).toContain('MOCK_NETWORK_ERROR');
   });
 });
+
+describe('onExchange()', () => {
+  it('reports each exchange when it starts and when it finishes, with its response', async () => {
+    const events: { type: string; id: string; status: number | null; body: string | null }[] = [];
+    const stop = server.onExchange(({ type, exchange }) =>
+      events.push({
+        type,
+        id: exchange.id,
+        status: exchange.response?.status ?? null,
+        body: exchange.response?.body ?? null,
+      }),
+    );
+    server.use(
+      http.get('*/slow', async () => {
+        await delay(30);
+        return HttpResponse.json({ ok: true });
+      }),
+    );
+    const res = await viaMock(server.url, '/slow', { origin: API });
+    expect(await res.json()).toEqual({ ok: true });
+    await until(() => events.length === 2);
+    const [start, finish] = events;
+    expect(start).toEqual({ type: 'start', id: finish?.id, status: null, body: null });
+    expect(finish).toMatchObject({ type: 'finish', status: 200, body: '{"ok":true}' });
+    expect(server.requests()[0]?.durationMs).toBeGreaterThanOrEqual(25);
+
+    // Failed exchanges finish too; a listener that throws changes nothing; stop() stops.
+    const bad = server.onExchange(() => {
+      throw new Error('listener bug');
+    });
+    const failed = await viaMock(server.url, '/no-origin');
+    expect(failed.status).toBe(502);
+    await until(() => events.length === 4);
+    expect(events[3]).toMatchObject({ type: 'finish', status: 502 });
+    bad();
+    stop();
+    await viaMock(server.url, '/slow', { origin: API });
+    expect(events).toHaveLength(4);
+  });
+});
