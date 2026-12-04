@@ -55,7 +55,11 @@ export function createApiClient(route: ApiRoute, fetchImpl: typeof fetch = fetch
       headers: { accept: 'application/json', ...route.headers },
       ...(signal ? { signal } : {}),
     });
-    if (!response.ok) throw new ApiError(response.status, url);
+    if (!response.ok) {
+      // Shows in the trace's Console tab, next to the request (toets SDK `logs` domain).
+      console.warn(`API ${response.status} for ${path}`);
+      throw new ApiError(response.status, url);
+    }
     return (await response.json()) as T;
   }
 
