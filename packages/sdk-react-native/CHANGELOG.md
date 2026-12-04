@@ -1,5 +1,14 @@
 # @toets/sdk-react-native
 
+## 0.5.0
+
+### Patch Changes
+
+- 202a580: Package `homepage` points at the package's page on the docs site (https://yusufyildirim.github.io/toets/), and every README links to it.
+- Updated dependencies [202a580]
+  - @toets/protocol@0.5.0
+  - @toets/sdk@0.5.0
+
 ## 0.4.0
 
 ### Patch Changes

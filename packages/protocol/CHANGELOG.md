@@ -1,5 +1,11 @@
 # @toets/protocol
 
+## 0.5.0
+
+### Patch Changes
+
+- 202a580: Package `homepage` points at the package's page on the docs site (https://yusufyildirim.github.io/toets/), and every README links to it.
+
 ## 0.4.0
 
 ### Minor Changes
