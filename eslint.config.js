@@ -11,6 +11,10 @@ export default tseslint.config(
       'examples/**/ios/**',
       '**/.expo/**',
       'examples/**/build/**',
+      // Run output: Playwright's HTML report bundles the trace viewer.
+      '**/playwright-report/**',
+      '**/test-results/**',
+      '**/toets-report/**',
     ],
   },
   js.configs.recommended,

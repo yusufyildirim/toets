@@ -1,10 +1,10 @@
 ---
-description: The web platform drives TV web apps in Chromium through Playwright - the fastest loop, with full Playwright traces.
+description: The web platform drives TV web apps in Chromium through Playwright - the fastest loop, with full Playwright traces of the app's own page.
 ---
 
 # Web
 
-Runs the app in Chromium through Playwright. It is the fastest platform to start and the only one with full Playwright traces, so it is where tests are usually written first. Package: [`@toets/driver-web`](../reference/driver-web.md).
+Runs the app in Chromium through Playwright. It is the fastest platform to start, and its Playwright traces record the app's own page (DOM, network, console), so it is where tests are usually written first. Package: [`@toets/driver-web`](../reference/driver-web.md).
 
 ```ts
 import { defineConfig, platforms } from '@toets/test';
@@ -32,4 +32,4 @@ Options (test ID attribute, key map, viewport, launch transport): [web driver op
 - **Desktop Chromium is not a TV browser.** It is modern Chromium, not the engine of a given TV OS. Old-engine coverage (Tizen, webOS) is a later phase.
 - **Apps that listen to `keyCode`.** Many TV web apps read legacy key codes (for example 461 for back on webOS). Configure the driver's [key map](../reference/driver-web/docs/keys.md) to match what your app expects.
 - **Virtual focus.** Apps whose JS focus engine highlights elements without moving DOM focus report focus through the [SDK](../concepts/sdk.md) with `reportFocus()`; without it, focus assertions see nothing.
-- **Do not lean on the trace viewer for parity.** Other platforms have step screenshots and text snapshots instead; make failures understandable from those.
+- **Do not lean on web-only trace details.** Device traces show the screen and UI tree through the [mirror page](../reference/test/docs/reporting.md#native-traces-the-mirror-page), but no DOM, network or console; make failures understandable from the failure dump, step artifacts and screen.

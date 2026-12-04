@@ -298,9 +298,11 @@ export class RunningTarget {
     log: (message: string) => void,
     timeoutMs: number,
   ): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    const reserve = Math.min(DEVICE_RESERVE_MS, timeoutMs / 2);
-    const sessionBudget = AbortSignal.timeout(timeoutMs - reserve);
+    // AbortSignal.timeout only takes whole milliseconds.
+    const total = Math.max(0, Math.floor(timeoutMs));
+    const deadline = Date.now() + total;
+    const reserve = Math.min(DEVICE_RESERVE_MS, Math.floor(total / 2));
+    const sessionBudget = AbortSignal.timeout(total - reserve);
     const errors = await teardown.session.run({ signal: sessionBudget });
     const deviceBudget = AbortSignal.timeout(Math.max(0, deadline - Date.now()));
     errors.push(...(await teardown.device.run({ signal: deviceBudget })));

@@ -1,5 +1,5 @@
 name: Setup Chromium
-description: Install Playwright Chromium and its system dependencies, cached per Playwright version.
+description: Install Playwright Chromium and its system dependencies (Linux), cached per Playwright version and OS.
 runs:
   using: composite
   steps:
@@ -11,13 +11,16 @@ runs:
       id: browsers
       uses: actions/cache@v6
       with:
-        path: ~/.cache/ms-playwright
+        # Where Playwright keeps browsers: ~/Library/Caches on macOS, ~/.cache on Linux.
+        path: ${{ runner.os == 'macOS' && '~/Library/Caches/ms-playwright' || '~/.cache/ms-playwright' }}
         key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-chromium
     - name: Install Chromium
       if: steps.browsers.outputs.cache-hit != 'true'
       shell: bash
-      run: pnpm --dir examples/tv-app exec playwright install --with-deps chromium
+      run: |
+        pnpm --dir examples/tv-app exec playwright install chromium
+        if [ "$RUNNER_OS" = Linux ]; then "$GITHUB_ACTION_PATH/install-deps.sh"; fi
     - name: Install Chromium system dependencies
-      if: steps.browsers.outputs.cache-hit == 'true'
+      if: steps.browsers.outputs.cache-hit == 'true' && runner.os == 'Linux'
       shell: bash
-      run: pnpm --dir examples/tv-app exec playwright install-deps chromium
+      run: '"$GITHUB_ACTION_PATH/install-deps.sh"'

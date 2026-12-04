@@ -72,7 +72,11 @@ export class FakeProcess implements SpawnedProcess {
 type Responder = (
   args: readonly string[],
   file: string,
-) => Partial<CommandResult> | string | undefined;
+) =>
+  | Partial<CommandResult>
+  | string
+  | undefined
+  | Promise<Partial<CommandResult> | string | undefined>;
 
 /**
  * Scriptable {@link CommandRunner}: every call is recorded; `on(match, reply)` answers runs
@@ -97,7 +101,7 @@ export class FakeRunner implements CommandRunner {
     for (const r of this.responders) {
       const hit = typeof r.match === 'string' ? line.includes(r.match) : r.match.test(line);
       if (!hit) continue;
-      const out = r.reply(args, file);
+      const out = await r.reply(args, file);
       if (out === undefined) continue;
       const res = typeof out === 'string' ? { stdout: out } : out;
       return { stdout: res.stdout ?? '', stderr: res.stderr ?? '', exitCode: res.exitCode ?? 0 };

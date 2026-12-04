@@ -28,6 +28,7 @@ import {
   type RequestFilter,
 } from '@toets/core';
 import { withExplainedErrors } from './errors.js';
+import { syncMirrorOnFailure } from './mirror.js';
 
 /** Every toets matcher accepts a per-call timeout (ms); the default is `expect.timeout`. */
 export interface TimeoutOption {
@@ -276,14 +277,35 @@ export const toetsMatchers = {
  */
 export const expect = baseExpect.extend(explainingErrors(toetsMatchers));
 
-/** The same matchers, with `ToetsError`s they throw explained for Playwright's output. */
+/** The running test, or `null` outside one (a matcher used in a plain script). */
+function currentTest(): TestInfo | null {
+  try {
+    return base.info();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The same matchers, with `ToetsError`s they throw explained for Playwright's output. A failed
+ * one shows its screen on the mirror page of a native trace, so the trace shows what the
+ * assertion saw rather than the screen after the last action.
+ */
 function explainingErrors<T extends Record<string, (...args: never[]) => Promise<MatchResult>>>(
   matchers: T,
 ): T {
   const out: Record<string, unknown> = {};
   for (const [name, matcher] of Object.entries(matchers)) {
-    out[name] = function (this: ExpectMatcherState, ...args: never[]) {
-      return withExplainedErrors(() => matcher.apply(this, args));
+    out[name] = async function (this: ExpectMatcherState, ...args: never[]) {
+      let result: MatchResult;
+      try {
+        result = await withExplainedErrors(() => matcher.apply(this, args));
+      } catch (e) {
+        await syncMirrorOnFailure(currentTest());
+        throw e;
+      }
+      if (result.pass === this.isNot) await syncMirrorOnFailure(currentTest());
+      return result;
     };
   }
   return out as T;

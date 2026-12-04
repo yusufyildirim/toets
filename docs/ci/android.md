@@ -39,6 +39,8 @@ jobs:
           path: build
 
       - run: npm ci
+      # Traces (`trace: 'on-first-retry'`, ...) show the device through Playwright's Chromium.
+      - run: npx playwright install --with-deps chromium
       - run: npx playwright test --project=android-tv
 
       - uses: actions/upload-artifact@v4
@@ -56,6 +58,7 @@ jobs:
 - **Pick the image** with `sdkmanager --list | grep -E 'android-tv|google-tv'` and keep it in one variable. Match `osVersion` (the API level) in your config.
 - **Managed mode does the rest.** toets creates the AVD, boots it headless and snapshots it; on CI (`CI` set) every worker gets a fresh emulator and stops it when done (`reuse: 'never'`). On headless Linux runners without a GPU, pass `managed: { emulatorArgs: ['-gpu', 'swiftshader_indirect'] }`. Use `external` mode only if your CI already provides running emulators.
 - **Workers:** with software rendering (`swiftshader_indirect`) on a 4 vCPU runner, run 1 worker per job and shard across jobs (`--shard=1/3`) rather than adding workers.
+- **Traces need Playwright's Chromium.** A native trace shows the device on a page in Playwright's headless Chromium ([native traces](../reference/test/docs/reporting.md#native-traces-the-mirror-page)). Without it the tests still run, and their traces have steps and attachments only, with a `warning` annotation. Drop the install step if you never record traces.
 - **Cache** `$ANDROID_HOME/emulator` and the system image (and `~/.android/avd` only on homogeneous runners); see [Caching](./caching.md).
 
 ## Traps

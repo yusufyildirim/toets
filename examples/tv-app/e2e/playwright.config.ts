@@ -59,8 +59,9 @@ export default defineConfig({
   // Emulators are slower than browsers; assertions still pass as soon as the app is ready.
   expect: { timeout: 10_000 },
   timeout: 90_000,
-  // Playwright's own option, on every platform: a CI retry records the screen.
-  use: { video: 'on-first-retry' },
+  // Playwright's own options, on every platform: a CI retry records the screen and a trace (on
+  // devices, through the mirror page when Playwright's Chromium is installed).
+  use: { video: 'on-first-retry', trace: 'on-first-retry' },
   reporter: [['list'], ['html', { open: 'never', outputFolder: '../playwright-report' }]],
   parityReport: { outputFile: '../toets-report/parity.md' },
   // The API (8091) and the web build (8090). Mocked runs proxy unhandled API calls here. Ready

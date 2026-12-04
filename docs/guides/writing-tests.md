@@ -46,7 +46,7 @@ test('home shows the featured rail first', async ({ home }) => {
 
 ## The fast loop
 
-Develop against web (`--project=web`): it starts in seconds and records Playwright traces. Then run every project before you finish; a test is done when it passes, or is skipped with a reason, everywhere (check `toets-report/parity.md`).
+Develop against web (`--project=web`): it starts in seconds and its traces record the app's own page. Then run every project before you finish; a test is done when it passes, or is skipped with a reason, everywhere (check `toets-report/parity.md`).
 
 ```sh
 npx playwright test e2e/home.spec.ts --project=web

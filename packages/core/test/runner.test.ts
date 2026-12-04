@@ -282,6 +282,14 @@ describe('RunningTarget', () => {
     expect(host?.closedHost).toBe(true);
   });
 
+  it('stops within an odd or fractional time limit', async () => {
+    for (const timeoutMs of [9_999, 4_999.5]) {
+      const target = await RunningTarget.start({ driver: './fake-driver.ts' }, ctx());
+      await target.stop(() => {}, { timeoutMs });
+      expect(created.driver?.stopped).toBe(true);
+    }
+  });
+
   it('runs the real SDK host by default', async () => {
     const target = await RunningTarget.start(
       { driver: './fake-driver.ts', options: { sdk: true } },
