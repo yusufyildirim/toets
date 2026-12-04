@@ -17,8 +17,10 @@ runs:
     - name: Install Chromium
       if: steps.browsers.outputs.cache-hit != 'true'
       shell: bash
-      run: pnpm --dir examples/tv-app exec playwright install --with-deps chromium
+      run: |
+        pnpm --dir examples/tv-app exec playwright install chromium
+        if [ "$RUNNER_OS" = Linux ]; then "$GITHUB_ACTION_PATH/install-deps.sh"; fi
     - name: Install Chromium system dependencies
-      if: steps.browsers.outputs.cache-hit == 'true'
+      if: steps.browsers.outputs.cache-hit == 'true' && runner.os == 'Linux'
       shell: bash
-      run: pnpm --dir examples/tv-app exec playwright install-deps chromium
+      run: '"$GITHUB_ACTION_PATH/install-deps.sh"'
