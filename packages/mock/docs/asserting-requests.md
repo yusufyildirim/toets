@@ -39,7 +39,7 @@ Prefer the retrying matcher over reading `requests()` right after an action: the
 | `response`             | Status, headers and decoded body the app received                           |
 | `id`                   | Same value as the `x-toets-request-id` response header                      |
 
-Bodies above `maxRecordedBodyBytes` (1 MiB) are recorded truncated (`bodyTruncated`) and always forwarded in full.
+Bodies above `maxRecordedBodyBytes` (1 MiB) are recorded truncated (`bodyTruncated`) and always forwarded in full. A response body is recorded without its `content-encoding` (gzip, deflate, br, zstd) when the mock server can decode it; when it can not (truncated, an unknown coding, invalid data, or larger than `maxRecordedBodyBytes` once decoded), `response.bodyCompressed` is `true` and `response.body` holds the bytes as sent.
 
 ## HAR
 

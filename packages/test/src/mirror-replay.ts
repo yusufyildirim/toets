@@ -4,14 +4,18 @@
  * tracing records them in the trace's Console and Network tabs at the right time.
  *
  * - Events reach the page through a long-polled binding (`page.exposeFunction`): binding calls
- *   are no actions, take no snapshots and make no requests, unlike `page.evaluate`.
+ *   are no actions, take no snapshots and make no requests, unlike `page.evaluate`. The page
+ *   replays each batch synchronously, in order, and reports each request it is done with through
+ *   a second binding, so closing waits for the trace to have every row complete.
  * - Console entries are replayed with `console[level]` from a script named `app`, uncaught
- *   errors are thrown with the app's own stack, so they show as page errors.
+ *   errors are reported (`reportError`) with the app's own stack, so they show as page errors.
  * - Each exchange is replayed as a `fetch` from the page, held in a `page.route` handler until
  *   the exchange finishes, then fulfilled with the recorded response (or aborted): the trace gets
  *   its real start, duration, status, headers and body. Route calls made inside the handler are
  *   in the trace viewer's hidden `route` group and are no test steps. A route does not see
  *   redirected requests, so redirects are replayed without their `Location` and never followed.
+ * - The replay only needs the page's document to stay loaded: whatever paints the screen must
+ *   not navigate or replace it, or the polling loop stops.
  *
  * Nothing here runs unless a trace records the test: the mirror page only exists then.
  */
@@ -19,18 +23,28 @@ import type { Page, Route } from '@playwright/test';
 import type { LogEntry, MockExchange, MockExchangeEvent } from '@toets/core';
 import { MockErrorCode, ORIGINAL_ORIGIN_HEADER } from '@toets/mock';
 
-/** Name of the binding the mirror page polls for events (see `mirror-html.ts`). */
-export const EVENTS_BINDING = '__toetsMirrorEvents';
+/** Names of the bindings the mirror page replays through (see `mirror-html.ts`). */
+export interface ReplayBindings {
+  /** Polled for events. */
+  readonly events: string;
+  /** Called with a request's `id` once the page is done with it. */
+  readonly done: string;
+}
 
-/** Console entries replayed per test; the rest are in the `toets-logs` attachment. */
+export const REPLAY_BINDINGS: ReplayBindings = {
+  events: '__toetsMirrorEvents',
+  done: '__toetsMirrorDone',
+};
+
+/** Console entries replayed per test. */
 export const MAX_CONSOLE_ENTRIES = 5_000;
 /** Characters of one console entry (message or stack) that are replayed. */
 export const MAX_CONSOLE_TEXT = 10_000;
 /** Exchanges replayed per test; the rest are in `toets-network.har`. */
 export const MAX_REQUESTS = 1_000;
-/** Bytes of response bodies replayed per test (the trace stores each one as a resource). */
+/** Bytes of request and response bodies replayed per test (the trace stores each as a resource). */
 export const MAX_BODY_BYTES = 50 * 1024 * 1024;
-/** Longest closing waits for the page to take the events still queued. */
+/** Longest closing waits for the page to replay what is queued and finish its requests. */
 export const DRAIN_MS = 500;
 
 /** An event for the mirror page. */
@@ -53,9 +67,13 @@ export type MirrorEvent =
       readonly method: string;
       readonly url: string;
       readonly headers: ReadonlyArray<readonly [string, string]>;
-      /** The request body, base64 encoded; `null` without one. */
+      /** The request body as recorded (see `bodyEncoding`); `null` without one. */
       readonly body: string | null;
+      readonly bodyEncoding: 'utf8' | 'base64';
     };
+
+/** The event of a request for the page to send. */
+export type RequestEvent = Extract<MirrorEvent, { kind: 'request' }>;
 
 /** What the route of an exchange is answered with. */
 export type RouteOutcome =
@@ -67,6 +85,12 @@ export type RouteOutcome =
       };
     }
   | { readonly abort: 'aborted' | 'failed' };
+
+/** A replayed body: the bytes the trace takes, and whether one was left out for the budget. */
+interface BodyCost {
+  readonly bodyBytes: number;
+  readonly bodyLeftOut: boolean;
+}
 
 const truncate = (text: string): string =>
   text.length > MAX_CONSOLE_TEXT ? `${text.slice(0, MAX_CONSOLE_TEXT)}...` : text;
@@ -82,15 +106,16 @@ export function consoleEvent(entry: LogEntry): MirrorEvent | null {
   return { kind: 'log', level: entry.level, text: truncate(entry.message) };
 }
 
-const FRAME = /^\s+at\s/;
+const FRAME = /^\s*at\s/;
 
 /**
  * The page error of an uncaught app error. The SDK's message (`Uncaught TypeError: boom`) is
  * split at its first `: ` into the error's name and message, so the page error reads like the
  * app's (`boom`), and its stack starts with `name: message`, as V8 needs to keep a stack it is
- * given. Playwright takes stack lines starting with `    at` as frames: V8 and Hermes frames
- * already do, JavaScriptCore frames (`render@index.bundle:12:3`) get the prefix. The engine's own
- * header line (`TypeError: boom`) is dropped: the message says it already.
+ * given. Playwright takes stack lines starting with exactly four spaces and `at` as frames, and
+ * drops the whole stack when one is not: V8 and Hermes frames are indented to that, JavaScriptCore
+ * frames (`render@index.bundle:12:3`) get the prefix. The engine's own header line
+ * (`TypeError: boom`) is dropped: the message says it already.
  * @internal
  */
 export function errorEvent(text: string, stack: string | undefined): MirrorEvent {
@@ -100,7 +125,7 @@ export function errorEvent(text: string, stack: string | undefined): MirrorEvent
   const lines = (stack ?? '').split('\n').filter((line) => line.trim());
   const first = lines[0] ?? '';
   if (lines.length && !FRAME.test(first) && !/@|:\d+:\d+\)?\s*$/.test(first)) lines.shift();
-  const frames = lines.map((line) => (FRAME.test(line) ? line : `    at ${line.trim()}`));
+  const frames = lines.map((line) => `    at ${line.trim().replace(/^at\s+/, '')}`);
   return {
     kind: 'error',
     name,
@@ -136,26 +161,58 @@ const CONNECTION_ERRORS = new Set<string>([
 ]);
 
 /**
- * The request event of an exchange that started, or `null` when `fetch` can not replay it.
+ * The URL a replayed request is sent to, as the browser spells it (`new URL`), without its
+ * fragment (never sent), or `null` for what `fetch` can not send.
  * @internal
  */
-export function requestEvent(exchange: MockExchange): MirrorEvent | null {
+export function replayUrl(url: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  parsed.hash = '';
+  return parsed.href;
+}
+
+/** Bytes of a recorded body, without decoding it. */
+const byteLength = (body: string, encoding: 'utf8' | 'base64'): number =>
+  Buffer.byteLength(body, encoding === 'base64' ? 'base64' : 'utf8');
+
+/**
+ * The request event of an exchange that started, or `null` when `fetch` can not replay it.
+ * `bodyBudget` is the number of body bytes the trace may still take: a body that does not fit
+ * is left out (the request is still replayed), and `bodyLeftOut` says so.
+ * @internal
+ */
+export function requestEvent(
+  exchange: MockExchange,
+  bodyBudget: number,
+): (BodyCost & { readonly event: RequestEvent }) | null {
   const method = exchange.method.toUpperCase();
-  if (FORBIDDEN_METHODS.has(method) || !/^https?:/i.test(exchange.url)) return null;
+  const url = replayUrl(exchange.url);
+  if (FORBIDDEN_METHODS.has(method) || url === null) return null;
   const headers = Object.entries(exchange.headers).filter(
     ([name]) => !PLUMBING_REQUEST_HEADERS.has(name.toLowerCase()),
   );
-  const hasBody = method !== 'GET' && method !== 'HEAD' && exchange.body !== null;
-  const body = hasBody
-    ? Buffer.from(exchange.body ?? '', exchange.bodyEncoding === 'base64' ? 'base64' : 'utf8')
-    : null;
+  let body: string | null = null;
+  let bodyBytes = 0;
+  let bodyLeftOut = false;
+  if (method !== 'GET' && method !== 'HEAD' && exchange.body) {
+    const bytes = byteLength(exchange.body, exchange.bodyEncoding);
+    if (bytes > bodyBudget) bodyLeftOut = true;
+    else if (bytes > 0) {
+      body = exchange.body;
+      bodyBytes = bytes;
+    }
+  }
+  const bodyEncoding = exchange.bodyEncoding === 'base64' ? 'base64' : 'utf8';
   return {
-    kind: 'request',
-    id: exchange.id,
-    method,
-    url: exchange.url,
-    headers,
-    body: body?.byteLength ? body.toString('base64') : null,
+    event: { kind: 'request', id: exchange.id, method, url, headers, body, bodyEncoding },
+    bodyBytes,
+    bodyLeftOut,
   };
 }
 
@@ -163,19 +220,28 @@ export function requestEvent(exchange: MockExchange): MirrorEvent | null {
 const isMedia = (contentType: string | undefined): boolean =>
   !!contentType && /^\s*(audio|video)\//i.test(contentType);
 
+/** Statuses Chromium fulfills a request with as they are. */
+const fulfillable = (status: number): boolean =>
+  Number.isInteger(status) && status >= 200 && status <= 599;
+
 /**
  * How the route of a finished exchange is answered. `bodyBudget` is the number of body bytes
- * the trace may still take: a body that does not fit (or is audio or video, or was cut while
- * still compressed) is left out, and `bodyLeftOut` says so.
+ * the trace may still take: a body that does not fit (or is audio or video, or still compressed
+ * because it could not be decoded) is left out, and `bodyLeftOut` says so when it was the budget.
+ * A status a route can not answer with (below 200, past 599) fails the request.
  * @internal
  */
 export function routeOutcome(
   exchange: MockExchange,
   bodyBudget: number,
-): { readonly outcome: RouteOutcome; readonly bodyBytes: number; readonly bodyLeftOut: boolean } {
+): BodyCost & { readonly outcome: RouteOutcome } {
   const response = exchange.response;
   const error = exchange.error?.code;
-  if (!response || (error !== undefined && CONNECTION_ERRORS.has(error))) {
+  if (
+    !response ||
+    !fulfillable(response.status) ||
+    (error !== undefined && CONNECTION_ERRORS.has(error))
+  ) {
     const abort = error === MockErrorCode.CLIENT_ABORTED ? 'aborted' : 'failed';
     return { outcome: { abort }, bodyBytes: 0, bodyLeftOut: false };
   }
@@ -183,22 +249,23 @@ export function routeOutcome(
   // not see redirected requests), and the app's own next request is a row of its own.
   const redirect = response.status >= 300 && response.status < 400;
   const headers: Record<string, string> = {};
+  const lower: Record<string, string> = {};
   for (const [name, value] of Object.entries(response.headers)) {
-    const lower = name.toLowerCase();
-    if (FRAMING_RESPONSE_HEADERS.has(lower) || (redirect && lower === 'location')) continue;
+    const key = name.toLowerCase();
+    lower[key] = value;
+    if (FRAMING_RESPONSE_HEADERS.has(key) || (redirect && key === 'location')) continue;
     headers[name] = value;
   }
-  // A body cut at the recording limit is still compressed: its bytes mean nothing decoded.
-  const stillEncoded = response.bodyTruncated && 'content-encoding' in response.headers;
+  // Bytes still compressed (cut at the recording limit, or not decodable) mean nothing once the
+  // replay drops `content-encoding`.
+  const coding = lower['content-encoding']?.trim().toLowerCase();
+  const compressed =
+    response.bodyCompressed || (response.bodyTruncated && !!coding && coding !== 'identity');
   let body: Buffer | undefined;
   let bodyLeftOut = false;
-  if (response.body !== null && !stillEncoded && !isMedia(response.headers['content-type'])) {
-    const bytes = Buffer.from(
-      response.body,
-      response.bodyEncoding === 'base64' ? 'base64' : 'utf8',
-    );
-    if (bytes.byteLength <= bodyBudget) body = bytes;
-    else bodyLeftOut = true;
+  if (response.body !== null && !compressed && !isMedia(lower['content-type'])) {
+    if (byteLength(response.body, response.bodyEncoding) > bodyBudget) bodyLeftOut = true;
+    else body = Buffer.from(response.body, response.bodyEncoding === 'base64' ? 'base64' : 'utf8');
   }
   return {
     outcome: { fulfill: { status: response.status, headers, ...(body ? { body } : {}) } },
@@ -218,14 +285,8 @@ export class EventChannel {
   private readonly idle = new Set<() => void>();
   private closed = false;
 
-  /** `onDropped` gets the ids of requests the page could not send. */
-  constructor(private readonly onDropped: (ids: readonly string[]) => void) {}
-
   /** The binding: the next batch, or `null` once closed (the page then stops polling). */
-  readonly next = (dropped: unknown): Promise<MirrorEvent[] | null> => {
-    if (Array.isArray(dropped) && dropped.length) {
-      this.onDropped(dropped.filter((id): id is string => typeof id === 'string'));
-    }
+  readonly next = (): Promise<MirrorEvent[] | null> => {
     this.waiting?.([]);
     this.waiting = null;
     if (this.queue.length) return Promise.resolve(this.queue.splice(0));
@@ -247,6 +308,7 @@ export class EventChannel {
   /** Resolves once the page took every queued event, or after `timeoutMs`. */
   async drain(timeoutMs: number): Promise<void> {
     if (this.closed || (this.waiting && !this.queue.length)) return;
+    if (timeoutMs <= 0) return;
     let resolve!: () => void;
     const drained = new Promise<void>((r) => (resolve = r));
     this.idle.add(resolve);
@@ -256,33 +318,47 @@ export class EventChannel {
     this.idle.delete(resolve);
   }
 
-  /** Stops the stream: queued events are dropped, the page stops polling. */
-  close(): void {
-    if (this.closed) return;
+  /** Stops the stream, the page stops polling. Returns the events the page never took. */
+  close(): MirrorEvent[] {
+    if (this.closed) return [];
     this.closed = true;
+    const dropped = this.queue;
     this.queue = [];
     this.waiting?.(null);
     this.waiting = null;
     for (const resolve of this.idle) resolve();
     this.idle.clear();
+    return dropped;
   }
 }
 
 interface PendingExchange {
-  readonly key: string;
+  /** Method and {@link replayUrl}. */
+  readonly method: string;
+  readonly url: string;
   readonly outcome: Promise<RouteOutcome>;
   readonly settle: (outcome: RouteOutcome) => void;
-  /** The page's fetch reached the route handler. */
+  /** A request of the page reached the route handler with it. */
   routed: boolean;
 }
+
+/** The URL of a page request, as {@link replayUrl} spells recorded ones. */
+const routedUrl = (url: string): string => {
+  const hash = url.indexOf('#');
+  return hash < 0 ? url : url.slice(0, hash);
+};
 
 /**
  * Replays a test's console and mock server traffic on its mirror page. Never fails a test:
  * what it can not replay is left out, and a cap reached adds one `warning`.
  */
 export class MirrorReplay {
-  readonly channel = new EventChannel((ids) => this.dropped(ids));
+  readonly channel = new EventChannel();
+  /** Exchanges whose route was not answered yet, oldest first. */
   private readonly pending = new Map<string, PendingExchange>();
+  /** Requests sent to the page that it has not reported done. */
+  private readonly inFlight = new Set<string>();
+  private readonly settledWaiters = new Set<() => void>();
   private consoleEntries = 0;
   private requests = 0;
   private bodyBudget = MAX_BODY_BYTES;
@@ -290,14 +366,17 @@ export class MirrorReplay {
   private closed = false;
 
   constructor(
-    /** Whether exchanges are replayed: the trace records network only with snapshots on. */
+    /** Whether exchanges are replayed: the trace records network only with DOM snapshots on. */
     readonly network: boolean,
     private readonly warn: (message: string) => void,
   ) {}
 
-  /** Installs the binding, and the route that answers replayed requests, before the page loads. */
+  /** Installs the bindings, and the route that answers replayed requests, before the page loads. */
   async install(page: Page, frameOrigin: string): Promise<void> {
-    await page.exposeFunction(EVENTS_BINDING, this.channel.next);
+    await page.exposeFunction(REPLAY_BINDINGS.events, this.channel.next);
+    await page.exposeFunction(REPLAY_BINDINGS.done, (id: unknown, sent: unknown) =>
+      this.done(id, sent),
+    );
     if (!this.network) return;
     // A RegExp, not a predicate: the mirror page's own requests are not intercepted at all.
     const own = `${frameOrigin}/`.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
@@ -312,7 +391,7 @@ export class MirrorReplay {
     if (++this.consoleEntries > MAX_CONSOLE_ENTRIES) {
       this.warnOnce(
         'console',
-        `trace: the console shows the first ${MAX_CONSOLE_ENTRIES} app log entries; the toets-logs attachment has them all`,
+        `trace: the console shows the first ${MAX_CONSOLE_ENTRIES} app log entries; toets-logs keeps the latest ones`,
       );
       return;
     }
@@ -327,60 +406,69 @@ export class MirrorReplay {
       const pending = this.pending.get(exchange.id);
       if (!pending) return;
       const { outcome, bodyBytes, bodyLeftOut } = routeOutcome(exchange, this.bodyBudget);
-      this.bodyBudget -= bodyBytes;
-      if (bodyLeftOut) {
-        this.warnOnce(
-          'bodies',
-          `trace: response bodies past ${MAX_BODY_BYTES / 1024 / 1024} MB were left out; toets-network.har has them`,
-        );
-      }
+      this.charge(bodyBytes, bodyLeftOut);
       pending.settle(outcome);
       return;
     }
-    const request = requestEvent(exchange);
-    if (!request || request.kind !== 'request') return;
-    if (++this.requests > MAX_REQUESTS) {
+    if (this.pending.has(exchange.id)) return;
+    if (this.requests >= MAX_REQUESTS) {
       this.warnOnce(
         'requests',
         `trace: the network tab shows the first ${MAX_REQUESTS} requests; toets-network.har has them all`,
       );
       return;
     }
+    const request = requestEvent(exchange, this.bodyBudget);
+    if (!request) return;
+    this.requests++;
+    this.charge(request.bodyBytes, request.bodyLeftOut);
     let settle!: (outcome: RouteOutcome) => void;
     const outcome = new Promise<RouteOutcome>((resolve) => (settle = resolve));
     this.pending.set(exchange.id, {
-      key: `${request.method} ${request.url}`,
+      method: request.event.method,
+      url: request.event.url,
       outcome,
       settle,
       routed: false,
     });
-    this.channel.push(request);
+    this.inFlight.add(exchange.id);
+    this.channel.push(request.event);
   }
 
   /**
-   * Stops replaying: waits up to `drainMs` for the page to take what is queued, then aborts the
-   * requests still in flight, so closing the page never waits for them.
+   * Stops replaying within `drainMs`: the page replays what is queued, requests still in flight
+   * are aborted, and the page finishes every request it sent (its row is complete in the trace),
+   * so closing the page right after loses none of them. What is left by then is dropped.
    */
   async close(drainMs: number = DRAIN_MS): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    const deadline = Date.now() + drainMs;
     await this.channel.drain(drainMs);
-    this.channel.close();
+    for (const event of this.channel.close()) {
+      if (event.kind === 'request') this.forget(event.id);
+    }
     for (const pending of this.pending.values()) pending.settle({ abort: 'aborted' });
+    await this.settled(deadline - Date.now());
+    this.pending.clear();
+    this.inFlight.clear();
+    this.notifySettled();
   }
 
   /**
    * Answers one request of the page: the replay of the oldest exchange not routed yet with the
-   * same method and URL, else (a URL the browser spelled differently) the oldest not routed.
-   * Anything else is aborted: the mirror page never reaches the real network.
+   * same method and URL, else (a URL the browser spelled differently) the oldest not routed with
+   * the same method. Anything else is aborted: the mirror page never reaches the real network.
    */
   private async answer(route: Route): Promise<void> {
     const request = route.request();
-    const key = `${request.method()} ${request.url()}`;
+    const method = request.method();
+    const url = routedUrl(request.url());
     let match: [string, PendingExchange] | undefined;
     for (const entry of this.pending) {
-      if (entry[1].routed) continue;
-      if (entry[1].key === key) {
+      const pending = entry[1];
+      if (pending.routed || pending.method !== method) continue;
+      if (pending.url === url) {
         match = entry;
         break;
       }
@@ -394,17 +482,55 @@ export class MirrorReplay {
     pending.routed = true;
     const outcome = await pending.outcome;
     this.pending.delete(id);
-    try {
-      if ('fulfill' in outcome) await route.fulfill(outcome.fulfill);
-      else await route.abort(outcome.abort);
-    } catch {
-      // A status the browser refuses, or the page closed: the row ends failed, or not at all.
-      await route.abort('failed').catch(() => {});
-    }
+    // Only a closed page fails here (statuses are checked before): a route is handled once
+    // `fulfill` or `abort` is called, so there is nothing left to answer it with.
+    if ('fulfill' in outcome) await route.fulfill(outcome.fulfill).catch(() => {});
+    else await route.abort(outcome.abort).catch(() => {});
   }
 
-  private dropped(ids: readonly string[]): void {
-    for (const id of ids) this.pending.delete(id);
+  /**
+   * The page is done with request `id`: its response ended or failed (`sent`), or it could not
+   * be sent at all. A sent request may have been answered with another exchange of the same
+   * method and URL (routes match by those), so only an unsent one releases its exchange.
+   */
+  private done(id: unknown, sent: unknown): void {
+    if (typeof id !== 'string') return;
+    if (sent === false) this.forget(id);
+    else this.inFlight.delete(id);
+    if (!this.inFlight.size) this.notifySettled();
+  }
+
+  /** Request `id` never reaches the page's network: its exchange is not routed. */
+  private forget(id: string): void {
+    this.inFlight.delete(id);
+    const pending = this.pending.get(id);
+    if (pending && !pending.routed) this.pending.delete(id);
+  }
+
+  /** Resolves once the page finished every request it was sent, or after `timeoutMs`. */
+  private async settled(timeoutMs: number): Promise<void> {
+    if (!this.inFlight.size || timeoutMs <= 0) return;
+    let resolve!: () => void;
+    const settled = new Promise<void>((r) => (resolve = r));
+    this.settledWaiters.add(resolve);
+    const timer = setTimeout(resolve, timeoutMs);
+    await settled;
+    clearTimeout(timer);
+    this.settledWaiters.delete(resolve);
+  }
+
+  private notifySettled(): void {
+    for (const resolve of this.settledWaiters) resolve();
+    this.settledWaiters.clear();
+  }
+
+  private charge(bodyBytes: number, bodyLeftOut: boolean): void {
+    this.bodyBudget -= bodyBytes;
+    if (!bodyLeftOut) return;
+    this.warnOnce(
+      'bodies',
+      `trace: request and response bodies past ${MAX_BODY_BYTES / 1024 / 1024} MB were left out; toets-network.har has them`,
+    );
   }
 
   private warnOnce(key: string, message: string): void {

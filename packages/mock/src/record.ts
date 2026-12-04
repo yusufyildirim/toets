@@ -30,6 +30,11 @@ export interface RecordedMockResponse {
   readonly bodySize: number;
   /** True when the body exceeded `maxRecordedBodyBytes`; `body` is then a raw prefix. */
   readonly bodyTruncated: boolean;
+  /**
+   * True when `body` still has its `content-encoding`: it was truncated, used an unknown coding,
+   * was invalid, or decoded to more than `maxRecordedBodyBytes`. `body` is then the bytes as sent.
+   */
+  readonly bodyCompressed: boolean;
 }
 
 /**
@@ -174,7 +179,7 @@ export class Exchange {
     const capture = this.responseBody ?? new BodyCapture(0);
     const decoded = this.done
       ? this.responseBodyDecoded()
-      : { text: null, encoding: 'utf8' as const };
+      : { text: null, encoding: 'utf8' as const, compressed: false };
     return Object.freeze({
       status: this.status,
       statusText: this.statusText,
@@ -183,6 +188,7 @@ export class Exchange {
       bodyEncoding: decoded.encoding,
       bodySize: capture.size,
       bodyTruncated: capture.truncated,
+      bodyCompressed: decoded.compressed,
     });
   }
 }

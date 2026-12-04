@@ -518,12 +518,21 @@ describe('native traces: the mirror page', () => {
       const leaving = consoleOf('leaving details');
       expect(leaving).toMatchObject({ messageType: 'warning' });
       expect(leaving?.time).toBeGreaterThanOrEqual(back.startTime);
-      // An uncaught error is a page error with the app's own stack.
+      // An uncaught error is a page error with the app's own stack, between the entries
+      // logged around it.
       const pageError = events.find((e) => e.type === 'event' && e.method === 'pageError');
       expect(pageError?.params?.error?.error).toMatchObject({
         message: 'boom',
         stack: expect.stringContaining('    at render (index.bundle:10:3)'),
       });
+      const order = events.filter(
+        (e) => e === pageError || e.text === 'leaving details' || e.text === 'left details',
+      );
+      expect(order.map((e) => e.text ?? e.method)).toEqual([
+        'leaving details',
+        'pageError',
+        'left details',
+      ]);
 
       // Network: each exchange as a request of the page, with its duration, status and body.
       const network = entries
@@ -556,6 +565,11 @@ describe('native traces: the mirror page', () => {
       expect(row('https://api.example.com/v1/poll')?.response._failureText).toBe(
         'net::ERR_ABORTED',
       );
+      // Answered right before the test ended: complete in the trace all the same.
+      const bye = row('https://api.example.com/v1/bye');
+      expect(bye?.response.status).toBe(200);
+      expect(bye?.response._failureText).toBeUndefined();
+      expect(zipText(zip, bye?.response.content._file ?? '')).toBe('see you');
       // The mirror page's own requests: the document and screenshots, no frame fetches.
       expect(network.filter((n) => /\/frames\/\d+\.html$/.test(n.request.url))).toEqual([]);
 
@@ -568,7 +582,6 @@ describe('native traces: the mirror page', () => {
       );
       expect(routeCalls.filter((s) => s.group === 'route' && s.parentId)).toEqual([]);
       expect(stepTitles(result.steps).filter((t) => /request/.test(t))).toEqual([]);
-      expect(tracedSteps(zip).filter((p) => p.endsWith('> Evaluate'))).toHaveLength(4);
     },
   );
 

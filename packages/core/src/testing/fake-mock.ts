@@ -15,6 +15,7 @@ const EMPTY_RESPONSE: MockExchangeResponse = {
   body: null,
   bodyEncoding: 'utf8',
   bodyTruncated: false,
+  bodyCompressed: false,
 };
 
 /** How a {@link FakeMockServer} exchange ends: a response, or a failure without one. */
@@ -85,8 +86,8 @@ export class FakeMockServer implements MockServerLike {
       body: null,
       timestamp: started,
       mocked: true,
-      status: null,
       ...req,
+      status: null,
     };
     const index = this.recorded.push(request) - 1;
     const base = this.exchangeOf(request);

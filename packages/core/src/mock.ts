@@ -39,6 +39,8 @@ export interface MockExchangeResponse {
   readonly bodyEncoding: 'utf8' | 'base64';
   /** The body was longer than the recording limit: `body` is a prefix. */
   readonly bodyTruncated: boolean;
+  /** `content-encoding` could not be removed (truncated, or not decodable): `body` is as sent. */
+  readonly bodyCompressed: boolean;
 }
 
 /**

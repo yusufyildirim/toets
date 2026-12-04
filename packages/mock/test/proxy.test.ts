@@ -123,6 +123,7 @@ describe('upstream proxy', () => {
     const response = server.requests()[0]?.response;
     expect(response?.body).toBe('{"zipped":true}');
     expect(response?.headers['content-encoding']).toBe('gzip');
+    expect(response?.bodyCompressed).toBe(false);
   });
 
   it('streams upstream responses without buffering them', async () => {

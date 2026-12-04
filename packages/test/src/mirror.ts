@@ -24,7 +24,7 @@ import type {
 } from '@playwright/test';
 import { withTimeout, type AppRuntime, type UITree } from '@toets/core';
 import { FRAME_BINDING, mirrorShell, mirrorTree } from './mirror-html.js';
-import { DRAIN_MS, EVENTS_BINDING, type MirrorReplay } from './mirror-replay.js';
+import { DRAIN_MS, REPLAY_BINDINGS, type MirrorReplay } from './mirror-replay.js';
 
 /** Playwright's `trace` option: a mode, or `{ mode, snapshots, screenshots, ... }`. */
 export type TraceOption = PlaywrightWorkerOptions['trace'];
@@ -122,11 +122,23 @@ function unknownMode(mode: never): false {
   return false;
 }
 
+/** Playwright's trace `snapshots` option: on by default, or `{ dom, aria, screen }`. */
+function snapshotKinds(trace: TraceOption | undefined): {
+  readonly dom: boolean;
+  readonly any: boolean;
+} {
+  const snapshots = typeof trace === 'object' ? trace.snapshots : undefined;
+  if (snapshots === undefined) return { dom: true, any: true };
+  if (typeof snapshots === 'boolean') return { dom: snapshots, any: snapshots };
+  return { dom: !!snapshots.dom, any: !!(snapshots.dom || snapshots.aria || snapshots.screen) };
+}
+
 /**
- * Whether the trace records network traffic: Playwright records it only with snapshots on.
+ * Whether the trace records network traffic: Playwright records it only with DOM snapshots on
+ * (`snapshots: true`, or `snapshots: { dom: true }`).
  */
 export function traceRecordsNetwork(trace: TraceOption | undefined): boolean {
-  return !(typeof trace === 'object' && trace.snapshots === false);
+  return snapshotKinds(trace).dom;
 }
 
 /**
@@ -138,7 +150,7 @@ export function traceRecords(
   testInfo: Pick<TestInfo, 'retry'>,
 ): boolean {
   if (!trace) return false;
-  if (typeof trace === 'object' && trace.snapshots === false && trace.screenshots === false) {
+  if (typeof trace === 'object' && !snapshotKinds(trace).any && trace.screenshots === false) {
     return false;
   }
   const raw = typeof trace === 'string' ? trace : trace.mode;
@@ -278,7 +290,7 @@ class FrameServer {
     const file = path.startsWith('/mirror/')
       ? {
           type: 'text/html; charset=utf-8',
-          body: mirrorShell(`toets mirror: ${path.slice(8)}`, EVENTS_BINDING),
+          body: mirrorShell(`toets mirror: ${path.slice(8)}`, REPLAY_BINDINGS),
         }
       : this.files.get(path);
     if (!file) {
@@ -371,6 +383,7 @@ export class MirrorHost {
       });
       return new MirrorPage(this, server, context, page, replay);
     } catch (e) {
+      await replay.close(0);
       await withTimeout(context.close(), CLOSE_MAX_MS, undefined).catch(() => {});
       throw e;
     }

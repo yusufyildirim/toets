@@ -3,6 +3,7 @@
  * trace viewer and UI mode can show it. Pure functions, no browser.
  */
 import { normalizeText, type UINode, type UITree } from '@toets/core';
+import type { ReplayBindings } from './mirror-replay.js';
 
 /** Tag of every UI tree node in the pseudo-DOM: a custom element has no ARIA role. */
 export const NODE_TAG = 'toets-node';
@@ -20,10 +21,12 @@ export const FRAME_BINDING = '__toetsMirrorFrame';
  * `true`, or to why the frame could not be shown.
  *
  * The page also replays the app's console and network (`mirror-replay.ts`): it polls
- * `eventsBinding` for events and replays each one at once. Console entries come from a script
- * named `app`, so the Console tab shows them as `app:1`.
+ * `bindings.events` for events and replays each batch at once, in order, and calls
+ * `bindings.done` with each request once its response ended or failed (or it could not be
+ * sent). Console entries and page errors come from a script named `app`, so the Console tab shows
+ * them as `app:1`.
  */
-export function mirrorShell(title: string, eventsBinding: string): string {
+export function mirrorShell(title: string, bindings: ReplayBindings): string {
   return `<!doctype html>
 <html>
 <head>
@@ -69,33 +72,43 @@ window.toetsMirror = async (n) => {
   return Promise.race([show(), timeout]).catch((e) => String(e && e.message || e));
 };
 const replayLog = (0, eval)('(function (level, text) {\\n  console[level](text);\\n})\\n//# sourceURL=app');
-const replayError = (0, eval)('(function (name, message, stack) {\\n  const error = new Error(message);\\n  error.name = name;\\n  error.stack = stack;\\n  setTimeout(() => { throw error; });\\n})\\n//# sourceURL=app');
+const replayError = (0, eval)('(function (name, message, stack) {\\n  const error = new Error(message);\\n  error.name = name;\\n  error.stack = stack;\\n  if (typeof reportError === "function") reportError(error);\\n  else setTimeout(() => { throw error; });\\n})\\n//# sourceURL=app');
 const LEVELS = { debug: 'debug', info: 'info', warn: 'warn', error: 'error' };
+const bytes = (e) => {
+  if (e.body === null) return undefined;
+  if (e.bodyEncoding !== 'base64') return new TextEncoder().encode(e.body);
+  if (typeof Uint8Array.fromBase64 === 'function') return Uint8Array.fromBase64(e.body);
+  const binary = atob(e.body);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+};
 const request = (e) => {
   const headers = new Headers();
   for (const [name, value] of e.headers) {
     try { headers.append(name, value); } catch {}
   }
-  const body = e.body === null ? undefined : Uint8Array.from(atob(e.body), (c) => c.charCodeAt(0));
-  return new Request(e.url, { method: e.method, headers, body, cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'manual' });
+  return new Request(e.url, { method: e.method, headers, body: bytes(e), cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'manual' });
 };
 (async () => {
-  const next = window.${eventsBinding};
-  if (typeof next !== 'function') return;
-  let dropped = [];
+  const next = window.${bindings.events};
+  const done = window.${bindings.done};
+  if (typeof next !== 'function' || typeof done !== 'function') return;
+  const report = (id, sent) => { try { done(id, sent).catch(() => {}); } catch {} };
   for (;;) {
     let batch;
-    try { batch = await next(dropped); } catch { return; }
-    dropped = [];
+    try { batch = await next(); } catch { return; }
     if (!Array.isArray(batch)) return;
     for (const e of batch) {
       try {
         if (e.kind === 'log') replayLog(LEVELS[e.level] || 'log', e.text);
         else if (e.kind === 'error') replayError(e.name, e.message, e.stack);
-        else if (e.kind === 'request') fetch(request(e)).then((r) => r.arrayBuffer()).catch(() => {});
-      } catch {
-        if (e.kind === 'request') dropped.push(e.id);
-      }
+        else if (e.kind === 'request') {
+          let r;
+          try { r = request(e); } catch { report(e.id, false); continue; }
+          fetch(r).then((res) => res.arrayBuffer()).catch(() => {}).then(() => report(e.id, true));
+        }
+      } catch {}
     }
   }
 })();

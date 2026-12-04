@@ -200,7 +200,10 @@ function openedDetails(id: string): void {
   mock.begin({ url: 'https://api.example.com/v1/poll' });
 }
 
-/** Leaving details (`replay` mode): a warning and an uncaught error with a Hermes stack. */
+/**
+ * Leaving details (`replay` mode): a warning, an uncaught error with a Hermes stack, and a
+ * request answered at once, right before the test ends.
+ */
 function leftDetails(): void {
   appLog('warn', 'leaving details');
   appLog(
@@ -208,6 +211,10 @@ function leftDetails(): void {
     'Uncaught TypeError: boom',
     'TypeError: boom\n    at render (index.bundle:10:3)\n    at commit (index.bundle:20:5)',
   );
+  appLog('info', 'left details');
+  registry.mock
+    ?.begin({ method: 'POST', url: 'https://api.example.com/v1/bye', body: 'bye' })
+    .finish({ headers: { 'Content-Type': 'text/plain' }, body: 'see you' });
 }
 
 export const WEB_CAPABILITIES: Capability[] = [

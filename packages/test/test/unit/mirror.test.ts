@@ -9,7 +9,7 @@ import {
 } from '@toets/core';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { FRAME_BINDING, mirrorShell, mirrorTree, ownText } from '../../src/mirror-html.js';
-import { MirrorReplay } from '../../src/mirror-replay.js';
+import { MirrorReplay, REPLAY_BINDINGS } from '../../src/mirror-replay.js';
 import {
   inspectorActive,
   Mirror,
@@ -20,6 +20,7 @@ import {
   mirrorViewport,
   pngSize,
   traceRecords,
+  traceRecordsNetwork,
 } from '../../src/mirror.js';
 
 let refs = 0;
@@ -155,7 +156,7 @@ describe('mirror page HTML', () => {
     expect(mirrorTree(tree, 'data-testid')).toContain(
       'data-testid="a&quot;b" style="left:0px;top:0px;width:10px;height:10px">&lt;b&gt;&amp;&lt;/b&gt;<',
     );
-    expect(mirrorShell('<x>', '__events')).toContain('<title>&lt;x&gt;</title>');
+    expect(mirrorShell('<x>', REPLAY_BINDINGS)).toContain('<title>&lt;x&gt;</title>');
   });
 });
 
@@ -176,6 +177,21 @@ describe('mirror page gating', () => {
     expect(traceRecords({ mode: 'on', sources: false }, first)).toBe(true);
     // Nothing visual recorded: no page to show it on.
     expect(traceRecords({ mode: 'on', snapshots: false, screenshots: false }, first)).toBe(false);
+    expect(traceRecords({ mode: 'on', snapshots: {}, screenshots: false }, first)).toBe(false);
+    expect(traceRecords({ mode: 'on', snapshots: { aria: true }, screenshots: false }, first)).toBe(
+      true,
+    );
+  });
+
+  it('replays network only when Playwright records it: with DOM snapshots', () => {
+    expect(traceRecordsNetwork('on')).toBe(true);
+    expect(traceRecordsNetwork({ mode: 'on' })).toBe(true);
+    expect(traceRecordsNetwork({ mode: 'on', snapshots: true })).toBe(true);
+    expect(traceRecordsNetwork({ mode: 'on', snapshots: false })).toBe(false);
+    expect(traceRecordsNetwork({ mode: 'on', snapshots: { dom: true } })).toBe(true);
+    expect(traceRecordsNetwork({ mode: 'on', snapshots: { aria: true, screen: true } })).toBe(
+      false,
+    );
   });
 
   it('stays out of Playwright Inspector', () => {
@@ -230,7 +246,7 @@ describe('mirror page in Chromium', () => {
   beforeAll(async () => {
     browser = await chromium.launch();
     page = await browser.newPage({ viewport: tree.viewport });
-    await page.setContent(mirrorShell('test', '__events'));
+    await page.setContent(mirrorShell('test', REPLAY_BINDINGS));
     await page.evaluate(
       (html) => {
         const layer = document.querySelector('.toets-tree');
@@ -320,7 +336,7 @@ describe('mirror page text in Chromium', () => {
     const browser = await chromium.launch();
     try {
       const page = await browser.newPage({ viewport: tree.viewport });
-      await page.setContent(mirrorShell('test', '__events'));
+      await page.setContent(mirrorShell('test', REPLAY_BINDINGS));
       await page.evaluate(
         (html) => {
           const layer = document.querySelector('.toets-tree');
@@ -360,7 +376,10 @@ describe('mirror page text in Chromium', () => {
       await page.route('http://mirror.test/**', async (route) => {
         const path = new URL(route.request().url()).pathname;
         if (path === '/mirror/x')
-          return route.fulfill({ contentType: 'text/html', body: mirrorShell('x', '__events') });
+          return route.fulfill({
+            contentType: 'text/html',
+            body: mirrorShell('x', REPLAY_BINDINGS),
+          });
         if (!/^\/frames\/\d+\.png$/.test(path)) return route.fulfill({ status: 404 });
         return route.fulfill({ contentType: 'image/png', body: png });
       });

@@ -43,6 +43,8 @@ export interface DecodedBody {
   readonly encoding: BodyEncoding;
   /** Size after removing `content-encoding`, when it could be decoded. */
   readonly decodedSize: number | null;
+  /** The bytes still have a `content-encoding`: truncated, or not decodable. */
+  readonly compressed: boolean;
 }
 
 /**
@@ -56,18 +58,22 @@ export function decodeBody(
   limit: number,
 ): DecodedBody {
   let bytes = capture.bytes();
-  if (bytes.byteLength === 0) return { text: null, encoding: 'utf8', decodedSize: 0 };
+  if (bytes.byteLength === 0) {
+    return { text: null, encoding: 'utf8', decodedSize: 0, compressed: false };
+  }
   let decodedSize: number | null = capture.truncated ? null : bytes.byteLength;
-  if (contentEncoding && !capture.truncated) {
-    const inflated = decompress(bytes, contentEncoding, limit);
+  let compressed = false;
+  if (contentEncoding && codingsOf(contentEncoding).length) {
+    const inflated = capture.truncated ? null : decompress(bytes, contentEncoding, limit);
     if (inflated) {
       bytes = inflated;
       decodedSize = inflated.byteLength;
     } else {
       decodedSize = null;
+      compressed = true;
     }
   }
-  return { ...encodeBytes(bytes), decodedSize };
+  return { ...encodeBytes(bytes), decodedSize, compressed };
 }
 
 export function encodeBytes(bytes: Buffer): { text: string | null; encoding: BodyEncoding } {
@@ -83,11 +89,7 @@ const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 /** Decodes a (possibly multi-step) `content-encoding`. Returns null when unknown or invalid. */
 function decompress(bytes: Buffer, contentEncoding: string, limit: number): Buffer | null {
-  const codings = contentEncoding
-    .split(',')
-    .map((c) => c.trim().toLowerCase())
-    .filter((c) => c !== '' && c !== 'identity')
-    .reverse();
+  const codings = codingsOf(contentEncoding).reverse();
   const options = { maxOutputLength: Math.max(limit, 1) };
   try {
     let out = bytes;
@@ -114,6 +116,14 @@ function decompress(bytes: Buffer, contentEncoding: string, limit: number): Buff
   } catch {
     return null;
   }
+}
+
+/** The codings of a `content-encoding` header, in the order they were applied. */
+function codingsOf(contentEncoding: string): string[] {
+  return contentEncoding
+    .split(',')
+    .map((c) => c.trim().toLowerCase())
+    .filter((c) => c !== '' && c !== 'identity');
 }
 
 /** `deflate` should be zlib-wrapped, but some servers send raw deflate; accept both. */

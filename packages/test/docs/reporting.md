@@ -83,12 +83,12 @@ The mirror page also replays what the app logs and sends as it happens, so the t
 Each exchange becomes a request of the mirror page that a route holds until the app's exchange ends, so it is no copy of the wire. `toets-network.har` and `toets-logs` stay the exact record:
 
 - **Only what toets sees.** Requests that bypass `mockUrl` (a player's media segments, a native SDK's own client) are not in the trace, nor are device logs (logcat, the simulator log): those are in `toets-logs`.
-- **Headers.** Requests lack what browsers do not let a page send (`Cookie`, `Host`, `User-Agent`, ...) and carry Chromium's own (`Accept-Language`, `sec-ch-ua`, `Accept` when the app sent none). Response bodies are decoded, without `content-encoding`.
+- **Headers.** Requests lack what browsers do not let a page send (`Cookie`, `Host`, `User-Agent`, ...) and carry Chromium's own (`Accept-Language`, `sec-ch-ua`, `Accept` when the app sent none). Response bodies are decoded, without `content-encoding`; one the mock server could not decode (`bodyCompressed`) is left out.
 - **Rows read like a browser's.** Every request is marked fulfilled by a route. A redirect shows its status without its `Location` (the app's next request is a row of its own). Chromium logs `Failed to load resource` for each failed or 4xx/5xx request, as on web. A request still in flight when the test ends shows as aborted.
 - **Logs from before the SDK connects** (app start, a first fetch) wait in the SDK and arrive together once it connects, so the console shows them at that point. `toets-logs` keeps each entry's own timestamp.
 - **The mirror page is in the Network tab too:** its document and screenshots, from `127.0.0.1`, under All and Image.
-- **Limits per test:** the first 5000 app log entries and 1000 requests; audio and video bodies, and response bodies past 50 MB in total, are left out. A cut adds a `warning` annotation.
-- **`trace: { snapshots: false }`** records no network, as on web: the console is still replayed.
+- **Limits per test:** the first 5000 app log entries and 1000 requests; audio and video bodies, and request and response bodies past 50 MB in total, are left out. A cut adds a `warning` annotation.
+- **Network needs DOM snapshots.** Playwright records network only with DOM snapshots on, so `trace: { snapshots: false }` (or `snapshots: { dom: false }`) records no network, as on web. The console is still replayed when the trace shows the mirror page at all: with `screenshots` on, or another snapshot kind (`aria`, `screen`).
 - **Secrets travel with the trace.** Headers and bodies (tokens, `Authorization`) are in it, as in web traces and `toets-network.har`: share traces like those.
 
 ## Parity matrix
