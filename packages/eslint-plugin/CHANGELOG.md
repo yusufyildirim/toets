@@ -1,5 +1,20 @@
 # @toets/eslint-plugin
 
+## 0.5.0
+
+### Patch Changes
+
+- 202a580: Package `homepage` points at the package's page on the docs site (https://yusufyildirim.github.io/toets/), and every README links to it.
+- Updated dependencies [279ba0c]
+- Updated dependencies [202a580]
+- Updated dependencies [7e454ee]
+- Updated dependencies [9402c00]
+- Updated dependencies [4caa1d8]
+- Updated dependencies [e138a0c]
+- Updated dependencies [6fdf5a9]
+- Updated dependencies [b8be412]
+  - @toets/core@0.5.0
+
 ## 0.4.0
 
 ### Patch Changes
