@@ -21,14 +21,16 @@ The VitePress source root is the repository (`srcDir: '..'`); rewrites map files
 | `skills/<name>/SKILL.md`        | `/skills/<name>`               | docs        |
 | `docs/reference/[pkg].md`       | `/reference/<pkg>` (generated) | docs        |
 
-`docs/templates/` and this file are excluded. Sidebar, nav and `llms.txt` order come from `.vitepress/sidebar.ts`; package pages appear there automatically.
+`docs/templates/` and this file are excluded. Static files (favicon, social card `og.png`) live in `docs/public/`.
+
+**Search and social metadata** (`.vitepress/seo.ts`): with `TOETS_DOCS_URL` set, every page gets a canonical URL, Open Graph and Twitter tags, and the home page gets schema.org structured data. Package pages are titled `<page> - <package>` so same-named pages (`Setup`, `Traps`) stay distinct. Sidebar, nav and `llms.txt` order come from `.vitepress/sidebar.ts`; package pages appear there automatically.
 
 ## Writing pages
 
 Follow VISION.md > Documentation. In short:
 
 - One concept per page, principles over procedures, no marketing.
-- Frontmatter `description`: one sentence, used in `llms.txt` and meta tags.
+- Frontmatter `description`: one sentence, used in `llms.txt` and meta tags. Without one, both use the page's lead sentence, so open with prose that says what the page covers.
 - One minimal, complete example: a whole file with its imports, so readers can copy it and the check can compile it.
 - A **Traps** section for where web or mobile intuition is wrong on TV.
 - Link pages with relative `.md` links (`./focus.md`); the build fails on dead links.

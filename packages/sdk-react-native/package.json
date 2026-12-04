@@ -29,7 +29,7 @@
     "url": "git+https://github.com/yusufyildirim/toets.git",
     "directory": "packages/sdk-react-native"
   },
-  "homepage": "https://github.com/yusufyildirim/toets/tree/main/packages/sdk-react-native#readme",
+  "homepage": "https://yusufyildirim.github.io/toets/reference/sdk-react-native",
   "bugs": "https://github.com/yusufyildirim/toets/issues",
   "publishConfig": {
     "access": "public"

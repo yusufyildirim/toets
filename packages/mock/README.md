@@ -11,3 +11,5 @@ Docs (shipped in `docs/`):
 - [TV traps](./docs/tv-traps.md): media, images, third-party SDKs, cookies
 
 Project overview: [toets](https://github.com/yusufyildirim/toets#readme).
+
+Docs site: [`@toets/mock` reference](https://yusufyildirim.github.io/toets/reference/mock), part of [toets, end-to-end testing for TV apps](https://yusufyildirim.github.io/toets/).

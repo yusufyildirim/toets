@@ -29,7 +29,7 @@
     "url": "git+https://github.com/yusufyildirim/toets.git",
     "directory": "packages/mcp"
   },
-  "homepage": "https://github.com/yusufyildirim/toets/tree/main/packages/mcp#readme",
+  "homepage": "https://yusufyildirim.github.io/toets/reference/mcp",
   "bugs": "https://github.com/yusufyildirim/toets/issues",
   "publishConfig": {
     "access": "public"

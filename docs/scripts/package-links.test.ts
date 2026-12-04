@@ -21,9 +21,10 @@ interface Manifest {
 }
 
 const readJson = (file: string) => JSON.parse(readFileSync(file, 'utf8')) as Manifest;
-const repoUrl = readJson(join(root, 'package.json'))
-  .repository?.url.replace(/^git\+/, '')
-  .replace(/\.git$/, '');
+const rootManifest = readJson(join(root, 'package.json'));
+const repoUrl = rootManifest.repository?.url.replace(/^git\+/, '').replace(/\.git$/, '');
+/** The public docs site, with a trailing slash. */
+const siteUrl = rootManifest.homepage;
 
 const packages = globSync('packages/*/package.json', { cwd: root })
   .map((file) => ({ dir: dirname(file), manifest: readJson(join(root, file)) }))
@@ -44,18 +45,25 @@ function shipped(pkgDir: string, files: readonly string[], path: string): boolea
 }
 
 describe('package manifests', () => {
-  it('have a repository URL at the root', () => {
+  it('have a repository URL and the docs site at the root', () => {
     expect(repoUrl).toMatch(/^https:\/\/github\.com\/[^/]+\/[^/]+$/);
+    expect(siteUrl).toMatch(/^https:\/\/.+\/$/);
   });
 
-  it.each(packages)('$dir points at its folder of the repository', ({ dir, manifest }) => {
+  // The docs site page is the homepage: npm, unpkg and other mirrors link it from the package.
+  it.each(packages)('$dir points at its repository folder and docs page', ({ dir, manifest }) => {
     expect(manifest.repository).toEqual({
       type: 'git',
       url: `git+${repoUrl}.git`,
       directory: dir,
     });
-    expect(manifest.homepage).toBe(`${repoUrl}/tree/main/${dir}#readme`);
+    expect(manifest.homepage).toBe(`${siteUrl}reference/${dir.replace(/^packages\//, '')}`);
     expect(manifest.bugs).toBe(`${repoUrl}/issues`);
+  });
+
+  it.each(packages)('$dir README links its docs page', ({ dir, manifest }) => {
+    const readme = readFileSync(join(root, dir, 'README.md'), 'utf8');
+    expect(linkTargets(readme)).toContain(manifest.homepage);
   });
 });
 

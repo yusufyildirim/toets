@@ -8,3 +8,5 @@ claude mcp add --scope project toets -- npx toets-mcp
 ```
 
 Docs: [setup](./docs/setup.md), [tools](./docs/tools.md), [workflow](./docs/workflow.md). Project overview: [toets](https://github.com/yusufyildirim/toets#readme).
+
+Docs site: [`@toets/mcp` reference](https://yusufyildirim.github.io/toets/reference/mcp), part of [toets, end-to-end testing for TV apps](https://yusufyildirim.github.io/toets/).

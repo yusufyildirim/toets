@@ -4,9 +4,11 @@
 [![CI](https://github.com/yusufyildirim/toets/actions/workflows/ci.yml/badge.svg)](https://github.com/yusufyildirim/toets/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
-Cross-platform E2E testing for TV apps. Write one test, run it on web, Android TV / Google TV / Fire TV and tvOS (Apple TV), and trust that it tests the same thing everywhere.
+Cross-platform end-to-end (E2E) testing for TV apps. Write one test, run it on web, Android TV / Google TV / Fire TV and tvOS (Apple TV), and trust that it tests the same thing everywhere.
 
 Focus and the remote (D-pad) are the primitives; there is no click. Built on Playwright Test, Appium and MSW. Works with any app framework, with an optional in-app SDK for web and React Native TV (react-native-tvos, react-native-web).
+
+**Documentation: [yusufyildirim.github.io/toets](https://yusufyildirim.github.io/toets/)**
 
 > **Pre-alpha.** APIs will change. See [VISION.md](./VISION.md) for goals and decisions.
 
@@ -29,12 +31,13 @@ test('opens details from the first rail', async ({ app }) => {
 
 ## Docs
 
-- [Install and first test](./docs/getting-started/index.md)
-- [Concepts](./docs/concepts/locators-and-assertions.md): focus, remote and keys, capabilities, idle, mocking, page objects, the SDK
-- [Guides](./docs/guides/writing-tests.md), [platforms](./docs/platforms/web.md) and [CI recipes](./docs/ci/index.md)
-- [Working with agents](./docs/getting-started/agents.md): skills in [`skills/`](./skills), an `AGENTS.md` template, `llms.txt`, an MCP server
+- [Install and first test](https://yusufyildirim.github.io/toets/getting-started/)
+- [Concepts](https://yusufyildirim.github.io/toets/concepts/locators-and-assertions): focus, remote and keys, capabilities, idle, mocking, page objects, the SDK
+- [Guides](https://yusufyildirim.github.io/toets/guides/writing-tests), platforms ([web](https://yusufyildirim.github.io/toets/platforms/web), [Android TV / Fire TV](https://yusufyildirim.github.io/toets/platforms/android-tv), [tvOS](https://yusufyildirim.github.io/toets/platforms/tvos)) and [CI recipes](https://yusufyildirim.github.io/toets/ci/)
+- Migrating from [Playwright](https://yusufyildirim.github.io/toets/guides/migrating/from-playwright), [Appium / WebdriverIO](https://yusufyildirim.github.io/toets/guides/migrating/from-appium) or [Detox](https://yusufyildirim.github.io/toets/guides/migrating/from-detox)
+- [Working with agents](https://yusufyildirim.github.io/toets/getting-started/agents): skills in [`skills/`](./skills), an `AGENTS.md` template, [`llms.txt`](https://yusufyildirim.github.io/toets/llms.txt), an MCP server
 
-Run the docs site locally with `pnpm docs:dev`.
+The site's sources are in [`docs/`](./docs) and each package's `docs/` folder; run it locally with `pnpm docs:dev`.
 
 ## Packages
 
