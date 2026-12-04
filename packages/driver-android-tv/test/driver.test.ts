@@ -291,7 +291,7 @@ describe('AndroidTvDriver', () => {
     };
     expect((await driver.focused())?.testId).toBe('card_0');
     expect((await driver.query([{ kind: 'testId', value: 'card_3' }]))[0]?.text).toBe('Item 3');
-    expect((await driver.tree()).viewport).toEqual({ width: 1920, height: 1080 });
+    expect((await driver.tree()).viewport).toEqual({ width: 1920, height: 1080, pixelRatio: 1 });
     expect(fetches).toBe(3);
   });
 

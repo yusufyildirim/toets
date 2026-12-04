@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import type { ProtocolNode } from '@toets/protocol';
 import type { SelectorChain } from '../src/index.js';
 import { evaluateChain, matchText, normalizeText, protocolToTree } from '../src/index.js';
 import { FakeDriver, type FakeScreen } from '../src/testing/index.js';
@@ -190,6 +191,30 @@ describe('protocolToTree', () => {
     expect(tree.root.busy).toBe(true);
     expect(tree.root.children[1]?.visible).toBe(false);
     expect(tree.root.children[2]?.inViewport).toBe(false);
+  });
+
+  it('keeps the reported pixel ratio, when there is one', () => {
+    const root: ProtocolNode = {
+      id: 'r',
+      bounds: { x: 0, y: 0, width: 960, height: 540 },
+      visible: true,
+      focusable: false,
+      focused: false,
+      enabled: true,
+      selected: false,
+      busy: false,
+      children: [],
+    };
+    expect(protocolToTree(root, { width: 960, height: 540, pixelRatio: 2 }).viewport).toEqual({
+      width: 960,
+      height: 540,
+      pixelRatio: 2,
+    });
+    expect(protocolToTree(root, { width: 960, height: 540, pixelRatio: 0 }).viewport).toEqual({
+      width: 960,
+      height: 540,
+    });
+    expect(protocolToTree(root).viewport).toEqual({ width: 960, height: 540 });
   });
 
   it('agrees with the driver tree for the fake screen', async () => {

@@ -121,6 +121,8 @@ export class TvosDriver implements Driver {
   /** The launch payload sits in the app's user defaults (a deep link launch). */
   private payloadInDefaults = false;
   private urlSchemes: Promise<ReadonlySet<string>> | undefined;
+  /** What the latest `tree` (and so `query` and `focused`) read. */
+  private latestTree: UITree | null = null;
 
   constructor(
     private readonly options: TvosDriverOptions,
@@ -482,12 +484,18 @@ export class TvosDriver implements Driver {
     return focusedIn(await this.tree());
   }
 
+  /** One source round trip; `query` and `focused` are computed from it on the host. */
   async tree(): Promise<UITree> {
     const source = await this.mobile('source', {
       format: 'json',
       excludedAttributes: SOURCE_EXCLUDED_ATTRIBUTES,
     });
-    return parseSource(source as WdaSourceNode);
+    this.latestTree = parseSource(source as WdaSourceNode);
+    return this.latestTree;
+  }
+
+  lastTree(): UITree | null {
+    return this.latestTree;
   }
 
   async press(key: Key, opts?: PressOptions): Promise<void> {

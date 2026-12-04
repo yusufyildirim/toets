@@ -110,6 +110,13 @@ export interface Driver {
   focused(): Promise<ElementSnapshot | null>;
   /** The whole UI tree (used for text snapshots, failure dumps, focus geometry). */
   tree(): Promise<UITree>;
+  /**
+   * The tree the latest `query`, `focused` or `tree` call was computed from, or `null` when that
+   * call read no whole tree (or before the first). For drivers that answer all three from one
+   * tree: the core reuses it instead of reading the screen again (native traces show an
+   * assertion's screen with it). Never reads the device.
+   */
+  lastTree?(): UITree | null;
 
   /** Presses a key. Only called for keys whose capability the driver declares. */
   press(key: Key, opts?: PressOptions): Promise<void>;

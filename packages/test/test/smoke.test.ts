@@ -23,6 +23,21 @@ const root = mkdtempSync(join(tmpdir(), 'toets-smoke-'));
 
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
+/**
+ * `--debug=cli` starts a Playwright daemon on a Unix socket under the temp dir, whose path must
+ * fit about 100 bytes: a long `TMPDIR` (sandboxes, CI runners) fails the run before any test.
+ * Playwright reads `PWTEST_SOCKETS_DIR` instead when set.
+ */
+function withShortSocketsDir<T>(run: (env: Record<string, string>) => T): T {
+  if (process.platform === 'win32') return run({});
+  const dir = mkdtempSync('/tmp/toets-');
+  try {
+    return run({ PWTEST_SOCKETS_DIR: dir });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 interface RunResult {
   status: number | null;
   output: string;
@@ -168,12 +183,18 @@ const zipEntries = (zip: string): string[] =>
 const zipText = (zip: string, name: string): string =>
   spawnSync('unzip', ['-p', zip, name], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 }).stdout;
 
+/** A step a trace records: its title path (`press SELECT > Get attribute "..."`) and group. */
+interface TracedStep {
+  readonly path: string;
+  readonly group: string | undefined;
+}
+
 /**
- * Every step a trace records (Playwright API calls and assertions included, which the JSON
- * reporter leaves out), by title path: `press SELECT > Evaluate`.
+ * Every step a trace records, Playwright API calls and assertions included (the JSON reporter
+ * leaves them out), with the API call group that hides a call in the trace viewer and UI mode.
  */
-function tracedSteps(zip: string): string[] {
-  const steps = new Map<string, { title: string; parentId?: string }>();
+function tracedCalls(zip: string): TracedStep[] {
+  const steps = new Map<string, { title: string; parentId?: string; group?: string }>();
   for (const line of zipText(zip, 'test.trace').split('\n')) {
     if (!line) continue;
     const event = JSON.parse(line) as {
@@ -181,11 +202,13 @@ function tracedSteps(zip: string): string[] {
       callId?: string;
       parentId?: string;
       title?: string;
+      group?: string;
     };
     if (event.type === 'before' && event.callId) {
       steps.set(event.callId, {
         title: event.title ?? '',
         ...(event.parentId ? { parentId: event.parentId } : {}),
+        ...(event.group ? { group: event.group } : {}),
       });
     }
   }
@@ -195,7 +218,42 @@ function tracedSteps(zip: string): string[] {
     const parent = path(step.parentId);
     return parent ? `${parent} > ${step.title}` : step.title;
   };
-  return [...steps.keys()].map(path);
+  return [...steps].map(([id, step]) => ({ path: path(id), group: step.group }));
+}
+
+/** Title paths of the steps a trace shows by default: no grouped (hidden) API calls. */
+const tracedSteps = (zip: string): string[] =>
+  tracedCalls(zip)
+    .filter((s) => s.group === undefined)
+    .map((s) => s.path);
+
+/** The mirror page's snapshot calls (hidden), by the title path of the step they are in. */
+const SNAPSHOT = ' > Get attribute "data-toets-frame"';
+const snapshotsIn = (zip: string): string[] =>
+  tracedCalls(zip)
+    .filter((s) => s.group === 'getter' && s.path.endsWith(SNAPSHOT))
+    .map((s) => s.path.slice(0, -SNAPSHOT.length));
+
+/** The frame each mirror page snapshot shows, in order (from the context trace's results). */
+function framesShown(zip: string): number[] {
+  const reads = new Set<string>();
+  const frames: number[] = [];
+  for (const entry of zipEntries(zip).filter((e) => /^\d+-trace\.trace$/.test(e))) {
+    for (const line of zipText(zip, entry).split('\n')) {
+      if (!line) continue;
+      const event = JSON.parse(line) as {
+        type: string;
+        callId: string;
+        method?: string;
+        result?: { value?: string };
+      };
+      if (event.type === 'before' && event.method === 'getAttribute') reads.add(event.callId);
+      if (event.type === 'after' && reads.has(event.callId)) {
+        frames.push(Number(event.result?.value));
+      }
+    }
+  }
+  return frames;
 }
 
 /** An event of a trace's context recording (`<n>-trace.trace`). */
@@ -446,46 +504,74 @@ describe('native traces: the mirror page', () => {
     return { result: t.result, zip, entries: zipEntries(zip) };
   }
 
-  it('records every action on the device screen with its elements', { timeout: 150_000 }, () => {
-    const run = playwright('trace', ['--project=tvos', '--trace=on', '-g', 'opens details']);
-    expect(run.status, run.output).toBe(0);
-    const { result, zip, entries } = traced(run);
-    expect(result.annotations.filter((a) => a.description?.startsWith('trace:'))).toEqual([]);
+  it(
+    'records every action and assertion on the device screen with its elements',
+    {
+      timeout: 150_000,
+    },
+    () => {
+      const run = playwright('trace', ['--project=tvos', '--trace=on', '-g', 'opens details']);
+      expect(run.status, run.output).toBe(0);
+      const { result, zip, entries } = traced(run);
+      expect(result.annotations.filter((a) => a.description?.startsWith('trace:'))).toEqual([]);
 
-    // One snapshot-taking call per top-level action, inside it: its before/after snapshots are
-    // the screens before and after the action. Nested steps show their parent's.
-    const paths = tracedSteps(zip);
-    expect(paths).toContain('launch > Evaluate');
-    expect(paths).toContain("pressUntilFocused RIGHT getByTestId('card_2') > Evaluate");
-    expect(paths).not.toContain(
-      "pressUntilFocused RIGHT getByTestId('card_2') > press RIGHT > Evaluate",
-    );
-    expect(paths).toContain('press SELECT > Evaluate');
-    expect(paths).toContain('press BACK > Evaluate');
+      // One snapshot per top-level action and per toets assertion, inside it: its before/after
+      // snapshots are the screens before and after. Nested steps show their parent's; a plain
+      // `expect` has none.
+      expect(snapshotsIn(zip)).toEqual([
+        'launch',
+        'Expect "toBeFocused"',
+        "pressUntilFocused RIGHT getByTestId('card_2')",
+        'Expect "toHaveFocusWithin"',
+        'Expect "toHaveCount"',
+        'press SELECT',
+        'Expect "toHaveText"',
+        'Expect "not toBeVisible"',
+        'Expect "toMatchTextSnapshot"',
+        'press BACK',
+        'Expect "toBeVisible"',
+      ]);
+      // Every mirror page call is in a group the trace viewer and UI mode hide by default: no
+      // `Evaluate` or `Set viewport size` (the fake screen is not 1920x1080) under the actions.
+      const visible = tracedSteps(zip);
+      expect(visible.filter((p) => /Evaluate|Set viewport size|CDP|Get attribute/.test(p))).toEqual(
+        [],
+      );
+      expect(visible).toContain('press SELECT');
+      // Reporters never see them either.
+      const reported = stepTitles(result.steps);
+      expect(reported).toContain('press SELECT');
+      expect(reported.filter((t) => /Evaluate|Set viewport|CDP|Get attribute/.test(t))).toEqual([]);
 
-    // Screenshots are trace resources (stored once); the pseudo-DOM, which carries test IDs and
-    // state, is in the snapshots and is no request of its own.
-    expect(entries.filter((e) => /^resources\/\w+\.png$/.test(e)).length).toBeGreaterThan(1);
-    const rows = entries
-      .filter((e) => e.endsWith('.network'))
-      .map((e) => zipText(zip, e))
-      .join('\n');
-    expect(rows).toContain('/frames/1.png');
-    expect(rows).not.toMatch(/\/frames\/\d+\.html/);
-    const events = entries
-      .filter((e) => e.endsWith('.trace'))
-      .map((e) => zipText(zip, e))
-      .join('\n');
-    const snapshots = events.split('\n').filter((e) => e.includes('"type":"frame-snapshot"'));
-    expect(snapshots.some((f) => f.includes('"data-testid":"card_2","data-toets-focused"'))).toBe(
-      true,
-    );
-    expect(snapshots.some((f) => /"data-testid":"details_title"[^\]]*\},"Movie 2"/.test(f))).toBe(
-      true,
-    );
-    expect(events).toContain('"type":"screencast-frame"');
-    expect(events).toContain('toetsMirror(');
-  });
+      // An assertion on the screen the page shows reuses its frame: no device call. One new
+      // frame per action.
+      expect(framesShown(zip)).toEqual([1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4]);
+
+      // Screenshots are trace resources (stored once); the pseudo-DOM, which carries test IDs
+      // and state, is in the snapshots and is no request of its own.
+      expect(entries.filter((e) => /^resources\/\w+\.png$/.test(e)).length).toBeGreaterThan(1);
+      const rows = entries
+        .filter((e) => e.endsWith('.network'))
+        .map((e) => zipText(zip, e))
+        .join('\n');
+      expect(rows).toContain('/frames/1.png');
+      expect(rows).not.toMatch(/\/frames\/\d+\.html/);
+      const events = entries
+        .filter((e) => e.endsWith('.trace'))
+        .map((e) => zipText(zip, e))
+        .join('\n');
+      const snapshots = events.split('\n').filter((e) => e.includes('"type":"frame-snapshot"'));
+      expect(snapshots.some((f) => f.includes('"data-testid":"card_2","data-toets-focused"'))).toBe(
+        true,
+      );
+      expect(snapshots.some((f) => /"data-testid":"details_title"[^\]]*\},"Movie 2"/.test(f))).toBe(
+        true,
+      );
+      expect(events).toContain('"type":"screencast-frame"');
+      // The page has the fake screen's size, so the screenshot fills it.
+      expect(events).toContain('"viewport":{"width":192,"height":108}');
+    },
+  );
 
   it(
     "replays the app's console and network at the right place in the timeline",
@@ -582,6 +668,18 @@ describe('native traces: the mirror page', () => {
       );
       expect(routeCalls.filter((s) => s.group === 'route' && s.parentId)).toEqual([]);
       expect(stepTitles(result.steps).filter((t) => /request/.test(t))).toEqual([]);
+      // Alongside the replay, every action and toets assertion keeps its own snapshot, and the
+      // steps the trace shows by default have none of the mirror page's or the replay's calls.
+      expect(snapshotsIn(zip)).toEqual([
+        'launch',
+        "pressUntilFocused RIGHT getByTestId('card_2')",
+        'press SELECT',
+        'Expect "toHaveText"',
+        'press BACK',
+        'Expect "toBeVisible"',
+      ]);
+      const hidden = /Evaluate|Set viewport|CDP|Get attribute|Expose|Route|request/;
+      expect(tracedSteps(zip).filter((p) => hidden.test(p))).toEqual([]);
     },
   );
 
@@ -592,16 +690,82 @@ describe('native traces: the mirror page', () => {
     expect(run.status).toBe(1);
     const { result, zip } = traced(run);
     expect(result.status).toBe('failed');
-    const paths = tracedSteps(zip);
-    expect(
-      paths.some((p) => /^Expect "toBeFocused" > Evaluate$/.test(p)),
-      paths.join('\n'),
-    ).toBe(true);
-    // The failed assertion already showed the final screen: no second update in teardown.
-    expect(paths.filter((p) => p.endsWith('> Evaluate'))).toHaveLength(3);
+    // The failed assertion shows the final screen: no update in teardown.
+    expect(snapshotsIn(zip)).toEqual(['launch', 'press RIGHT', 'Expect "toBeFocused"']);
     // Playwright's error context gets no page snapshot of the mirror page.
     const context = result.attachments.find((a) => a.name === 'error-context');
     if (context?.path) expect(readFileSync(context.path, 'utf8')).not.toContain('Page snapshot');
+  });
+
+  it("takes Playwright's screenshot option from the device", { timeout: 150_000 }, () => {
+    /** The run's `screenshot` attachments, and whether each is the failure dump's screen. */
+    const screenshots = (run: RunResult, title?: string) => {
+      const t = tests(run.dir).find((x) => title === undefined || x.title.endsWith(title));
+      const attachments = t?.result.attachments ?? [];
+      const dump = attachments.find((a) => a.name === 'toets-screenshot')?.path;
+      return attachments
+        .filter((a) => a.name === 'screenshot')
+        .map((a) => ({
+          file: (a.path ?? '').split('/').at(-1),
+          device: !!dump && readFileSync(a.path ?? '').equals(readFileSync(dump)),
+        }));
+    };
+    const env = { TOETS_SMOKE_MODE: 'fail', TOETS_SMOKE_SCREENSHOT: 'only-on-failure' };
+    // While a trace records, and without one: the screen the test failed on, from the device.
+    for (const trace of [['--trace=on'], []]) {
+      const run = playwright(
+        `shot-fail${trace.length}`,
+        ['--project=tvos', ...trace, '-g', 'focus mismatch'],
+        env,
+      );
+      expect(run.status, run.output).toBe(1);
+      expect(screenshots(run)).toEqual([{ file: 'test-failed-1.png', device: true }]);
+    }
+    // `on`: a passing test too.
+    const passed = playwright('shot-on', ['--project=tvos', '-g', 'opens details'], {
+      TOETS_SMOKE_SCREENSHOT: 'on',
+    });
+    expect(passed.status, passed.output).toBe(0);
+    const [t] = tests(passed.dir);
+    const shot = t?.result.attachments.find((a) => a.name === 'screenshot');
+    expect(shot?.path).toMatch(/\/test-finished-1\.png$/);
+    expect(
+      readFileSync(shot?.path ?? '')
+        .subarray(1, 4)
+        .toString(),
+    ).toBe('PNG');
+    // Set in a file's `test.use`, past `defineConfig`: Playwright captures the mirror page as
+    // well, after a failure toets does not see; there is still one screenshot, the device's.
+    // And `test.use({ screenshot: 'off' })` turns the config's option off.
+    const used = playwright('shot-use', ['--project=tvos', '--trace=on'], {
+      TOETS_SMOKE_MODE: 'screenshot-use',
+      TOETS_SMOKE_SCREENSHOT: 'on',
+    });
+    expect(used.status, used.output).toBe(1);
+    expect(screenshots(used, 'fails where toets does not look')).toEqual([
+      { file: 'test-failed-1.png', device: true },
+    ]);
+    expect(screenshots(used, 'fails with no screenshot')).toEqual([]);
+  });
+
+  it('resumes and leaves out a mirror page the debugger pauses', { timeout: 150_000 }, () => {
+    const started = Date.now();
+    const run = withShortSocketsDir((env) =>
+      playwright(
+        'trace-debug',
+        ['--project=tvos', '--trace=on', '--debug=cli', '-g', 'opens details'],
+        env,
+      ),
+    );
+    expect(run.status, run.output).toBe(0);
+    expect(Date.now() - started).toBeLessThan(30_000);
+    const [t] = tests(run.dir);
+    expect(t?.result.annotations).toContainEqual({
+      type: 'warning',
+      description: expect.stringMatching(
+        /^trace: no mirror page, Playwright's debugger paused it \(`--debug=cli`\)/,
+      ),
+    });
   });
 
   it(

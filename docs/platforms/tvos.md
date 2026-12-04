@@ -17,13 +17,13 @@ export default defineConfig({
 
 **Host:** macOS with Xcode and a tvOS simulator runtime. The `.app` must be built for the simulator (`-sdk appletvsimulator`). See [tvOS on macOS](../ci/tvos.md) for CI.
 
-| Aspect    | tvOS                                                                                                                                |
-| --------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| Test ID   | `accessibilityIdentifier`                                                                                                           |
-| Focus     | the element with focus, or the SDK's focus when connected                                                                           |
-| Keys      | Siri Remote buttons only                                                                                                            |
-| Launch    | launch payload as the `-__toets` launch argument; the simulator shares the host network                                             |
-| Artifacts | simulator logs, screen recording (Playwright's `video`), [trace](../reference/test/docs/reporting.md#native-traces-the-mirror-page) |
+| Aspect    | tvOS                                                                                                                                                                         |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Test ID   | `accessibilityIdentifier`                                                                                                                                                    |
+| Focus     | the element with focus, or the SDK's focus when connected                                                                                                                    |
+| Keys      | Siri Remote buttons only                                                                                                                                                     |
+| Launch    | launch payload as the `-__toets` launch argument; the simulator shares the host network                                                                                      |
+| Artifacts | simulator logs, screen recording (Playwright's `video`), screenshots (Playwright's `screenshot`), [trace](../reference/test/docs/reporting.md#native-traces-the-mirror-page) |
 
 `osVersion` is a tvOS version prefix (`18` matches 18.x); `model` an Apple TV device type name. Options: [tvOS setup](../reference/driver-tvos/docs/setup.md) and [simulators](../reference/driver-tvos/docs/simulators.md).
 

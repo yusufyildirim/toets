@@ -11,14 +11,17 @@ export const NODE_TAG = 'toets-node';
 /** Name of the binding the mirror page gets a frame's pseudo-DOM from. */
 export const FRAME_BINDING = '__toetsMirrorFrame';
 
+/** Attribute of `<html>` naming the frame shown, which toets reads to take a snapshot. */
+export const FRAME_ATTRIBUTE = 'data-toets-frame';
+
 /**
  * The mirror page itself, loaded once per test. `toetsMirror(n)` shows frame `n`: it loads the
  * frame's screenshot (over HTTP, so the trace stores it once) and pseudo-DOM (through a binding,
- * so it is no request in the trace's Network tab), swaps both in and resolves once they are
- * painted, so the snapshot Playwright takes after the call shows the new screen. Frames are
- * numbered in the order they are taken: a frame older than the newest one asked for is never
- * painted, so a late update can not paint over a newer screen. It never rejects: it resolves to
- * `true`, or to why the frame could not be shown.
+ * so it is no request in the trace's Network tab), swaps both in, sets {@link FRAME_ATTRIBUTE} to
+ * `n` and resolves once they are painted, so a snapshot Playwright takes after it shows the new
+ * screen. Frames are numbered in the order they are taken: a frame older than the newest one
+ * asked for is never painted, so a late update can not paint over a newer screen. It never
+ * rejects: it resolves to `true`, or to why the frame could not be shown.
  *
  * The page also replays the app's console and network (`mirror-replay.ts`): it polls
  * `bindings.events` for events and replays each batch at once, in order, and calls
@@ -65,6 +68,7 @@ window.toetsMirror = async (n) => {
     tree.innerHTML = html;
     document.querySelector('.toets-screen').replaceWith(image);
     document.querySelector('.toets-tree').replaceWith(tree);
+    document.documentElement.setAttribute('${FRAME_ATTRIBUTE}', String(n));
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     return true;
   };

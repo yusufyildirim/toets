@@ -28,7 +28,7 @@ import {
   type RequestFilter,
 } from '@toets/core';
 import { withExplainedErrors } from './errors.js';
-import { syncMirrorOnFailure } from './mirror.js';
+import { mirrorOf, type AssertionSubject } from './mirror.js';
 
 /** Every toets matcher accepts a per-call timeout (ms); the default is `expect.timeout`. */
 export interface TimeoutOption {
@@ -272,6 +272,22 @@ export const toetsMatchers = {
 };
 
 /**
+ * What each matcher's result rests on, when not the UI tree it read: a native trace shows a
+ * fresh screenshot for pixels and media state even when the tree is unchanged (the OS keyboard
+ * can be on screen without changing the SDK's tree), and a passed network assertion snapshots
+ * the screen already shown (see `Mirror.syncAssertion`).
+ */
+const SUBJECTS: Partial<Record<keyof typeof toetsMatchers, AssertionSubject>> = {
+  toMatchScreenshot: 'pixels',
+  toBePlaying: 'pixels',
+  toBePaused: 'pixels',
+  toHaveMediaState: 'pixels',
+  toHavePosition: 'pixels',
+  toBeOpen: 'pixels',
+  toHaveRequested: 'none',
+};
+
+/**
  * Playwright's `expect` with the toets matchers. Every toets matcher retries until it passes or
  * `expect.timeout` elapses, waiting for app idle first when the SDK provides it.
  */
@@ -287,24 +303,27 @@ function currentTest(): TestInfo | null {
 }
 
 /**
- * The same matchers, with `ToetsError`s they throw explained for Playwright's output. A failed
- * one shows its screen on the mirror page of a native trace, so the trace shows what the
- * assertion saw rather than the screen after the last action.
+ * The same matchers, with `ToetsError`s they throw explained for Playwright's output. In a
+ * native trace, each one shows the screen it saw on the mirror page once it is done, passed or
+ * failed, so its `Expect` step has its own snapshot (see `Mirror.syncAssertion`).
  */
 function explainingErrors<T extends Record<string, (...args: never[]) => Promise<MatchResult>>>(
   matchers: T,
 ): T {
   const out: Record<string, unknown> = {};
   for (const [name, matcher] of Object.entries(matchers)) {
+    const subject = SUBJECTS[name as keyof typeof toetsMatchers] ?? 'tree';
     out[name] = async function (this: ExpectMatcherState, ...args: never[]) {
+      const mirror = mirrorOf(currentTest());
+      const mark = mirror?.mark() ?? 0;
       let result: MatchResult;
       try {
         result = await withExplainedErrors(() => matcher.apply(this, args));
       } catch (e) {
-        await syncMirrorOnFailure(currentTest());
+        await mirror?.syncAssertion({ mark, failed: true, subject });
         throw e;
       }
-      if (result.pass === this.isNot) await syncMirrorOnFailure(currentTest());
+      await mirror?.syncAssertion({ mark, failed: result.pass === this.isNot, subject });
       return result;
     };
   }

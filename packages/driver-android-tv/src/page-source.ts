@@ -48,6 +48,8 @@ const parser = new XMLParser({
  * - `editable`: an enabled `EditText`. `value` is its text, `''` while Android shows the hint
  *   (`showing-hint`, the hint is reported as the text); `secure` is `password`, whose text
  *   Android already reports as one `•` per character.
+ * - `viewport`: the root's `width` and `height`, else the extent of its children (a
+ *   `uiautomator dump`), with `pixelRatio: 1`: bounds are screen pixels, like screenshots.
  */
 export function parsePageSource(xml: string, opts: PageSourceOptions = {}): UITree {
   const testIdAttribute = opts.testIdAttribute ?? 'resource-id';
@@ -123,7 +125,9 @@ export function parsePageSource(xml: string, opts: PageSourceOptions = {}): UITr
     return result;
   };
 
-  return { root: build(hierarchy, 'r'), viewport };
+  // UiAutomator bounds are screen pixels, like the screenshot: `pixelRatio: 1`, so a viewport
+  // derived from what is on screen (a dialog's extent, without the root's size) scales nothing.
+  return { root: build(hierarchy, 'r'), viewport: { ...viewport, pixelRatio: 1 } };
 }
 
 /** Finds the node a ref was issued for, or `null` when it is gone or now a different element. */

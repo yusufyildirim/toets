@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import {
   defineConfig as playwrightDefineConfig,
   type PlaywrightTestConfig,
+  type PlaywrightWorkerOptions,
   type Project,
   type ReporterDescription,
 } from '@playwright/test';
@@ -97,7 +98,20 @@ export interface ToetsProjectConfig {
   readonly device: { readonly model?: string; readonly osVersion?: string };
   readonly devices: DeviceSelection | undefined;
   readonly options: ToetsOptions;
+  /**
+   * Playwright's `screenshot` option on a device project, which toets takes from the device:
+   * `defineConfig` moves it here and turns Playwright's own off there (as `{ mode: 'off' }`, so a
+   * plain `'off'` from a file's `test.use` still means off), so Playwright never captures the
+   * mirror page (see `./screenshot.ts`). Unset on web, which keeps Playwright's.
+   */
+  readonly screenshot?: PlaywrightWorkerOptions['screenshot'];
 }
+
+/**
+ * Playwright's `screenshot` on device projects: off, in the object form, which tells it apart
+ * from a plain `'off'` a file sets with `test.use` (see `deviceScreenshotMode`).
+ */
+const DEVICE_SCREENSHOT = { mode: 'off' } as const;
 
 /** Keys of a Playwright `Project` passed through unchanged (`use` is merged separately). */
 const PROJECT_KEYS = [
@@ -285,22 +299,34 @@ function withParityReporter(
  * OS suffix, so baselines match across machines; a top-level or project value wins. The toets
  * device session is prepended to `globalSetup`: it keeps `managed` devices warm for the
  * Playwright session (see `devices: { mode: 'managed', reuse }`) and stops them when it ends.
+ * On device projects, toets takes Playwright's `screenshot` option (top-level or project `use`)
+ * and captures from the device; Playwright's own is turned off there.
  */
 export function defineConfig(config: ToetsConfig): PlaywrightTestConfig {
   const { app, toets, keyboards, parityReport, projects, reporter, ...playwright } = config;
   const merged = projects?.map((project) => {
     const target = (project.use as { toets?: ToetsProjectConfig } | undefined)?.toets;
     if (!target) return project;
+    // Device screenshots come from the device, not from Playwright's capture of the mirror page.
+    const screenshot =
+      target.platform === 'web'
+        ? undefined
+        : (project.use?.screenshot ?? playwright.use?.screenshot);
     const resolved: ToetsProjectConfig = {
       ...target,
       app: { ...app?.[KEY_OF[target.platform]], ...target.app },
       options: mergeOptions(toets ?? {}, target.options),
+      ...(screenshot === undefined ? {} : { screenshot }),
     };
     return {
       ...project,
       snapshotPathTemplate:
         project.snapshotPathTemplate ?? config.snapshotPathTemplate ?? SNAPSHOT_PATH_TEMPLATE,
-      use: { ...project.use, toets: resolved },
+      use: {
+        ...project.use,
+        ...(target.platform === 'web' ? {} : { screenshot: DEVICE_SCREENSHOT }),
+        toets: resolved,
+      },
     };
   });
   return playwrightDefineConfig({

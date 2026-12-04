@@ -124,6 +124,8 @@ export class AndroidTvDriver implements Driver {
   private readonly keyHolder: KeyHolder;
   private readonly reversedPorts = new Set<number>();
   private readonly driverLogs: LogEntry[] = [];
+  /** What the latest `tree` (and so `query` and `focused`) read. */
+  private latestTree: UITree | null = null;
   private readonly journal: DeviceJournal;
   private launchTarget: LaunchTarget | undefined;
   private session: AppiumSession | undefined;
@@ -541,10 +543,15 @@ export class AndroidTvDriver implements Driver {
   /** One page-source round trip; `query` and `focused` are computed from it on the host. */
   async tree(): Promise<UITree> {
     const source = await this.requireSession().getPageSource();
-    return parsePageSource(
+    this.latestTree = parsePageSource(
       source,
       this.options.testIdAttribute ? { testIdAttribute: this.options.testIdAttribute } : {},
     );
+    return this.latestTree;
+  }
+
+  lastTree(): UITree | null {
+    return this.latestTree;
   }
 
   async press(key: Key, opts?: PressOptions): Promise<void> {

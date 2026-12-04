@@ -50,6 +50,8 @@ export class Target {
   private session: SdkSession | null = null;
   /** Set while the app reconnects after its session closed (a reload); reads wait for it. */
   private reconnecting: Promise<unknown> | null = null;
+  /** The tree behind the latest read, when known, and how many reads there were. */
+  private latest: { tree: UITree | null; reads: number } = { tree: null, reads: 0 };
 
   constructor(
     readonly driver: Driver,
@@ -152,18 +154,46 @@ export class Target {
     return mark(root);
   }
 
+  /**
+   * How many reads (`tree`, `query`, `focused`) this target made. A count that moved since a
+   * mark means {@link lastTree} is what the reads since then saw.
+   */
+  get reads(): number {
+    return this.latest.reads;
+  }
+
+  /**
+   * The tree the latest read was computed from: the SDK's, or the driver's when it exposes it
+   * (`Driver.lastTree`). `null` when unknown. Never reads the device.
+   */
+  lastTree(): UITree | null {
+    return this.latest.tree;
+  }
+
+  private saw<T>(tree: UITree | null, result: T): T {
+    this.latest = { tree, reads: this.latest.reads + 1 };
+    return result;
+  }
+
+  private sawDriver<T>(result: T): T {
+    return this.saw(this.driver.lastTree?.() ?? null, result);
+  }
+
   async tree(): Promise<UITree> {
-    return (await this.sdkTree()) ?? (await this.driver.tree());
+    const tree = (await this.sdkTree()) ?? (await this.driver.tree());
+    return this.saw(tree, tree);
   }
 
   async query(chain: SelectorChain): Promise<readonly ElementSnapshot[]> {
     const tree = await this.sdkTree();
-    return tree ? evaluateChain(tree, chain) : await this.driver.query(chain);
+    if (tree) return this.saw(tree, evaluateChain(tree, chain));
+    return this.sawDriver(await this.driver.query(chain));
   }
 
   async focused(): Promise<ElementSnapshot | null> {
     const tree = await this.sdkTree();
-    return tree ? focusedIn(tree) : await this.driver.focused();
+    if (tree) return this.saw(tree, focusedIn(tree));
+    return this.sawDriver(await this.driver.focused());
   }
 
   /** Media state from the SDK; `undefined` when the `media` domain is unavailable. */

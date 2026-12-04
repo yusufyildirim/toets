@@ -44,7 +44,7 @@ import {
 } from './options.js';
 import { keyError, RemoteImpl } from './remote.js';
 import { describeIdle, retry, type RetryResult } from './retry.js';
-import { createScreenshot, maskPng } from './screenshot.js';
+import { createScreenshot, maskPng, screenshotWidth } from './screenshot.js';
 import { DOMAIN_CAPABILITIES, SDK_CAPABILITIES, Target } from './target.js';
 import { renderTextSnapshot } from './text-snapshot.js';
 
@@ -292,7 +292,7 @@ export class AppRuntime implements RuntimeContext {
       }
       for (const el of await impl.resolve()) if (el.visible) rects.push(el.bounds);
     }
-    const width = tree.viewport.width;
+    const width = screenshotWidth(png, tree.viewport);
     return { png: maskPng(png, rects, width), viewportWidth: width };
   }
 

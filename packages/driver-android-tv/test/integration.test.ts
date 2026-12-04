@@ -124,7 +124,7 @@ describe.skipIf(!serial)('android-tv driver on a real emulator', () => {
 
   it('maps the page source to snapshots', async () => {
     const tree = await timed('tree', () => driver.tree());
-    expect(tree.viewport).toEqual({ width: 1920, height: 1080 });
+    expect(tree.viewport).toEqual({ width: 1920, height: 1080, pixelRatio: 1 });
 
     const focused = await timed('focused', () => driver.focused());
     expect(focused).toMatchObject({

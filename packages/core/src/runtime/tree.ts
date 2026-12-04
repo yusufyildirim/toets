@@ -139,11 +139,18 @@ function intersects(a: Rect, viewport: { width: number; height: number }): boole
 /**
  * Converts an SDK tree into the core tree shape: descendant text is concatenated from visible
  * nodes, `focusWithin` and `busy` propagate up and visibility requires visible ancestors.
- * `viewport` is the one reported with the tree (default: the root's size).
+ * `viewport` is the one reported with the tree (default: the root's size), with its
+ * `pixelRatio` when the SDK reports a positive one.
  */
 export function protocolToTree(root: ProtocolNode, reported?: Viewport): UITree {
-  const viewport = reported
-    ? { width: reported.width, height: reported.height }
+  const viewport: UITree['viewport'] = reported
+    ? {
+        width: reported.width,
+        height: reported.height,
+        ...(reported.pixelRatio !== undefined && reported.pixelRatio > 0
+          ? { pixelRatio: reported.pixelRatio }
+          : {}),
+      }
     : { width: root.bounds.width, height: root.bounds.height };
   const convert = (node: ProtocolNode, parentVisible: boolean): UINode => {
     const visible =
