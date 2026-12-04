@@ -10,4 +10,4 @@ export {
   type FakeSdkHostOptions,
   type FakeSdkSessionOptions,
 } from './fake-sdk.js';
-export { FakeMockServer } from './fake-mock.js';
+export { FakeMockServer, type FakeExchangeOutcome } from './fake-mock.js';

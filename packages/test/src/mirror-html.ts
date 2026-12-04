@@ -3,19 +3,30 @@
  * trace viewer and UI mode can show it. Pure functions, no browser.
  */
 import { normalizeText, type UINode, type UITree } from '@toets/core';
+import type { ReplayBindings } from './mirror-replay.js';
 
 /** Tag of every UI tree node in the pseudo-DOM: a custom element has no ARIA role. */
 export const NODE_TAG = 'toets-node';
 
+/** Name of the binding the mirror page gets a frame's pseudo-DOM from. */
+export const FRAME_BINDING = '__toetsMirrorFrame';
+
 /**
  * The mirror page itself, loaded once per test. `toetsMirror(n)` shows frame `n`: it loads the
- * frame's screenshot and pseudo-DOM, swaps both in and resolves once they are painted, so the
- * snapshot Playwright takes after the call shows the new screen. Frames are numbered in the order
- * they are taken: a frame older than the newest one asked for is never painted, so a late update
- * can not paint over a newer screen. It never rejects: it resolves to `true`, or to why the frame
- * could not be shown.
+ * frame's screenshot (over HTTP, so the trace stores it once) and pseudo-DOM (through a binding,
+ * so it is no request in the trace's Network tab), swaps both in and resolves once they are
+ * painted, so the snapshot Playwright takes after the call shows the new screen. Frames are
+ * numbered in the order they are taken: a frame older than the newest one asked for is never
+ * painted, so a late update can not paint over a newer screen. It never rejects: it resolves to
+ * `true`, or to why the frame could not be shown.
+ *
+ * The page also replays the app's console and network (`mirror-replay.ts`): it polls
+ * `bindings.events` for events and replays each batch at once, in order, and calls
+ * `bindings.done` with each request once its response ended or failed (or it could not be
+ * sent). Console entries and page errors come from a script named `app`, so the Console tab shows
+ * them as `app:1`.
  */
-export function mirrorShell(title: string): string {
+export function mirrorShell(title: string, bindings: ReplayBindings): string {
   return `<!doctype html>
 <html>
 <head>
@@ -45,7 +56,7 @@ window.toetsMirror = async (n) => {
     image.alt = '';
     image.src = '/frames/' + n + '.png';
     const [html] = await Promise.all([
-      fetch('/frames/' + n + '.html').then((r) => (r.ok ? r.text() : Promise.reject(new Error('HTTP ' + r.status)))),
+      window.${FRAME_BINDING}(n).then((h) => (typeof h === 'string' ? h : Promise.reject(new Error('frame ' + n + ' is gone')))),
       image.decode(),
     ]);
     if (n !== newest) return 'a newer frame is shown';
@@ -60,6 +71,47 @@ window.toetsMirror = async (n) => {
   const timeout = new Promise((r) => setTimeout(() => r('timed out'), 10000));
   return Promise.race([show(), timeout]).catch((e) => String(e && e.message || e));
 };
+const replayLog = (0, eval)('(function (level, text) {\\n  console[level](text);\\n})\\n//# sourceURL=app');
+const replayError = (0, eval)('(function (name, message, stack) {\\n  const error = new Error(message);\\n  error.name = name;\\n  error.stack = stack;\\n  if (typeof reportError === "function") reportError(error);\\n  else setTimeout(() => { throw error; });\\n})\\n//# sourceURL=app');
+const LEVELS = { debug: 'debug', info: 'info', warn: 'warn', error: 'error' };
+const bytes = (e) => {
+  if (e.body === null) return undefined;
+  if (e.bodyEncoding !== 'base64') return new TextEncoder().encode(e.body);
+  if (typeof Uint8Array.fromBase64 === 'function') return Uint8Array.fromBase64(e.body);
+  const binary = atob(e.body);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+};
+const request = (e) => {
+  const headers = new Headers();
+  for (const [name, value] of e.headers) {
+    try { headers.append(name, value); } catch {}
+  }
+  return new Request(e.url, { method: e.method, headers, body: bytes(e), cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'manual' });
+};
+(async () => {
+  const next = window.${bindings.events};
+  const done = window.${bindings.done};
+  if (typeof next !== 'function' || typeof done !== 'function') return;
+  const report = (id, sent) => { try { done(id, sent).catch(() => {}); } catch {} };
+  for (;;) {
+    let batch;
+    try { batch = await next(); } catch { return; }
+    if (!Array.isArray(batch)) return;
+    for (const e of batch) {
+      try {
+        if (e.kind === 'log') replayLog(LEVELS[e.level] || 'log', e.text);
+        else if (e.kind === 'error') replayError(e.name, e.message, e.stack);
+        else if (e.kind === 'request') {
+          let r;
+          try { r = request(e); } catch { report(e.id, false); continue; }
+          fetch(r).then((res) => res.arrayBuffer()).catch(() => {}).then(() => report(e.id, true));
+        }
+      } catch {}
+    }
+  }
+})();
 </script>
 </body>
 </html>

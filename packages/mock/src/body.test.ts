@@ -44,7 +44,12 @@ describe('decodeBody', () => {
   ];
   it.each(cases)('removes content-encoding %s', (encoding, bytes) => {
     const decoded = decodeBody(BodyCapture.of(bytes, 1024), encoding, 1024);
-    expect(decoded).toEqual({ text: '{"a":1}', encoding: 'utf8', decodedSize: 7 });
+    expect(decoded).toEqual({
+      text: '{"a":1}',
+      encoding: 'utf8',
+      decodedSize: 7,
+      compressed: false,
+    });
   });
 
   it('keeps raw bytes when the capture is truncated or the coding is unknown or broken', () => {
@@ -52,11 +57,26 @@ describe('decodeBody', () => {
     const truncated = decodeBody(BodyCapture.of(gz, 5), 'gzip', 5);
     expect(truncated.encoding).toBe('base64');
     expect(truncated.decodedSize).toBeNull();
-    expect(decodeBody(BodyCapture.of(json, 64), 'compress', 64).decodedSize).toBeNull();
-    expect(decodeBody(BodyCapture.of(json, 64), 'gzip', 64).text).toBe('{"a":1}');
+    expect(truncated.compressed).toBe(true);
+    expect(decodeBody(BodyCapture.of(json, 64), 'compress', 64)).toMatchObject({
+      decodedSize: null,
+      compressed: true,
+    });
+    expect(decodeBody(BodyCapture.of(json, 64), 'gzip', 64)).toMatchObject({
+      text: '{"a":1}',
+      compressed: true,
+    });
+    // Inflating past the recording limit fails too: the gzip bytes stay as they are.
+    const big = decodeBody(BodyCapture.of(gz, 64), 'gzip', 64);
+    expect(big).toMatchObject({ encoding: 'base64', compressed: true });
+    expect(Buffer.from(big.text ?? '', 'base64')).toEqual(gz);
+    expect(decodeBody(BodyCapture.of(json, 64), null, 64).compressed).toBe(false);
   });
 
   it('treats identity as no encoding', () => {
-    expect(decodeBody(BodyCapture.of(json, 64), 'identity', 64).decodedSize).toBe(7);
+    expect(decodeBody(BodyCapture.of(json, 64), 'identity', 64)).toMatchObject({
+      decodedSize: 7,
+      compressed: false,
+    });
   });
 });

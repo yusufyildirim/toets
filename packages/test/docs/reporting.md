@@ -55,7 +55,7 @@ toets shows the device screen on a hidden page of a headless Chromium, the mirro
 - **Pick locator gives toets locators.** The tree's elements carry only the test ID (in `testIdAttribute`) and their text, so picked locators are `getByTestId(...)` and `getByText(...)`, which work on every platform. State is in `data-toets-*` attributes (`data-toets-focused`, `data-toets-disabled`, ...), never in roles or labels.
 - **What a snapshot shows.** An action's snapshot is the screen once it finished. Actions toets runs inside another (the presses of `pressUntilFocused`, the keys of a `fill`) show their parent's screen; actions inside your own `test.step` or page object method are top-level and each show their own. An assertion shows the screen of the action before it, unless it fails: a failed toets action or assertion shows the screen at the failure, and any other failure (a plain `expect`, a thrown error, a timeout) ends the trace on the screen the test stopped on.
 - **Evaluate steps.** Each sync is an `Evaluate` call on the mirror page, listed under its action, and the page loads once per test (a `Navigate` step in Before Hooks).
-- **Costs.** One screenshot and one tree per top-level action while the trace records, and about 0.7 MB per action at 1920x1080. Prefer `on-first-retry` or `retain-on-failure` over `on` outside UI mode. No trace recording, no mirror page: nothing changes in an untraced run.
+- **Costs.** One screenshot and one tree per top-level action while the trace records, and about 0.7 MB per action at 1920x1080, plus the [console and network](#console-and-network) the test produced. Prefer `on-first-retry` or `retain-on-failure` over `on` outside UI mode. No trace recording, no mirror page: nothing changes in an untraced run.
 - **Needs Playwright's Chromium.** The mirror page runs in the Chromium of the `playwright` package (`npx playwright install chromium`, also on CI), launched once per worker with none of your `launchOptions` or context options. Without it the test runs on and gets a `warning` annotation (`trace: no mirror page, Playwright's Chromium is not installed ...`); the trace then has steps and attachments only.
 - **Playwright's `screenshot` captures the mirror page** while a trace records, as Playwright takes it: when the test function ends, before toets's teardown. It shows the screen after the last toets action, or at a failed toets action or assertion; after any other failure it can be a step behind, so the failure dump's `toets-screenshot` is the screen to trust. Without a trace it has no effect; use `steps` and the failure dump.
 - **Not in Playwright Inspector.** Under `PWDEBUG=1` toets starts no mirror page, so Inspector does not step through it.
@@ -70,6 +70,26 @@ export default defineConfig({
   projects: [platforms.tvOS()],
 });
 ```
+
+### Console and network
+
+The mirror page also replays what the app logs and sends as it happens, so the trace's Console and Network tabs fill in at the right place in the timeline, as on web. Each source needs the toets part that sees it; without it the tab stays empty:
+
+| Tab     | Source                                                                         | Shows                                                                                                                                  |
+| ------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
+| Console | the in-app SDK's `logs` domain ([SDK](../../core/docs/sdk.md))                 | each `console` call of the app, from `app:1`; an uncaught error or unhandled rejection as a page error with the app's own stack        |
+| Network | the [mock server](../../mock/docs/concepts.md) (`network.mock`), black-box too | each request sent through `mockUrl`, with its start, duration, status, headers and body, answered or failed when the app's request was |
+
+Each exchange becomes a request of the mirror page that a route holds until the app's exchange ends, so it is no copy of the wire. `toets-network.har` and `toets-logs` stay the exact record:
+
+- **Only what toets sees.** Requests that bypass `mockUrl` (a player's media segments, a native SDK's own client) are not in the trace, nor are device logs (logcat, the simulator log): those are in `toets-logs`.
+- **Headers.** Requests lack what browsers do not let a page send (`Cookie`, `Host`, `User-Agent`, ...) and carry Chromium's own (`Accept-Language`, `sec-ch-ua`, `Accept` when the app sent none). Response bodies are decoded, without `content-encoding`; one the mock server could not decode (`bodyCompressed`) is left out.
+- **Rows read like a browser's.** Every request is marked fulfilled by a route. A redirect shows its status without its `Location` (the app's next request is a row of its own). Chromium logs `Failed to load resource` for each failed or 4xx/5xx request, as on web. A request still in flight when the test ends shows as aborted.
+- **Logs from before the SDK connects** (app start, a first fetch) wait in the SDK and arrive together once it connects, so the console shows them at that point. `toets-logs` keeps each entry's own timestamp.
+- **The mirror page is in the Network tab too:** its document and screenshots, from `127.0.0.1`, under All and Image.
+- **Limits per test:** the first 5000 app log entries and 1000 requests; audio and video bodies, and request and response bodies past 50 MB in total, are left out. A cut adds a `warning` annotation.
+- **Network needs DOM snapshots.** Playwright records network only with DOM snapshots on, so `trace: { snapshots: false }` (or `snapshots: { dom: false }`) records no network, as on web. The console is still replayed when the trace shows the mirror page at all: with `screenshots` on, or another snapshot kind (`aria`, `screen`).
+- **Secrets travel with the trace.** Headers and bodies (tokens, `Authorization`) are in it, as in web traces and `toets-network.har`: share traces like those.
 
 ## Parity matrix
 
@@ -93,5 +113,6 @@ Configure with `parityReport: { outputFile, summary }` (`outputFile` is relative
 
 - **A running device keeps its window.** `headless` applies when toets boots the device; a warm emulator is adopted only with the same window mode (others are stopped and booted again), and an `external` device stays as it is. tvOS always shows the Simulator window: XCUITest's headless mode would quit the Simulator app and every other simulator window with it.
 - **Video costs device time.** Recording runs on the device during the test; prefer `retain-on-failure` or `on-first-retry` over `on`.
+- **An empty Network tab is not an idle app.** Native traces show only traffic through the mock server: check that every client in the app uses `mockUrl` before reading the tab as complete.
 - **A native snapshot is a picture, not the app.** Text the tree does not report (an image's words, a video frame) is in the screenshot but cannot be picked, and a highlighted element sits where the tree says it is, which is where the driver presses.
 - **`--reporter` replaces the config's reporters.** Passing `--reporter=list` on the command line replaces every configured reporter, including the parity reporter. Configure reporters in the config file instead.

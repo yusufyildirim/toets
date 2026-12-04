@@ -23,8 +23,10 @@ import {
   mirrorUnavailable,
   setMirror,
   traceRecords,
+  traceRecordsNetwork,
   type TraceOption,
 } from './mirror.js';
+import { MirrorReplay } from './mirror-replay.js';
 import { requiredCapabilities, requiresSkipReason } from './requires.js';
 import { serialGroupOf } from './serial.js';
 import { startVideo } from './video.js';
@@ -269,7 +271,8 @@ async function openMirror(
   if (platform === 'web') return undefined;
   if (!traceRecords(opts.trace, opts.testInfo) || inspectorActive()) return undefined;
   try {
-    const page = await host.open(platform, Object.keys(opts.contextOptions ?? {}));
+    const replay = new MirrorReplay(traceRecordsNetwork(opts.trace), opts.warn);
+    const page = await host.open(platform, Object.keys(opts.contextOptions ?? {}), replay);
     const mirror = new Mirror(page, runtime, opts.testIdAttribute, opts.warn);
     if (opts.continued) await mirror.sync('step');
     return mirror;

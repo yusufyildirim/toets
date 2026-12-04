@@ -6,8 +6,9 @@
  * screenshot, with the UI tree as a transparent pseudo-DOM on top (`mirror-html.ts`). After each
  * action (and a failed assertion) toets updates the page with one `page.evaluate`, so
  * Playwright's own tracing takes the before/after snapshots, the filmstrip and the live view,
- * and Pick locator works on elements toets can select. Public Playwright API only: the trace
- * format stays Playwright's business.
+ * and Pick locator works on elements toets can select. The page also replays the app's console
+ * and mock server traffic as they happen (`mirror-replay.ts`), for the Console and Network tabs.
+ * Public Playwright API only: the trace format stays Playwright's business.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -22,7 +23,8 @@ import type {
   TestInfo,
 } from '@playwright/test';
 import { withTimeout, type AppRuntime, type UITree } from '@toets/core';
-import { mirrorShell, mirrorTree } from './mirror-html.js';
+import { FRAME_BINDING, mirrorShell, mirrorTree } from './mirror-html.js';
+import { DRAIN_MS, REPLAY_BINDINGS, type MirrorReplay } from './mirror-replay.js';
 
 /** Playwright's `trace` option: a mode, or `{ mode, snapshots, screenshots, ... }`. */
 export type TraceOption = PlaywrightWorkerOptions['trace'];
@@ -52,9 +54,13 @@ const DEFAULT_VIEWPORT = { width: 1920, height: 1080 };
  * `launchOptions`, `headless` or `channel` (which Playwright Test hands every launch) reaches it.
  * `handleSIGINT` is off as in Playwright Test: Ctrl+C is the runner's. Only `tracesDir` and
  * `artifactsDir` come from Playwright Test, for its tracing and the directories UI mode watches.
+ *
+ * Replayed requests (`mirror-replay.ts`) go from the mirror page to the app's origins and never
+ * leave the browser (a route answers them): web security is off so CORS does not get in their
+ * way.
  */
 const LAUNCH_OPTIONS = {
-  args: [],
+  args: ['--disable-web-security'],
   channel: undefined,
   chromiumSandbox: undefined,
   downloadsPath: undefined,
@@ -116,6 +122,25 @@ function unknownMode(mode: never): false {
   return false;
 }
 
+/** Playwright's trace `snapshots` option: on by default, or `{ dom, aria, screen }`. */
+function snapshotKinds(trace: TraceOption | undefined): {
+  readonly dom: boolean;
+  readonly any: boolean;
+} {
+  const snapshots = typeof trace === 'object' ? trace.snapshots : undefined;
+  if (snapshots === undefined) return { dom: true, any: true };
+  if (typeof snapshots === 'boolean') return { dom: snapshots, any: snapshots };
+  return { dom: !!snapshots.dom, any: !!(snapshots.dom || snapshots.aria || snapshots.screen) };
+}
+
+/**
+ * Whether the trace records network traffic: Playwright records it only with DOM snapshots on
+ * (`snapshots: true`, or `snapshots: { dom: true }`).
+ */
+export function traceRecordsNetwork(trace: TraceOption | undefined): boolean {
+  return snapshotKinds(trace).dom;
+}
+
 /**
  * Whether Playwright records a trace of this attempt, exactly as it decides (UI mode forces
  * `on`), and the trace would show the mirror page (snapshots or screenshots are on).
@@ -125,7 +150,7 @@ export function traceRecords(
   testInfo: Pick<TestInfo, 'retry'>,
 ): boolean {
   if (!trace) return false;
-  if (typeof trace === 'object' && trace.snapshots === false && trace.screenshots === false) {
+  if (typeof trace === 'object' && !snapshotKinds(trace).any && trace.screenshots === false) {
     return false;
   }
   const raw = typeof trace === 'string' ? trace : trace.mode;
@@ -232,10 +257,16 @@ class FrameServer {
     this.files.delete(path);
   }
 
-  /** Serves frame `n` (its screenshot and pseudo-DOM). */
+  /** Serves frame `n`: its screenshot over HTTP, its pseudo-DOM through {@link frameHtml}. */
   putFrame(n: number, png: Uint8Array, html: string): void {
     this.put(`/frames/${n}.png`, 'image/png', png);
     this.put(`/frames/${n}.html`, 'text/html; charset=utf-8', html);
+  }
+
+  /** The pseudo-DOM of frame `n`, or `null` once it was dropped. */
+  frameHtml(n: unknown): string | null {
+    const body = this.files.get(`/frames/${String(n)}.html`)?.body;
+    return typeof body === 'string' ? body : null;
   }
 
   dropFrame(n: number): void {
@@ -257,7 +288,10 @@ class FrameServer {
       return;
     }
     const file = path.startsWith('/mirror/')
-      ? { type: 'text/html; charset=utf-8', body: mirrorShell(`toets mirror: ${path.slice(8)}`) }
+      ? {
+          type: 'text/html; charset=utf-8',
+          body: mirrorShell(`toets mirror: ${path.slice(8)}`, REPLAY_BINDINGS),
+        }
       : this.files.get(path);
     if (!file) {
       res.writeHead(404).end();
@@ -322,9 +356,13 @@ export class MirrorHost {
    * A fresh context and page for one test: each test's trace starts clean (a context kept
    * across tests carries its network resources and last screen into the next trace). Every
    * context option is passed explicitly; `extraOptionKeys` are the keys of the user's
-   * `contextOptions`, so those are cleared too.
+   * `contextOptions`, so those are cleared too. `replay` is installed before the page loads.
    */
-  async open(platform: string, extraOptionKeys: readonly string[]): Promise<MirrorPage> {
+  async open(
+    platform: string,
+    extraOptionKeys: readonly string[],
+    replay: MirrorReplay,
+  ): Promise<MirrorPage> {
     // Chromium first: without it there is nothing to serve frames to.
     const browser = await this.launch();
     const server = await this.frameServer();
@@ -337,12 +375,15 @@ export class MirrorHost {
     } as unknown as BrowserContextOptions);
     try {
       const page = await context.newPage();
+      await page.exposeFunction(FRAME_BINDING, (n: unknown) => server.frameHtml(n));
+      await replay.install(page, server.origin);
       // Its own timeout: Playwright Test gives every context the user's `navigationTimeout`.
       await page.goto(`${server.origin}/mirror/${encodeURIComponent(platform)}`, {
         timeout: LAUNCH_TIMEOUT_MS,
       });
-      return new MirrorPage(this, server, context, page);
+      return new MirrorPage(this, server, context, page, replay);
     } catch (e) {
+      await replay.close(0);
       await withTimeout(context.close(), CLOSE_MAX_MS, undefined).catch(() => {});
       throw e;
     }
@@ -377,6 +418,8 @@ export class MirrorPage {
     private readonly server: FrameServer,
     private readonly context: BrowserContext,
     private readonly page: Page,
+    /** The page's console and network replay. */
+    readonly replay: MirrorReplay,
   ) {}
 
   get isClosed(): boolean {
@@ -421,13 +464,16 @@ export class MirrorPage {
 
   /**
    * Closes the page, then its context, within `timeoutMs` (see {@link mirrorCloseBudget}):
-   * closing the context writes its trace chunk. The page goes first so Playwright finds no page
-   * for the page snapshot in `error-context.md`: the failure dump has the screen, in toets terms.
+   * closing the context writes its trace chunk. The replay goes first (it takes a quarter of the
+   * budget at most), so the page shows the console and requests the test ended with. The page
+   * goes before its context so Playwright finds no page for the page snapshot in
+   * `error-context.md`: the failure dump has the screen, in toets terms.
    */
   async close(timeoutMs: number = CLOSE_MAX_MS): Promise<void> {
     if (this.closed) return;
     this.closed = true;
     const closing = (async () => {
+      await this.replay.close(Math.min(DRAIN_MS, timeoutMs / 4));
       await this.page.close().catch(() => {});
       await this.context.close().catch(() => {});
     })();
@@ -464,12 +510,26 @@ export class Mirror {
   /** The last update was for a failed assertion: the test's final screen is already shown. */
   private failureShown = false;
 
+  /** Stops the console and network replay. */
+  private readonly unsubscribe: () => void;
+
+  /** Starts replaying the app's console and mock server traffic on the page. */
   constructor(
     private readonly page: MirrorPage,
     private readonly runtime: AppRuntime,
     private readonly testIdAttribute: string,
     private readonly warn: (message: string) => void,
-  ) {}
+  ) {
+    const replay = page.replay;
+    const stopLogs = runtime.onLog((entry) => replay.log(entry));
+    const stopExchanges = replay.network
+      ? runtime.onExchange((event) => replay.exchange(event))
+      : () => {};
+    this.unsubscribe = () => {
+      stopLogs();
+      stopExchanges();
+    };
+  }
 
   /**
    * Shows the current screen. Resolves to the screenshot it showed (reused for step
@@ -507,8 +567,9 @@ export class Mirror {
     if (!this.failureShown) await this.sync('failure', timeoutMs);
   }
 
-  /** Closes the page within `timeoutMs` (see {@link mirrorCloseBudget}). */
+  /** Stops the replay and closes the page within `timeoutMs` (see {@link mirrorCloseBudget}). */
   close(timeoutMs?: number): Promise<void> {
+    this.unsubscribe();
     return this.page.close(timeoutMs);
   }
 

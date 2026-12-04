@@ -10,6 +10,7 @@
 export {
   createMockServer,
   mockServerFactory,
+  type MockExchangeEvent,
   type MockServer,
   type MockServerOptions,
 } from './server.js';

@@ -105,9 +105,14 @@ export class FakeTvApp extends FakeDriver {
       );
     }
     this.keyHandlers.set('SELECT', (focused, d) => {
-      if (focused?.startsWith('card_')) d.setScreen(details(`Movie ${focused.slice(5)}`));
+      if (!focused?.startsWith('card_')) return;
+      d.setScreen(details(`Movie ${focused.slice(5)}`));
+      if (process.env.TOETS_SMOKE_MODE === 'replay') openedDetails(focused.slice(5));
     });
-    this.keyHandlers.set('BACK', (_f, d) => d.setScreen(home()));
+    this.keyHandlers.set('BACK', (_f, d) => {
+      d.setScreen(home());
+      if (process.env.TOETS_SMOKE_MODE === 'replay') leftDetails();
+    });
     this.keyHandlers.set('PLAY_PAUSE', () => {
       const session = registry.host?.session;
       if (!session) return;
@@ -149,6 +154,67 @@ export class FakeTvApp extends FakeDriver {
     this.setScreen(opts.payload.state === 'details' ? details('Movie 1') : home());
     if (opts.payload.mockUrl) registry.mock?.record({ url: `${opts.payload.mockUrl}/api/home` });
   }
+}
+
+/** What the app logs through the SDK, as the toets SDK sends it. */
+function appLog(level: 'info' | 'warn' | 'error', message: string, stack?: string): void {
+  registry.host?.session?.notify('logs.entry', {
+    level,
+    message,
+    timestamp: Date.now(),
+    ...(stack ? { kind: 'uncaught' as const, stack } : { kind: 'console' as const }),
+  });
+}
+
+/**
+ * Opening details (`replay` mode): logs, then loads the details (answered after 150ms), posts
+ * an event, fails to load recommendations and starts a poll that never ends.
+ */
+function openedDetails(id: string): void {
+  appLog('info', `open details ${id}`);
+  const mock = registry.mock;
+  if (!mock) return;
+  const details = mock.begin({
+    url: `https://api.example.com/v1/details/${id}?lang=en`,
+    headers: { accept: 'application/json', authorization: 'Bearer fake', host: 'localhost:9400' },
+  });
+  setTimeout(
+    () =>
+      details.finish({
+        headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' },
+        body: JSON.stringify({ id, title: `Movie ${id}` }),
+      }),
+    150,
+  );
+  mock
+    .begin({
+      method: 'POST',
+      url: 'https://api.example.com/v1/events',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ event: 'details', id }),
+    })
+    .finish({ status: 204, statusText: 'No Content' });
+  mock
+    .begin({ url: 'https://api.example.com/v1/recommendations' })
+    .finish({ error: { code: 'MOCK_UPSTREAM_UNREACHABLE', message: 'connect ECONNREFUSED' } });
+  mock.begin({ url: 'https://api.example.com/v1/poll' });
+}
+
+/**
+ * Leaving details (`replay` mode): a warning, an uncaught error with a Hermes stack, and a
+ * request answered at once, right before the test ends.
+ */
+function leftDetails(): void {
+  appLog('warn', 'leaving details');
+  appLog(
+    'error',
+    'Uncaught TypeError: boom',
+    'TypeError: boom\n    at render (index.bundle:10:3)\n    at commit (index.bundle:20:5)',
+  );
+  appLog('info', 'left details');
+  registry.mock
+    ?.begin({ method: 'POST', url: 'https://api.example.com/v1/bye', body: 'bye' })
+    .finish({ headers: { 'Content-Type': 'text/plain' }, body: 'see you' });
 }
 
 export const WEB_CAPABILITIES: Capability[] = [

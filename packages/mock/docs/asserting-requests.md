@@ -39,11 +39,27 @@ Prefer the retrying matcher over reading `requests()` right after an action: the
 | `response`             | Status, headers and decoded body the app received                           |
 | `id`                   | Same value as the `x-toets-request-id` response header                      |
 
-Bodies above `maxRecordedBodyBytes` (1 MiB) are recorded truncated (`bodyTruncated`) and always forwarded in full.
+Bodies above `maxRecordedBodyBytes` (1 MiB) are recorded truncated (`bodyTruncated`) and always forwarded in full. A response body is recorded without its `content-encoding` (gzip, deflate, br, zstd) when the mock server can decode it; when it can not (truncated, an unknown coding, invalid data, or larger than `maxRecordedBodyBytes` once decoded), `response.bodyCompressed` is `true` and `response.body` holds the bytes as sent.
 
 ## HAR
 
 `MockServer.toHar(filter?)` exports the recorded traffic as HAR 1.2 (open it in browser devtools or any HAR viewer). toets attaches each test's HAR to its report; failed exchanges have `status: 0` or the error status plus `_toets.error`.
+
+## Live exchanges
+
+`MockServer.onExchange(listener)` reports each exchange as it starts (the request was read) and finishes (the response ended, or it failed), with the snapshot `requests()` would return. It returns a function that stops the reports. toets uses it to replay the traffic in native traces ([console and network](../../test/docs/reporting.md#console-and-network)).
+
+```ts
+import { createMockServer } from '@toets/mock';
+
+const server = await createMockServer();
+const stop = server.onExchange(({ type, exchange }) => {
+  if (type === 'finish') console.log(exchange.method, exchange.url, exchange.response?.status);
+});
+// ... run the app ...
+stop();
+await server.close();
+```
 
 ## TV trap
 
