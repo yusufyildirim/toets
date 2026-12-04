@@ -22,7 +22,9 @@ jobs:
         run: sudo xcode-select -s /Applications/Xcode_16.4.app
 
       - name: Ensure the tvOS simulator runtime
-        run: xcrun simctl list runtimes | grep -q tvOS || xcodebuild -downloadPlatform tvOS
+        run: |
+          runtimes=$(xcrun simctl list runtimes)
+          grep -q tvOS <<< "$runtimes" || xcodebuild -downloadPlatform tvOS
 
       - name: Build for the simulator
         run: |

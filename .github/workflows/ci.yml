@@ -40,8 +40,9 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           native=true
-          # When the diff can not be read, run everything rather than skip.
-          if [ "$EVENT" = pull_request ] && files=$(git diff --name-only HEAD^1 HEAD); then
+          # When the diff can not be read, run everything rather than skip. Without renames, a
+          # file moved out of a checked path (packages/x.ts to docs/x.md) lists both paths.
+          if [ "$EVENT" = pull_request ] && files=$(git diff --name-only --no-renames HEAD^1 HEAD); then
             native=false
             while IFS= read -r file; do
               case "$file" in
@@ -188,12 +189,12 @@ jobs:
             args: --project=android-tv-blackbox --shard=2/2
           # The shortest job also proves native traces on a real device: every test traced, and
           # scripts/check-traces.ts fails the job unless each trace shows the device through the
-          # mirror page. Elsewhere traces are recorded only on a retry, and a mirror page that
-          # could not open only warns. Both tree sources: the SDK (fire-tv) and black-box (the
-          # deep link tests again, without the SDK).
+          # mirror page and both projects traced tests. Elsewhere traces are recorded only on a
+          # retry, and a mirror page that could not open only warns. Both tree sources: the SDK
+          # (fire-tv) and black-box (the deep link tests again, without the SDK).
           - name: fire-tv-traced
             args: --project=fire-tv --project=android-tv-blackbox --trace=on deep-links.spec.ts
-            check-traces: true
+            check-traces: --project=fire-tv --project=android-tv-blackbox
     defaults:
       run:
         working-directory: examples/tv-app
@@ -227,12 +228,14 @@ jobs:
         timeout-minutes: 10
         continue-on-error: ${{ !matrix.check-traces }}
       - name: Run Android TV E2E
+        id: e2e
         env:
           TOETS_DEBUG: 1
         run: pnpm e2e ${{ matrix.args }}
+      # Whenever the tests ran, failed or not; not when setup failed before them.
       - name: Check the traces show the device
-        if: ${{ !cancelled() && matrix.check-traces }}
-        run: node scripts/check-traces.ts test-results/results.json
+        if: ${{ !cancelled() && matrix.check-traces && (steps.e2e.outcome == 'success' || steps.e2e.outcome == 'failure') }}
+        run: node scripts/check-traces.ts test-results/results.json ${{ matrix.check-traces }}
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
@@ -290,15 +293,17 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
         working-directory: .
-      - name: Cache CocoaPods
+      - name: Restore CocoaPods
+        id: pods-cache
         if: steps.app-cache.outputs.cache-hit != 'true'
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: ~/Library/Caches/CocoaPods
           key: cocoapods-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'examples/tv-app/package.json') }}
           restore-keys: |
             cocoapods-v1-${{ runner.os }}-${{ runner.arch }}-
-      # On a cache miss both shards build (in parallel, as fast as one); the first saves it.
+      # On a cache miss both shards build (in parallel, as fast as one); the first saves the app
+      # and the pods.
       - name: Build tvOS simulator app (arm64)
         if: steps.app-cache.outputs.cache-hit != 'true'
         env:
@@ -310,6 +315,12 @@ jobs:
         with:
           path: examples/tv-app/dist/tvos/toetsTV.app
           key: ${{ steps.app-key.outputs.value }}
+      - name: Save CocoaPods
+        if: steps.app-cache.outputs.cache-hit != 'true' && steps.pods-cache.outputs.cache-hit != 'true' && strategy.job-index == 0
+        uses: actions/cache/save@v6
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: cocoapods-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'examples/tv-app/package.json') }}
       # The tests run from the sources; only the process reaper (which stops simulators a hard
       # killed run leaves behind) runs built, from @toets/core's dist.
       - name: Build the process reaper
