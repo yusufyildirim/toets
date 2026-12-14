@@ -65,6 +65,54 @@ interface DeepLinkPlan {
   readonly error?: unknown;
 }
 
+/**
+ * The URL host form of `services.address`: a host name or an IP address, IPv6 with or without
+ * brackets. Anything else (a port, a scheme, a path) throws `INVALID_SERVICE_ADDRESS`, so a typo
+ * never silently hands the app `localhost`.
+ * @internal
+ */
+export function serviceHostname(address: string): string {
+  const host = address.includes(':') && !address.startsWith('[') ? `[${address}]` : address;
+  let url: URL | undefined;
+  // `URL` drops what follows a host (`/path`, `?q`, `@user`) instead of failing: refuse it here.
+  // A bracketed IPv6 host ends at its bracket: `[::1]:80` would lose its default port silently.
+  if (host !== '' && !/[\s/\\?#@]/.test(host) && (!host.startsWith('[') || host.endsWith(']'))) {
+    try {
+      url = new URL(`http://${host}`);
+    } catch {
+      url = undefined;
+    }
+  }
+  if (url === undefined || url.port !== '') {
+    throw new ToetsError(
+      'INVALID_SERVICE_ADDRESS',
+      `\`services.address\` is ${JSON.stringify(address)}, which is no host name or IP address.`,
+      {
+        hint: "Give only the host the app reaches this machine at, without scheme or port, e.g. `services: { address: '192.168.1.20' }`. Fixed ports go in `sdk.port` and `mock.port`.",
+        docs: packageDocsLink('test', 'config'),
+      },
+    );
+  }
+  return url.hostname;
+}
+
+/**
+ * `url` with its host replaced by `address` (see {@link serviceHostname}); `url` itself without
+ * an address. Keeps the URL's form: a path, query or fragment stays, and no slash is added.
+ * @internal
+ */
+export function atAddress(url: string, address: string | undefined): string {
+  if (!address) return url;
+  const out = new URL(url);
+  out.hostname = serviceHostname(address);
+  const href = out.href;
+  // `URL` adds `/` to a URL without a path (`ws://localhost:9323?x` → `ws://…:9323/?x`).
+  const hadPath = /^[a-z][a-z\d+.-]*:\/\/[^/?#]*\//i.test(url);
+  if (hadPath || out.pathname !== '/') return href;
+  const slash = href.indexOf('/', out.protocol.length + 2);
+  return href.slice(0, slash) + href.slice(slash + 1);
+}
+
 const SDK_DOMAIN_OF: Partial<Record<Capability, string>> = Object.fromEntries(
   Object.entries(DOMAIN_CAPABILITIES).flatMap(([domain, caps]) => caps.map((c) => [c, domain])),
 );
@@ -80,6 +128,8 @@ export class AppRuntime implements RuntimeContext {
   readonly target: Target;
   readonly mock: MockServerLike | undefined;
   readonly sdkHost: SdkHost | undefined;
+  /** See {@link AppRuntimeOptions.serviceAddress}. */
+  readonly serviceAddress: string | undefined;
   readonly timeouts: Timeouts;
   readonly idle: IdleOptions;
   readonly remote: RemoteOptions;
@@ -113,6 +163,8 @@ export class AppRuntime implements RuntimeContext {
     });
     this.mock = opts.mock;
     this.sdkHost = opts.sdkHost;
+    this.serviceAddress =
+      opts.serviceAddress === undefined ? undefined : serviceHostname(opts.serviceAddress);
     this.timeouts = { ...DEFAULT_TIMEOUTS, ...opts.timeouts };
     this.idle = { ...DEFAULT_IDLE, ...opts.idle };
     this.remote = { ...DEFAULT_REMOTE, ...opts.remote };
@@ -316,8 +368,10 @@ export class AppRuntime implements RuntimeContext {
       const token = this.sdkHost?.issueToken();
       const payload: LaunchPayload = {
         v: 1,
-        ...(this.sdkHost && token ? { sdkUrl: this.sdkHost.url, token } : {}),
-        ...(this.mock ? { mockUrl: this.mock.url } : {}),
+        ...(this.sdkHost && token
+          ? { sdkUrl: atAddress(this.sdkHost.url, this.serviceAddress), token }
+          : {}),
+        ...(this.mock ? { mockUrl: atAddress(this.mock.url, this.serviceAddress) } : {}),
         ...(opts.state !== undefined ? { state: opts.state } : {}),
         ...(opts.flags !== undefined ? { flags: opts.flags } : {}),
       };
@@ -407,9 +461,9 @@ export class AppRuntime implements RuntimeContext {
         : '';
       throw new ToetsError(
         'SDK_NOT_CONNECTED',
-        `The app did not connect to the toets SDK host at ${host.url} within ${timeoutMs}ms.`,
+        `The app did not connect to the toets SDK host at ${atAddress(host.url, this.serviceAddress)} within ${timeoutMs}ms.`,
         {
-          hint: `Check that the app includes the toets SDK and starts it at launch, that it reads the launch payload (__toets), and that the device can reach the host (drivers set up adb reverse on Android). For black-box runs, disable toets.sdk.${fromLink}`,
+          hint: `Check that the app includes the toets SDK and starts it at launch, that it reads the launch payload (__toets), and that the device can reach the host (drivers set up adb reverse on Android; a remote browser or device needs \`toets.services\`). For black-box runs, disable toets.sdk.${fromLink}`,
           docs: packageDocsLink('core', 'sdk'),
           cause,
         },

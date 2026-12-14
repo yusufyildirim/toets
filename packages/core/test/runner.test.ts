@@ -19,6 +19,8 @@ import {
   selectDeviceProvider,
   type TargetContext,
 } from '../src/runner/index.js';
+import { redactAddress } from '../src/runner/target.js';
+import { atAddress, serviceHostname } from '../src/runtime/app.js';
 import { FakeMockServer, FakeSdkHost } from '../src/testing/index.js';
 import { created } from './runner-fixtures/fake-driver.js';
 
@@ -171,9 +173,17 @@ describe('mergeRuntimeConfig', () => {
       mock: true,
       timeouts: { actionMs: 1, sdkConnectMs: 2 },
       keyOverrides: { PLAY: { as: 'PLAY_PAUSE' }, PAUSE: { as: 'PLAY_PAUSE' } },
+      services: {},
       idle: {},
       remote: {},
     });
+  });
+
+  it('merges services key by key', () => {
+    expect(
+      mergeRuntimeConfig({ services: { listen: '0.0.0.0' } }, { services: { address: 'h' } })
+        .services,
+    ).toEqual({ listen: '0.0.0.0', address: 'h' });
   });
 });
 
@@ -248,6 +258,57 @@ describe('RunningTarget', () => {
     );
     await target.stop(() => {});
     expect(seen).toEqual([{ handlers: ['baseline'], onUnhandledRequest: 'reject' }]);
+  });
+
+  it('listens where `services` says, on per-worker ports, and hands the app its address', async () => {
+    const seen: unknown[] = [];
+    const target = await RunningTarget.start(
+      {
+        driver: './fake-driver.ts',
+        options: {
+          services: { listen: '0.0.0.0', address: '192.168.1.20' },
+          mock: { port: ({ parallelIndex }) => 9500 + parallelIndex },
+          sdk: {
+            port: ({ parallelIndex }) => 9400 + parallelIndex,
+            createHost: async (opts) => {
+              seen.push(opts);
+              return new FakeSdkHost(created.driver!);
+            },
+          },
+        },
+      },
+      ctx({
+        parallelIndex: 2,
+        createMockServer: async (opts) => {
+          seen.push(opts);
+          return new FakeMockServer();
+        },
+      }),
+    );
+    try {
+      expect(seen).toEqual([
+        { port: 9502, host: '0.0.0.0' },
+        { port: 9402, host: '0.0.0.0' },
+      ]);
+      await target.runtime.app.launch();
+      expect(created.driver?.launches[0]?.payload).toMatchObject({
+        sdkUrl: 'ws://192.168.1.20:9323',
+        mockUrl: 'http://192.168.1.20:9400',
+      });
+    } finally {
+      await target.stop(() => {});
+    }
+  });
+
+  it('rejects a port that is no port number', async () => {
+    const error = await toetsError(
+      RunningTarget.start(
+        { driver: './fake-driver.ts', options: { sdk: { port: () => 70_000 } } },
+        ctx(),
+      ),
+    );
+    expect(error.code).toBe('INVALID_PORT');
+    expect(created.driver?.stopped).toBe(true);
   });
 
   it('starts driver, mock and SDK host, and stops them', async () => {
@@ -327,6 +388,90 @@ describe('RunningTarget', () => {
     ).rejects.toThrow('port in use');
     expect(created.driver?.stopped).toBe(true);
     expect(mock?.closed).toBe(true);
+  });
+});
+
+describe('atAddress', () => {
+  it('replaces the host and keeps the form of the URL', () => {
+    expect(atAddress('ws://localhost:9323', undefined)).toBe('ws://localhost:9323');
+    expect(atAddress('ws://localhost:9323', '10.0.0.2')).toBe('ws://10.0.0.2:9323');
+    expect(atAddress('http://localhost:9400', 'tv.example')).toBe('http://tv.example:9400');
+    expect(atAddress('http://localhost:9400/', 'fe80::1')).toBe('http://[fe80::1]:9400/');
+    expect(atAddress('http://localhost:9400/api', '[::1]')).toBe('http://[::1]:9400/api');
+  });
+
+  it('keeps a query and a fragment, and strips only a slash it added', () => {
+    expect(atAddress('ws://localhost:9323?x=1', '10.0.0.1')).toBe('ws://10.0.0.1:9323?x=1');
+    expect(atAddress('ws://localhost:9323#ab', '10.0.0.1')).toBe('ws://10.0.0.1:9323#ab');
+    expect(atAddress('ws://localhost:9323/?x=1', '10.0.0.1')).toBe('ws://10.0.0.1:9323/?x=1');
+  });
+
+  it('refuses an address that is no host instead of keeping localhost', () => {
+    for (const bad of [
+      '192.168.1.20:9400',
+      'http://192.168.1.20',
+      'tv.local/app',
+      '[::1]:9400',
+      '[::1]:80',
+      '[fe80::1]:80',
+      '[::1]:',
+      '',
+    ]) {
+      expect(() => atAddress('ws://localhost:9323', bad || ' ')).toThrow(
+        expect.objectContaining({ code: 'INVALID_SERVICE_ADDRESS' }),
+      );
+      expect(() => serviceHostname(bad)).toThrow(
+        expect.objectContaining({ code: 'INVALID_SERVICE_ADDRESS' }),
+      );
+    }
+  });
+
+  it('fails the target before it leases a device or starts a driver', async () => {
+    delete created.driver;
+    const error = await toetsError(
+      RunningTarget.start(
+        {
+          driver: './fake-driver.ts',
+          options: { services: { address: '192.168.1.20:9400' } },
+        },
+        ctx(),
+      ),
+    );
+    expect(error.code).toBe('INVALID_SERVICE_ADDRESS');
+    expect(error.hint).toContain('sdk.port');
+    expect(created.driver).toBeUndefined();
+  });
+});
+
+describe('redactAddress', () => {
+  it('drops user info, query and fragment of a URL address', () => {
+    expect(redactAddress('ws://user:pw@tv-1:9222/devtools/page/1?token=s3cret#x')).toBe(
+      'ws://***@tv-1:9222/devtools/page/1?***',
+    );
+    expect(redactAddress('https://browsers.example/cdp?token=s3cret')).toBe(
+      'https://browsers.example/cdp?***',
+    );
+    expect(redactAddress('http://tv-1:9222')).toBe('http://tv-1:9222');
+  });
+
+  it('logs serials, UDIDs and host:port as they are', () => {
+    for (const address of ['emulator-5554', 'localhost:5555', '192.168.1.20:5555', 'UDID-1']) {
+      expect(redactAddress(address)).toBe(address);
+    }
+  });
+
+  it('is what the runner logs for a leased device', async () => {
+    const lines: string[] = [];
+    const target = await RunningTarget.start(
+      {
+        driver: './fake-driver.ts',
+        devices: { mode: 'external', addresses: ['ws://tv-1:9222/devtools/page/1?token=s3cret'] },
+      },
+      ctx({ log: (m) => lines.push(m) }),
+    );
+    await target.stop(() => {});
+    expect(lines).toContain('leased web device ws://tv-1:9222/devtools/page/1?***');
+    expect(lines.join('\n')).not.toContain('s3cret');
   });
 });
 

@@ -21,6 +21,22 @@ describe('the toets device session (global setup)', () => {
     expect(process.env.TOETS_SESSION).toBeUndefined();
   });
 
+  it('is not opened when no project leases managed devices', async () => {
+    vi.stubEnv('TOETS_SESSION', undefined);
+    const external = platforms.tvOS({ devices: { mode: 'external', addresses: ['UDID'] } });
+    const cdp = platforms.web({ devices: { mode: 'external', addresses: ['ws://tv:9222'] } });
+    expect(await toetsSession(configWith(external, cdp))).toBeUndefined();
+    expect(process.env.TOETS_SESSION).toBeUndefined();
+  });
+
+  it('is opened for a web project that selects managed devices', async () => {
+    vi.stubEnv('TOETS_STATE_DIR', mkdtempSync(join(tmpdir(), 'toets-session-')));
+    vi.stubEnv('TOETS_SESSION', undefined);
+    const teardown = await toetsSession(configWith(platforms.web({ devices: 'managed' })));
+    expect(process.env.TOETS_SESSION).toBeTruthy();
+    await teardown!();
+  });
+
   it('publishes its id to workers and stops its devices when it ends', async () => {
     const stateDir = mkdtempSync(join(tmpdir(), 'toets-session-'));
     vi.stubEnv('TOETS_STATE_DIR', stateDir);

@@ -78,6 +78,13 @@ export interface Driver {
   readonly platform: Platform;
   /** Static capabilities of this driver on this target (SDK capabilities are added by the core). */
   readonly capabilities: ReadonlySet<Capability>;
+  /**
+   * The app runs in a page of the worker's Playwright browser (`@toets/driver-web`), so
+   * Playwright's own traces and `screenshot` record it. Leave it unset otherwise (devices,
+   * browsers driven over CDP): `@toets/test` then records traces through the mirror page and
+   * takes the end-of-test screenshot with `screenshot()`.
+   */
+  readonly ownsPlaywrightPage?: boolean;
 
   /**
    * Opens the automation session (browser page, Appium session). Called once per worker. When

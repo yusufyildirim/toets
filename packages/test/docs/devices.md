@@ -26,7 +26,7 @@ platforms.tvOS({
 
 ## The command contract
 
-- `acquire` gets `TOETS_PLATFORM`, `TOETS_WORKER_INDEX`, `TOETS_PARALLEL_INDEX` and `TOETS_DEVICE_SPEC` (JSON), and prints JSON on its last stdout line: `{ "address": "emulator-5554", "id"?: "...", "meta"?: { ... }, "environment"?: { ... } }`. `environment` holds variables the device must be driven with (e.g. a lease broker's `ANDROID_ADB_SERVER_PORT` or `SIMLOCK_IOS_DEVICE_SET`); it lands in `meta.environment` and drivers apply it.
+- `acquire` gets `TOETS_PLATFORM`, `TOETS_WORKER_INDEX`, `TOETS_PARALLEL_INDEX` and `TOETS_DEVICE_SPEC` (JSON), and prints JSON on its last stdout line: `{ "address": "emulator-5554", "id"?: "...", "meta"?: { ... }, "environment"?: { ... } }`. `environment` holds variables the device must be driven with (e.g. a lease broker's `ANDROID_ADB_SERVER_PORT` or `SIMLOCK_IOS_DEVICE_SET`); it lands in `meta.environment` and drivers apply it. An address may be a URL (a DevTools endpoint); the run log shows it without user info and query, so a token there stays out of logs. Put secrets in `meta` (e.g. `meta.headers`) where the driver supports it.
 - `release` gets the same variables plus `TOETS_DEVICE_ID`, `TOETS_DEVICE_ADDRESS` and `TOETS_DEVICE_META`. It runs at least once per lease, also when the worker is killed (toets's process reaper runs it then), and may run twice when the worker dies while it runs: make it idempotent.
 - Both run in their own process group: a timeout or a stopped run stops the command with everything it started.
 - Timeouts: `acquireTimeoutMs` (default 10 minutes, boots are slow) and `releaseTimeoutMs` (2 minutes).

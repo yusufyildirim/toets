@@ -22,6 +22,7 @@ This is a **cooperative proxy**: the app opts in by routing requests to `mockUrl
 ## Isolation model
 
 - **One mock server per worker**, started once, its URL passed to every launch. Ports are picked by the OS, so workers never collide.
+- **Loopback by default.** It listens on `127.0.0.1` and `::1` and reaches the app as `localhost`. An app on another machine (a remote browser or TV) needs `host` (`toets.services.listen` in a toets config) and an address it can reach ([remote targets](../../test/docs/config.md#remote-targets-the-app-must-reach-the-test-host)). It forwards anything it does not mock: listen beyond loopback only on a network you trust.
 - **Handlers reset per test.** Baseline handlers (`createMockServer({ handlers })`, or `toets: { mock: { handlers } }` in a toets config) always apply; handlers added in a test with `app.network.use()` are removed after it. Recordings are cleared per test too.
 - **Hermetic runs**: with `onUnhandledRequest: 'reject'` (in `createMockServer` or `toets.mock`) unmatched requests fail with `MOCK_UNHANDLED` instead of reaching the real API.
 - **Concurrency is safe.** Requests are handled in parallel; each one resolves against the handler list as it was when it arrived, so a reset never affects a request in flight.

@@ -27,6 +27,22 @@ describe('lifecycle', () => {
     }
   });
 
+  it('listens on the interface it is given, for apps on other machines', async () => {
+    const wildcard = await createMockServer({ host: '0.0.0.0' });
+    const loopback = await createMockServer({ host: '127.0.0.1' });
+    try {
+      expect(wildcard.url).toBe(`http://localhost:${wildcard.port}`);
+      expect(loopback.url).toBe(`http://localhost:${loopback.port}`);
+      wildcard.use(http.get('*/ping', () => HttpResponse.text('pong')));
+      expect(await (await fetch(`http://127.0.0.1:${wildcard.port}/ping`)).text()).toBe('pong');
+    } finally {
+      await Promise.all([wildcard.close(), loopback.close()]);
+    }
+    await expect(createMockServer({ host: ' ' })).rejects.toMatchObject({
+      code: MockErrorCode.INVALID_OPTION,
+    });
+  });
+
   it('runs isolated servers side by side (one per worker)', async () => {
     const [a, b] = await Promise.all([createMockServer(), createMockServer()]);
     try {

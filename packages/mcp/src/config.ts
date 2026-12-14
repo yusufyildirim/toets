@@ -101,19 +101,22 @@ const driverModuleSchema = z.custom<DriverModule<never>>(
 const keySchema = z.enum(Object.values(Key) as [Key, ...Key[]]);
 const ms = z.number().int().min(0);
 
+const port = z.union([z.number().int(), fn]);
+
 const runtimeSchema = z
   .object({
     sdk: z
-      .union([
-        z.boolean(),
-        z.object({ port: z.number().int().optional(), createHost: fn.optional() }).strict(),
-      ])
+      .union([z.boolean(), z.object({ port: port.optional(), createHost: fn.optional() }).strict()])
       .optional(),
     mock: z
       .union([
         z.boolean(),
-        z.object({ port: z.number().int().optional(), createServer: fn.optional() }).strict(),
+        z.object({ port: port.optional(), createServer: fn.optional() }).strict(),
       ])
+      .optional(),
+    services: z
+      .object({ listen: z.string().min(1).optional(), address: z.string().min(1).optional() })
+      .strict()
       .optional(),
     keyOverrides: z
       .partialRecord(keySchema, z.object({ as: keySchema, holdMs: ms.optional() }).strict())

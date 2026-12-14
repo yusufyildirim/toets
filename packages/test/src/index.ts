@@ -36,7 +36,12 @@ export type {
   RemoteOptions,
   Timeouts,
 } from '@toets/core';
-export type { MockServerFactory, RuntimeConfig } from '@toets/core/runner';
+export type {
+  MockServerFactory,
+  PortOption,
+  RuntimeConfig,
+  ServicesConfig,
+} from '@toets/core/runner';
 export type { SdkHost } from '@toets/protocol';
 /*
  * Driver config types. The published declarations inline them, so they work without the

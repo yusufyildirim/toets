@@ -6,6 +6,7 @@ import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import type { ToetsError, MockServerConfig } from '@toets/core';
 import { ORIGINAL_ORIGIN_HEADER } from '@toets/protocol';
+import { listenUrlHost } from '@toets/protocol/host';
 import { getResponse, isPassthroughResponse, type RequestHandler } from 'msw';
 import { BodyCapture } from './body.js';
 import {
@@ -54,6 +55,13 @@ export interface MockServerOptions {
   /** Port to listen on. Default `0`: the OS picks a free port (recommended). */
   readonly port?: number;
   /**
+   * Interface to listen on, e.g. `192.168.1.20`, or `0.0.0.0` for every interface: for apps on
+   * another machine (a remote browser or device). Default: loopback only (`127.0.0.1` and, when
+   * available, `::1`). The server forwards what it does not mock to any origin the app names:
+   * listen beyond loopback only on a network you trust.
+   */
+  readonly host?: string;
+  /**
    * Baseline handlers, active for every test. `resetHandlers()` returns to exactly this list,
    * so per-test handlers added with `use()` never leak into the next test.
    */
@@ -81,7 +89,10 @@ export interface MockServerOptions {
  * when the request arrived.
  */
 export interface MockServer {
-  /** Base URL the app sends API traffic to, e.g. `http://localhost:53124`. No trailing slash. */
+  /**
+   * Base URL the app sends API traffic to, e.g. `http://localhost:53124`: `localhost` for loopback
+   * and `0.0.0.0`, else the `host` it listens on. No trailing slash.
+   */
   readonly url: string;
   /** Port the server listens on (Android drivers `adb reverse` it). */
   readonly port: number;
@@ -117,7 +128,8 @@ export interface MockServer {
 }
 
 /**
- * Starts a mock server on the loopback interface (`127.0.0.1` and, when available, `::1`).
+ * Starts a mock server on the loopback interface (`127.0.0.1` and, when available, `::1`), or on
+ * `opts.host`.
  *
  * @example
  * const server = await createMockServer();
@@ -140,7 +152,11 @@ export async function createMockServer(opts: MockServerOptions = {}): Promise<Mo
     throw invalidOptionError('onUnhandledRequest', unhandled, "'proxy' or 'reject'");
   }
   const server = new MockServerImpl(assertHandlers(opts.handlers ?? []), unhandled, limit);
-  await server.listen(port);
+  const host = opts.host;
+  if (host !== undefined && (typeof host !== 'string' || host.trim() === '')) {
+    throw invalidOptionError('host', host, 'a non-empty interface address');
+  }
+  await server.listen(port, host);
   return server;
 }
 
@@ -231,9 +247,22 @@ class MockServerImpl implements MockServer {
 
   /**
    * Binds 127.0.0.1 and ::1 on the same port so `localhost` works whichever address family a
-   * client resolves first. Never binds non-loopback interfaces: the server is an open proxy.
+   * client resolves first. Binds another interface only when the user names it (`host`): the
+   * server is an open proxy.
    */
-  async listen(port: number): Promise<void> {
+  async listen(port: number, host?: string): Promise<void> {
+    if (host !== undefined) {
+      const server = this.createHttpServer();
+      try {
+        await listenOn(server, port, host);
+      } catch (error) {
+        throw isCode(error, 'EADDRINUSE') ? portInUseError(port, error) : listenError(error);
+      }
+      this.servers = [server];
+      this.port = (server.address() as { port: number }).port;
+      this.url = `http://${listenUrlHost(host)}:${this.port}`;
+      return;
+    }
     const attempts = port === 0 ? 5 : 1;
     for (let attempt = 1; ; attempt++) {
       const v4 = this.createHttpServer();

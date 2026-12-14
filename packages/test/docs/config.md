@@ -46,6 +46,31 @@ export default defineConfig({
 | `remote`       | `intervalMs` between `repeat`/`sequence` presses (100), `longPressMs` (1000).        |
 | `idle`         | `quietMs`, `budgetMs`: how long assertions wait for idle before polling.             |
 | `steps`        | Attach a screenshot and/or text snapshot to every action step (costly on devices).   |
+| `services`     | Where the app reaches the SDK host and mock server; remote targets only (below).     |
+
+## Remote targets: the app must reach the test host
+
+The SDK host and the mock server listen on the test machine's loopback and reach the app as `localhost` in the launch payload. That works for a local browser, the tvOS simulator and Android emulators (drivers set up `adb reverse`), but a browser or TV on another machine can not reach your loopback: the SDK never connects (`SDK_NOT_CONNECTED`) and mocked requests fail. Black-box tests (no `sdk`, no `mock`) need nothing here.
+
+- **`services.listen`**: the interface both listen on, e.g. your LAN address, or `0.0.0.0` for every interface. The mock server forwards what it does not mock to any origin, so expose it only on a network you trust.
+- **`services.address`**: the host name or IP the app uses to reach them, put into `sdkUrl` and `mockUrl`. Only the host: a scheme or port fails the run at start (`INVALID_SERVICE_ADDRESS`); ports go in `sdk.port` and `mock.port`. Default: the `listen` address (`localhost` for `0.0.0.0`).
+- **Fixed ports**: `sdk: { port }` and `mock: { port }` take a number or a function of the worker slot, for tunnels and port forwards set up ahead of the run.
+- **The app opts in**: the SDK connects only to loopback hosts unless the app passes `allowRemoteHost: true` ([web SDK](../../sdk/docs/web.md)).
+
+```ts
+// playwright.config.ts
+import { defineConfig, platforms } from '@toets/test';
+
+export default defineConfig({
+  app: { web: { url: 'http://192.168.1.20:8080' } },
+  toets: {
+    sdk: { port: ({ parallelIndex }) => 9400 + parallelIndex },
+    mock: { port: ({ parallelIndex }) => 9500 + parallelIndex },
+    services: { listen: '0.0.0.0', address: '192.168.1.20' },
+  },
+  projects: [platforms.web()],
+});
+```
 
 ## TV trap: one worker per device
 
