@@ -45,6 +45,8 @@ TOETS_DEVICES=<simulator-udid> pnpm e2e --project=tvos      # booted simulator; 
 
 The suite starts the API and serves the web build (`node server/main.ts web`); native projects need only the API, so they run without a web build.
 
+`web-cdp` runs the web suite through [`@toets/driver-legacy-cdp`](../../packages/driver-legacy-cdp/docs/setup.md), the driver for old and remote engines. Its browsers come from a device provider: by default [`scripts/cdp-browser.ts`](./scripts/cdp-browser.ts), a `command` provider that leases a local headless Chromium per worker. Point it at running browsers instead (an old engine, a TV emulator, a remote browser) with `TOETS_CDP_ENDPOINTS=http://<host>:9222 pnpm e2e --project=web-cdp`. A browser on another machine must reach this one: serve the build on an address it reaches (`app.web.url`), and set `toets.services` for the SDK host and the mock server, which the SDK reaches only when the app starts it with `allowRemoteHost: true` ([remote targets](../../packages/test/docs/config.md#remote-targets-the-app-must-reach-the-test-host)). The app bundle itself must run on the engine: the Expo web build targets current browsers, not Chrome 47.
+
 `fire-tv` runs the deep link tests through the Fire TV content intent (`TOETS_DEVICES=emulator-5554 pnpm e2e --project=fire-tv`). `*-blackbox` projects run the same tests without the SDK session; tests needing an SDK capability are skipped with the reason, everything else must pass unchanged. The parity matrix lands in `toets-report/parity.md`.
 
 ## Deep links

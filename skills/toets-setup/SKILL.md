@@ -21,7 +21,7 @@ Find out before installing anything:
 
 Follow `getting-started` exactly:
 
-- `@toets/test` and `@playwright/test`, plus one driver package per targeted platform (`@toets/driver-web`, `-android-tv`, `-tvos`).
+- `@toets/test` and `@playwright/test`, plus one driver package per targeted platform (`@toets/driver-web`, `-android-tv`, `-tvos`; `-legacy-cdp` for old or remote web engines).
 - `playwright.config.ts` with `defineConfig` from `@toets/test`: an `app` entry per platform (how to start the app) and a `platforms.*()` project per platform (where tests run). Project names are `web`, `android-tv`, `tvos`. Options: `reference/test/docs/config`.
 - toets does not serve or build the app: use Playwright's `webServer` for the web build; point `app.androidTV.apk` and `app.tvOS.app` at build outputs.
 - App-specific flows (splash, sign-in, consent) go into a fixture in the project, never into toets config. (`guides/writing-tests`)
@@ -38,6 +38,7 @@ One at a time, each green before the next. Prefer `managed` devices: toets boots
 
 - Android TV / Fire TV: Android SDK, an Android TV system image, hardware acceleration. A React Native debug build that loads JS from Metro needs `reversePorts: [8081]` in the driver options. (`platforms/android-tv`)
 - tvOS: Xcode, a tvOS simulator runtime, an `.app` built with `-sdk appletvsimulator`. (`platforms/tvos`)
+- Old or remote web engines (Tizen, webOS, a Chrome 47 build, a remote browser service): a second web project with `driver: '@toets/driver-legacy-cdp'` and `external` or `command` devices that supply DevTools endpoints. The browser must reach the test machine: serve the app on a reachable address and set `toets.services`. (`reference/driver-legacy-cdp/docs/setup`)
 
 Tests that fail only on a new platform are often real differences (focus engine, missing keys). Use `requires` for capability gaps; do not branch on the platform. (`concepts/capabilities`)
 

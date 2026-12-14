@@ -333,6 +333,9 @@ importers:
       '@toets/driver-android-tv':
         specifier: workspace:^
         version: link:../../packages/driver-android-tv
+      '@toets/driver-legacy-cdp':
+        specifier: workspace:^
+        version: link:../../packages/driver-legacy-cdp
       '@toets/driver-tvos':
         specifier: workspace:^
         version: link:../../packages/driver-tvos
