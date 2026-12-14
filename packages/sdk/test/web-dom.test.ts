@@ -8,6 +8,7 @@ import {
   mediaElementSnapshot,
   startToets,
 } from '../src/web/index.js';
+import { isAttached } from '../src/web/dom.js';
 
 function strip(node: ProtocolNode): unknown {
   const { bounds: _b, id: _i, ...rest } = node;
@@ -198,5 +199,29 @@ describe('media element mapping', () => {
     expect(
       mediaElementSnapshot(el({ error: { code: 4, message: 'bad' } as MediaError })).error,
     ).toBe('MediaError 4: bad');
+  });
+});
+
+describe('isAttached', () => {
+  it('tells attached from detached nodes without `isConnected` (Chrome 53 and older)', () => {
+    const proto = Node.prototype as unknown as Record<string, unknown>;
+    const descriptor = Object.getOwnPropertyDescriptor(Node.prototype, 'isConnected');
+    delete proto.isConnected;
+    try {
+      document.body.innerHTML = '<div id="host"></div><p id="in">in</p>';
+      const host = document.getElementById('host') as HTMLElement;
+      const shadowChild = document.createElement('span');
+      host.attachShadow({ mode: 'open' }).appendChild(shadowChild);
+      const detached = document.createElement('div');
+      detached.appendChild(document.createElement('span'));
+
+      expect('isConnected' in document.body).toBe(false);
+      expect(isAttached(document.getElementById('in') as HTMLElement)).toBe(true);
+      expect(isAttached(shadowChild)).toBe(true);
+      expect(isAttached(detached)).toBe(false);
+      expect(isAttached(detached.firstChild as Node)).toBe(false);
+    } finally {
+      if (descriptor) Object.defineProperty(Node.prototype, 'isConnected', descriptor);
+    }
   });
 });

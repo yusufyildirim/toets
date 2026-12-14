@@ -10,7 +10,7 @@ import { startToets } from '@toets/sdk/web';
 startToets(); // first thing in the entry file, before the router rewrites the URL
 ```
 
-The package is ESM with bare imports: bundle it with the app (any bundler), even for a plain HTML/JS app. Its ES2015 output needs no transpiling.
+The package is ESM with bare imports: bundle it with the app (any bundler), even for a plain HTML/JS app. Its output is ES5 syntax and needs no transpiling, also for engines as old as Chrome 47 (Tizen 3).
 
 Bundlers without `package.json` `exports` support (webpack 4, Create React App 3 and 4) cannot find the toets packages. Alias them to the files Node resolves:
 
@@ -43,4 +43,4 @@ Options: `testIdAttribute`, `root`, `isFocusable`, `animations: false`, `ignoreA
 
 ## TV trap
 
-TV browsers (Tizen, webOS, old Chromium forks) lack modern APIs. The SDK is built for ES2015 without heavy dependencies, avoids `globalThis` and newer built-ins, and degrades (no `getAnimations()` = event-based animation tracking) instead of failing.
+TV browsers (Tizen, webOS, old Chromium forks) lack modern APIs. The SDK ships ES5 syntax without heavy dependencies, avoids `globalThis` and newer built-ins, and degrades (no `getAnimations()` = event-based animation tracking, no `isConnected` = walk up to the document) instead of failing. It still needs the ES2015 built-ins `Promise`, `Map`, `Set`, `WeakMap` and `Symbol`, which Chrome 47 has; polyfill them on older engines.

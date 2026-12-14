@@ -9,10 +9,11 @@
     "dev": "vitepress dev",
     "build": "vitepress build",
     "preview": "vitepress preview",
-    "check": "pnpm typecheck && pnpm test && pnpm check:examples && pnpm check:skills && pnpm check:errors",
+    "check": "pnpm typecheck && pnpm test && pnpm check:examples && pnpm check:skills && pnpm check:errors && pnpm check:es5",
     "check:examples": "node scripts/check-examples.ts",
     "check:skills": "node scripts/check-skills.ts",
     "check:errors": "node scripts/error-codes.ts --check",
+    "check:es5": "node scripts/check-es5.ts",
     "errors": "node scripts/error-codes.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit && tsc --noEmit -p scripts/examples/demo-app"
@@ -21,6 +22,7 @@
     "node": ">=24"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.1",
     "@toets/core": "workspace:^",
     "@toets/driver-android-tv": "workspace:^",
     "@toets/driver-tvos": "workspace:^",
@@ -32,9 +34,9 @@
     "@toets/sdk": "workspace:^",
     "@toets/sdk-react-native": "workspace:^",
     "@toets/test": "workspace:^",
-    "@playwright/test": "^1.65.1",
     "@types/node": "^24.19.2",
     "@types/react": "^19.3.0",
+    "acorn": "^8.19.2",
     "gray-matter": "^4.0.3",
     "msw": "^3.0.7",
     "prettier": "^3.10.1",

@@ -76,7 +76,13 @@ export function instrumentTimers(tracker: IdleTracker, thresholdMs: number): () 
 
 // Node returns Timeout objects whose primitive value is the id; browsers and Hermes return numbers.
 function key(handle: unknown): unknown {
-  if (handle !== null && typeof handle === 'object') {
+  // Guarded: old engines may lack `Symbol.toPrimitive`, and they return numbers anyway.
+  if (
+    handle !== null &&
+    typeof handle === 'object' &&
+    typeof Symbol === 'function' &&
+    Symbol.toPrimitive
+  ) {
     const prim = (handle as { [Symbol.toPrimitive]?: () => unknown })[Symbol.toPrimitive];
     if (typeof prim === 'function') return prim.call(handle);
   }

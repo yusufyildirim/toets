@@ -23,9 +23,21 @@ function reportedElement(target: unknown): Element | null {
       ? (target as { current: unknown }).current
       : target;
   if (typeof value !== 'object' || value === null) return null;
-  const el = value as Element & { isConnected?: boolean };
-  // A detached element holds no focus (`isConnected` is missing on old engines: assume attached).
-  return el.nodeType === 1 && el.isConnected !== false ? el : null;
+  const el = value as Element;
+  // A detached element holds no focus.
+  return el.nodeType === 1 && isAttached(el) ? el : null;
+}
+
+/** `node.isConnected`, also on engines without it (Chrome 53 and older): walks up through shadow hosts. */
+export function isAttached(node: Node): boolean {
+  const connected = (node as { isConnected?: boolean }).isConnected;
+  if (typeof connected === 'boolean') return connected;
+  let current: Node | null = node;
+  while (current) {
+    if (current.nodeType === 9) return true;
+    current = current.parentNode ?? (current as { host?: Node | null }).host ?? null;
+  }
+  return false;
 }
 
 const SKIP = ['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'META', 'LINK', 'TITLE'];
