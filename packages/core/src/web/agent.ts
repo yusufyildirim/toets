@@ -1,12 +1,17 @@
 /**
- * The in-page agent. `pageAgent` is serialized and evaluated in the page by Playwright, once per
- * driver call, so it must stay self-contained: no imports, no references to outer scope (type
- * imports are fine, they are erased).
+ * The in-page agent of the web drivers. `pageAgent` runs in the page: `@toets/driver-web` has
+ * Playwright serialize and evaluate it once per driver call, drivers speaking CDP directly
+ * install {@link AGENT_SCRIPT} (this function lowered to ES5) once per document. It must stay
+ * self-contained: no imports, no references to outer scope (type imports are fine, they are
+ * erased). After editing it, run `pnpm --filter @toets/core agent` to regenerate the script.
  *
  * One evaluation walks the DOM once (flat tree: open shadow roots and slots are followed) and
  * computes snapshots only for the elements the call returns.
+ *
+ * It runs on engines as old as Chrome 47 (Tizen 3): APIs newer than that (`WeakRef`,
+ * `checkVisibility`, `isConnected`, `getRootNode`, slots, `DOMRect.x`) are feature-detected.
  */
-import type { Rect } from '@toets/core';
+import type { Rect } from '../snapshot.js';
 
 export interface AgentConfig {
   readonly testIdAttribute: string;
@@ -71,15 +76,47 @@ export interface AgentResponses {
  * structured serialization of a large tree is ~10x slower than `JSON.stringify` + `JSON.parse`.
  */
 export function pageAgent(req: AgentRequest): string {
+  // --- Feature detection for old engines (Chrome 47). ---
+  interface Held {
+    deref(): Element | undefined;
+  }
+  const hasWeakRef = typeof WeakRef === 'function';
+  /** Without `WeakRef`, refs hold elements strongly until pruned once detached. */
+  const hold = (el: Element): Held => (hasWeakRef ? new WeakRef(el) : { deref: () => el });
+  /** `isConnected`, or a walk up to the document through shadow hosts. */
+  const connected = (node: Node): boolean => {
+    const native = (node as { isConnected?: boolean }).isConnected;
+    if (typeof native === 'boolean') return native;
+    let current: Node | null = node;
+    while (current) {
+      if (current.nodeType === 9) return true;
+      current = current.parentNode ?? (current as { host?: Node | null }).host ?? null;
+    }
+    return false;
+  };
+  /** `getRootNode()`: the document or the shadow root holding the node. */
+  const rootNodeOf = (node: Node): Node => {
+    if (typeof node.getRootNode === 'function') return node.getRootNode();
+    let current = node;
+    while (current.parentNode) current = current.parentNode;
+    return current;
+  };
+  const isSlot = (el: Element): el is HTMLSlotElement =>
+    typeof HTMLSlotElement !== 'undefined' && el instanceof HTMLSlotElement;
+  const assignedElementsOf = (slot: HTMLSlotElement): Element[] =>
+    typeof slot.assignedElements === 'function'
+      ? slot.assignedElements()
+      : slot.assignedNodes().filter((n): n is Element => n.nodeType === 1);
+
   // --- Element refs: stable per element, unique across documents (nonce), weakly held. ---
   interface RefState {
     readonly nonce: string;
     next: number;
     readonly byEl: WeakMap<Element, string>;
-    readonly byRef: Map<string, WeakRef<Element>>;
+    readonly byRef: Map<string, Held>;
     pruneAt: number;
   }
-  const STATE_KEY = Symbol.for('toets.driver-web.refs');
+  const STATE_KEY = Symbol.for('toets.web.refs');
   const holder = window as unknown as Record<symbol, RefState | undefined>;
   let state = holder[STATE_KEY];
   if (state === undefined) {
@@ -94,12 +131,18 @@ export function pageAgent(req: AgentRequest): string {
   }
   const refs = state;
 
-  const plainRect = (r: DOMRect): Rect => ({ x: r.x, y: r.y, width: r.width, height: r.height });
+  // `left`/`top`: old engines return a `ClientRect` without `x`/`y`.
+  const plainRect = (r: DOMRect): Rect => ({
+    x: r.left,
+    y: r.top,
+    width: r.width,
+    height: r.height,
+  });
 
   if (req.op === 'bounds') {
     const el = refs.byRef.get(req.ref)?.deref();
     const found: AgentResponses['bounds'] =
-      el === undefined || !el.isConnected
+      el === undefined || !connected(el)
         ? null
         : {
             bounds: plainRect(el.getBoundingClientRect()),
@@ -128,8 +171,8 @@ export function pageAgent(req: AgentRequest): string {
   const indexOf = new Map<Element, number>();
   const childrenOf = (el: Element): Element[] => {
     if (el.shadowRoot) return Array.from(el.shadowRoot.children);
-    if (el instanceof HTMLSlotElement) {
-      const assigned = el.assignedElements();
+    if (isSlot(el)) {
+      const assigned = assignedElementsOf(el);
       if (assigned.length > 0) return assigned;
     }
     return Array.from(el.children);
@@ -199,11 +242,18 @@ export function pageAgent(req: AgentRequest): string {
   };
   const styleAt = memo((i) => getComputedStyle(at(i)));
   /** Has a box and is not `visibility: hidden` (ancestors included). */
-  const renderedAt = memo((i) => at(i).checkVisibility({ visibilityProperty: true }));
+  const renderedAt = memo((i) => {
+    const el = at(i);
+    if (typeof el.checkVisibility === 'function') {
+      return el.checkVisibility({ visibilityProperty: true });
+    }
+    // `display: none` (also on an ancestor) leaves no box; `visibility` inherits.
+    return el.getClientRects().length > 0 && styleAt(i).visibility === 'visible';
+  });
 
   const flatChildNodes = (el: Element): readonly Node[] => {
     if (el.shadowRoot) return Array.from(el.shadowRoot.childNodes);
-    if (el instanceof HTMLSlotElement) {
+    if (isSlot(el)) {
       const assigned = el.assignedNodes();
       if (assigned.length > 0) return assigned;
     }
@@ -305,7 +355,7 @@ export function pageAgent(req: AgentRequest): string {
   });
   const visibleAt = memo((i): boolean => {
     const el = at(i);
-    if (!el.isConnected) return false;
+    if (!connected(el)) return false;
     if (renderedAt(i)) {
       const r = rectAt(i);
       return r.width > 0 && r.height > 0;
@@ -353,7 +403,7 @@ export function pageAgent(req: AgentRequest): string {
     if (aria !== null) return aria;
     const ids = el.getAttribute('aria-labelledby');
     if (ids) {
-      const scope = el.getRootNode() as Document | DocumentFragment;
+      const scope = rootNodeOf(el) as Document | DocumentFragment;
       const parts = ids
         .split(/\s+/)
         .map((id) =>
@@ -380,7 +430,7 @@ export function pageAgent(req: AgentRequest): string {
       ref = `${refs.nonce}.${refs.next++}`;
       refs.byEl.set(el, ref);
     }
-    if (!refs.byRef.has(ref)) refs.byRef.set(ref, new WeakRef(el));
+    if (!refs.byRef.has(ref)) refs.byRef.set(ref, hold(el));
     return ref;
   };
 
@@ -415,7 +465,7 @@ export function pageAgent(req: AgentRequest): string {
     if (refs.byRef.size <= refs.pruneAt) return;
     for (const [ref, weak] of refs.byRef) {
       const el = weak.deref();
-      if (el === undefined || !el.isConnected) refs.byRef.delete(ref);
+      if (el === undefined || !connected(el)) refs.byRef.delete(ref);
     }
     refs.pruneAt = Math.max(1000, refs.byRef.size * 2);
   };

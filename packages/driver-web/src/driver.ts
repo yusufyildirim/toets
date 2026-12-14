@@ -36,15 +36,18 @@ import {
   type Page,
 } from 'playwright-core';
 import {
+  LogBuffer,
+  keyCapabilities,
+  launchUrl,
   pageAgent,
+  translateWebDeepLink,
   type AgentConfig,
   type AgentRequest,
   type AgentResponses,
   type AgentSelector,
-} from './agent.js';
-import { keyCapabilities, type WebKeySpec } from './keys.js';
-import { launchUrl, translateWebDeepLink } from './launch.js';
-import { LogBuffer, consoleLevel } from './logs.js';
+  type WebKeySpec,
+} from '@toets/core/web';
+import { consoleLevel } from './logs.js';
 import { resolveOptions, type ResolvedWebOptions, type WebDriverOptions } from './options.js';
 
 /** Context for {@link createWebDriver}; the toets runner passes a full `DriverCreateContext`. */

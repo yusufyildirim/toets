@@ -1,4 +1,6 @@
-import { ToetsError, packageDocsLink, KEY_CAPABILITY, Key, type Capability } from '@toets/core';
+import { KEY_CAPABILITY, type Capability } from '../capabilities.js';
+import { ToetsError } from '../errors.js';
+import { Key } from '../keys.js';
 
 /**
  * How one semantic {@link Key} is delivered to the page as a real (trusted) keyboard event.
@@ -77,12 +79,40 @@ export const DEFAULT_KEY_MAP: ResolvedKeyMap = {
   [Key.DIGIT_9]: digit(9),
 };
 
+/**
+ * Key maps of TV web runtimes, to pass as a web app's `keys` option. Each lists only what
+ * differs from {@link DEFAULT_KEY_MAP}; spread one to override more keys:
+ * `keys: { ...WEB_KEY_PRESETS.tizen, INFO: null }`.
+ *
+ * - `tizen`: Samsung Tizen, BACK = 10009 (`XF86Back`) and Tizen's media key codes.
+ * - `webos`: LG webOS, BACK = 461 (`GoBack`).
+ */
+export const WEB_KEY_PRESETS = {
+  tizen: {
+    [Key.BACK]: { key: 'XF86Back', keyCode: 10009 },
+    [Key.PLAY_PAUSE]: { key: 'MediaPlayPause', code: 'MediaPlayPause', keyCode: 10252 },
+    [Key.NEXT]: { key: 'MediaTrackNext', code: 'MediaTrackNext', keyCode: 10233 },
+    [Key.PREVIOUS]: { key: 'MediaTrackPrevious', code: 'MediaTrackPrevious', keyCode: 10232 },
+  },
+  webos: {
+    [Key.BACK]: { key: 'GoBack', keyCode: 461 },
+  },
+} as const satisfies Readonly<Record<string, WebKeyMap>>;
+
 const KNOWN_KEYS = new Set<string>(Object.values(Key));
 
-/** Applies app overrides to {@link DEFAULT_KEY_MAP}, validating them. */
-export function resolveKeyMap(overrides: WebKeyMap | undefined): ResolvedKeyMap {
+/**
+ * Applies app overrides to {@link DEFAULT_KEY_MAP}, validating them. `docs` is the page an
+ * invalid map's error links to: the key docs of the driver reading the option.
+ */
+export function resolveKeyMap(overrides: WebKeyMap | undefined, docs: string): ResolvedKeyMap {
   const out: Partial<Record<Key, WebKeySpec>> = { ...DEFAULT_KEY_MAP };
   if (overrides === undefined) return out;
+  const invalidKeys = (message: string, hint?: string): ToetsError =>
+    new ToetsError('WEB_INVALID_CONFIG', message, {
+      hint: hint ?? 'Fix the `keys` option of the web app config.',
+      docs,
+    });
   if (typeof overrides !== 'object' || overrides === null) {
     throw invalidKeys('`keys` must be an object mapping toets keys to key specs.');
   }
@@ -98,12 +128,16 @@ export function resolveKeyMap(overrides: WebKeyMap | undefined): ResolvedKeyMap 
       delete out[key];
       continue;
     }
-    out[key] = validateSpec(key, spec);
+    out[key] = validateSpec(key, spec, invalidKeys);
   }
   return out;
 }
 
-function validateSpec(key: Key, spec: unknown): WebKeySpec {
+function validateSpec(
+  key: Key,
+  spec: unknown,
+  invalidKeys: (message: string) => ToetsError,
+): WebKeySpec {
   const s = spec as Partial<Record<keyof WebKeySpec, unknown>> | undefined;
   if (typeof s !== 'object' || s === null || typeof s.key !== 'string' || s.key === '') {
     throw invalidKeys(`\`keys.${key}\` must be \`null\` or an object with a non-empty \`key\`.`);
@@ -123,13 +157,6 @@ function validateSpec(key: Key, spec: unknown): WebKeySpec {
     ...(s.keyCode === undefined ? {} : { keyCode: s.keyCode }),
     ...(s.text === undefined ? {} : { text: s.text }),
   };
-}
-
-function invalidKeys(message: string, hint?: string): ToetsError {
-  return new ToetsError('WEB_INVALID_CONFIG', message, {
-    hint: hint ?? 'Fix the `keys` option of the web app config.',
-    docs: packageDocsLink('driver-web', 'keys'),
-  });
 }
 
 /**

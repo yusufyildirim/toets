@@ -6,6 +6,7 @@ export default defineConfig({
     'src/index.ts',
     'src/runner/index.ts',
     'src/testing/index.ts',
+    'src/web/index.ts',
     // The process reaper runs on plain Node: see `src/process/reaper.ts`.
     'src/process/reaper-main.ts',
   ],

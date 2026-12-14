@@ -46,6 +46,14 @@ export default module;
 
 `@toets/core/runner` brings a target up and down for a runner: `RunningTarget.start` loads the driver module, picks the device provider (`managed`, `external`, `command`), leases a device, starts the driver, the mock server and the SDK host, and builds the `AppRuntime`. `@toets/test` (per worker) and `@toets/mcp` (per session) both use it, so a target behaves the same in tests and in agent exploration. It also has the small helpers interactive runners need to report like tests: `settleFocus` (wait for a press to land, as `navigateTo` does), `jsString` and `describeKeyOverride`.
 
+## Web drivers
+
+Web drivers share `@toets/core/web`, so a page maps to elements, keys reach it and it launches the same way whichever driver controls the browser:
+
+- **The in-page agent.** `pageAgent(request)` walks the DOM once per call and answers queries, focus and the tree (see the web driver's element mapping). Drivers that evaluate functions (Playwright) pass it directly. Drivers that send expressions over the Chrome DevTools Protocol evaluate `AGENT_SCRIPT` once per document, then `agentExpression(request)`, which returns `null` when the page holds no agent of this version (a new document): install it and ask again. The script is ES5 and feature-detects what engines as old as Chrome 47 lack, so the answers are the same there; a test holds both forms to that.
+- **Keys.** `DEFAULT_KEY_MAP`, the `WEB_KEY_PRESETS` of TV runtimes (Tizen, webOS) and `resolveKeyMap(overrides, docs)`, which validates a `keys` option and links its errors to the driver's own docs page. `keyCapabilities` declares only keys the map has.
+- **Launch.** `launchUrl` puts the payload into the app URL; `translateWebDeepLink` turns a canonical link into the page URL to load.
+
 ## Testing a driver
 
 `@toets/core/testing` has `FakeDriver` (a scripted screen with geometry-based focus), `FakeSdkHost` and `FakeMockServer`. Run the core behaviour against the fake, and keep real-device tests for the mapping your driver owns.

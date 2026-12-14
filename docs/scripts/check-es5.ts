@@ -2,7 +2,8 @@
  * Checks that code toets ships into apps parses as ES5, the syntax of the oldest TV engines
  * toets supports (Chrome 47 on Tizen 3). Starts at the browser entries in `dist/` and follows
  * their relative imports. `import` and `export` are allowed: the app's bundler resolves them.
- * Run after `pnpm build`.
+ * Also checks the scripts web drivers evaluate in pages (the in-page agent). Run after
+ * `pnpm build`.
  *
  *   node scripts/check-es5.ts
  */
@@ -80,14 +81,39 @@ export function checkEntries(entries: readonly string[] = ES5_ENTRIES): string[]
   return errors;
 }
 
+/** Scripts web drivers evaluate in app pages, by name: plain scripts, no module syntax. */
+export async function pageScripts(): Promise<Record<string, string>> {
+  // The built package, untyped: its sources hold syntax the docs typecheck does not allow.
+  const coreWeb = '@toets/core/web';
+  const { AGENT_SCRIPT } = (await import(coreWeb)) as { AGENT_SCRIPT: string };
+  return { '@toets/core/web AGENT_SCRIPT': AGENT_SCRIPT };
+}
+
+/** The ES5 syntax error of a plain script, or `undefined` if it parses. */
+export function checkEs5Script(code: string): string | undefined {
+  try {
+    parse(code, { ecmaVersion: 5, sourceType: 'script' });
+    return undefined;
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const errors = checkEntries();
+  const scripts = await pageScripts();
+  for (const [name, code] of Object.entries(scripts)) {
+    const error = checkEs5Script(code);
+    if (error) errors.push(`${name}: ${error}`);
+  }
   if (errors.length > 0) {
     for (const error of errors) console.error(`es5: ${error}`);
     console.error(
-      'es5: code apps load must parse as ES5; lower it in the build (`es5()` in tsdown.shared.ts)',
+      'es5: code apps load must parse as ES5; lower it in the build (`es5()` in tsdown.shared.ts, `pnpm --filter @toets/core agent`)',
     );
     process.exit(1);
   }
-  console.log(`es5: ${ES5_ENTRIES.length} entries and their imports parse as ES5 | ok`);
+  console.log(
+    `es5: ${ES5_ENTRIES.length} entries with their imports and ${Object.keys(scripts).length} page script parse as ES5 | ok`,
+  );
 }

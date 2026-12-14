@@ -1,6 +1,6 @@
 import { LAUNCH_PARAM, encodeLaunchPayloadParam, type LaunchPayload } from '@toets/protocol';
 import { describe, expect, it } from 'vitest';
-import { launchUrl } from './launch.js';
+import { launchUrl } from '../src/web/launch.js';
 
 const payload: LaunchPayload = {
   v: 1,
