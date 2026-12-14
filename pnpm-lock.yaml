@@ -230,6 +230,9 @@ importers:
       '@toets/driver-android-tv':
         specifier: workspace:^
         version: link:../packages/driver-android-tv
+      '@toets/driver-legacy-cdp':
+        specifier: workspace:^
+        version: link:../packages/driver-legacy-cdp
       '@toets/driver-tvos':
         specifier: workspace:^
         version: link:../packages/driver-tvos
@@ -392,6 +395,25 @@ importers:
       '@types/pngjs':
         specifier: ^6.0.5
         version: 6.0.5
+
+  packages/driver-legacy-cdp:
+    dependencies:
+      '@toets/core':
+        specifier: workspace:^
+        version: link:../core
+      '@toets/protocol':
+        specifier: workspace:^
+        version: link:../protocol
+      ws:
+        specifier: ^8.23.0
+        version: 8.23.0
+    devDependencies:
+      '@types/ws':
+        specifier: ^8.18.2
+        version: 8.18.2
+      playwright-core:
+        specifier: ^1.65.1
+        version: 1.65.1
 
   packages/driver-tvos:
     dependencies:

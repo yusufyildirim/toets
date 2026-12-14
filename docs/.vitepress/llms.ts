@@ -37,6 +37,7 @@ const PACKAGE_ORDER = [
   'core',
   'mock',
   'driver-web',
+  'driver-legacy-cdp',
   'driver-android-tv',
   'driver-tvos',
   'sdk',

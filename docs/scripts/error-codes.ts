@@ -152,7 +152,10 @@ export function collectErrorCodes(): ErrorCodeInfo[] {
   const codes = new Set([...sites.keys(), ...declared.keys()]);
   const out: ErrorCodeInfo[] = [];
   for (const code of codes) {
-    const at = (sites.get(code) ?? []).sort((a, b) => a.file.localeCompare(b.file));
+    // A code shared by several packages belongs to the first in ORDER (driver-web before the drivers built on its pieces).
+    const at = (sites.get(code) ?? []).sort(
+      (a, b) => packageOrder(a.pkg) - packageOrder(b.pkg) || a.file.localeCompare(b.file),
+    );
     const decl = declared.get(code);
     const message = at.map((s) => s.message).find(isMeaningful);
     out.push({
@@ -303,6 +306,7 @@ const ORDER = [
   'core',
   'test',
   'driver-web',
+  'driver-legacy-cdp',
   'driver-android-tv',
   'driver-tvos',
   'mock',
