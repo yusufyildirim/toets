@@ -101,8 +101,9 @@ jobs:
       - uses: ./.github/actions/setup-chromium
         timeout-minutes: 10
       - run: pnpm build:web
-      # Both web projects run in Chromium: with the in-app SDK and black-box.
-      - run: pnpm e2e --project=web --project=web-blackbox
+      # The web projects run in Chromium: with the in-app SDK, black-box, and over the DevTools
+      # Protocol of a browser leased by a `command` device provider (web-cdp).
+      - run: pnpm e2e --project=web --project=web-blackbox --project=web-cdp
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:

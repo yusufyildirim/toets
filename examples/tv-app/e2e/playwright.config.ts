@@ -1,3 +1,4 @@
+import type { LegacyCdpDriverOptions } from '@toets/driver-legacy-cdp';
 import { defineConfig, platforms, type DeviceSelection } from '@toets/test';
 
 import { keyboards } from './keyboards.js';
@@ -10,6 +11,10 @@ import { keyboards } from './keyboards.js';
  * - `*-blackbox`: the same tests without the SDK session (decision 5). Tests that need an SDK
  *   capability are skipped with the reason; everything else must pass unchanged.
  * - `fire-tv`: the deep link tests with Fire TV's content intent (the `deepLink` translation).
+ * - `web-cdp`: the web suite over the DevTools Protocol (`@toets/driver-legacy-cdp`), the way old
+ *   and remote engines run it. `TOETS_CDP_ENDPOINTS=<endpoint>,...` uses running browsers (an old
+ *   engine, an emulator, a remote browser); without it `scripts/cdp-browser.ts` leases a local
+ *   headless Chromium per worker. The browser must reach this machine (see the README).
  *
  * Devices: `TOETS_DEVICES=<address>` (an emulator serial like `emulator-5554`, a simulator UDID)
  * uses already running devices (a lease broker, Android Studio); without it toets boots and
@@ -44,6 +49,14 @@ const fireTv = platforms.androidTV({
 });
 // TV browsers autoplay; desktop Chromium blocks playback that no user gesture started.
 const web = { use: { launchOptions: { args: ['--autoplay-policy=no-user-gesture-required'] } } };
+// Browsers driven over the DevTools Protocol come from a device provider, one per worker.
+const cdpDevices: DeviceSelection = process.env.TOETS_CDP_ENDPOINTS
+  ? { mode: 'external', addresses: process.env.TOETS_CDP_ENDPOINTS.split(',') }
+  : {
+      mode: 'command',
+      acquire: 'node scripts/cdp-browser.ts acquire',
+      release: 'node scripts/cdp-browser.ts release',
+    };
 
 export default defineConfig({
   testDir: '.',
@@ -91,5 +104,10 @@ export default defineConfig({
     platforms.web({ name: 'web-blackbox', ...web, toets: { sdk: false } }),
     platforms.androidTV({ name: 'android-tv-blackbox', ...android, toets: { sdk: false } }),
     fireTv,
+    platforms.web<LegacyCdpDriverOptions>({
+      name: 'web-cdp',
+      driver: '@toets/driver-legacy-cdp',
+      devices: cdpDevices,
+    }),
   ],
 });
