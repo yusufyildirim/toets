@@ -66,7 +66,7 @@ export async function listenWebSocket(opts: {
   try {
     if (opts.host !== undefined) {
       port = await listenOn(opts.host, requested);
-      url = `ws://${urlHost(opts.host)}:${port}`;
+      url = `ws://${listenUrlHost(opts.host)}:${port}`;
     } else {
       port = await listenLoopbackPair(listenOn, closeServers, requested);
       url = `ws://localhost:${port}`;
@@ -119,8 +119,17 @@ async function listenLoopbackPair(
   }
 }
 
-function urlHost(host: string): string {
-  if (host === '127.0.0.1' || host === '::1' || host === '0.0.0.0' || host === '::')
-    return 'localhost';
-  return host.includes(':') ? `[${host}]` : host;
+/**
+ * How clients on this machine reach a server listening on `host`, as the host part of a URL:
+ * `localhost` for loopback and wildcard addresses (`0.0.0.0`, `::`), an IPv6 address in brackets,
+ * anything else as is. The SDK host and the mock server build their `url` with it.
+ *
+ * @example
+ * listenUrlHost('0.0.0.0'); // 'localhost'
+ * listenUrlHost('fe80::1'); // '[fe80::1]'
+ * listenUrlHost('192.168.1.20'); // '192.168.1.20'
+ */
+export function listenUrlHost(host: string): string {
+  if (['127.0.0.1', '::1', '0.0.0.0', '::', 'localhost'].includes(host)) return 'localhost';
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
 }

@@ -8,7 +8,7 @@ import type { MockServerConfig, MockServerLike } from '../mock.js';
 import type { Platform } from '../platform.js';
 import { throwIfAborted } from '../process/abort.js';
 import { Teardown } from '../process/teardown.js';
-import { AppRuntime } from '../runtime/app.js';
+import { AppRuntime, serviceHostname } from '../runtime/app.js';
 import type { IdleOptions, KeyOverrides, RemoteOptions, Timeouts } from '../runtime/options.js';
 import { selectDeviceProvider, type DeviceSelection } from './devices.js';
 import { loadDriverModule } from './load.js';
@@ -40,7 +40,8 @@ export interface ServicesConfig {
   readonly listen?: string;
   /**
    * Host name or IP address the app reaches them at, put into `sdkUrl` and `mockUrl` of the
-   * launch payload, e.g. `192.168.1.20` or a tunnel's host name. Default: the address they listen
+   * launch payload, e.g. `192.168.1.20` or a tunnel's host name. Only the host: a scheme or a
+   * port fails the target at start (`INVALID_SERVICE_ADDRESS`). Default: the address they listen
    * on (`localhost` for loopback and `0.0.0.0`).
    */
   readonly address?: string;
@@ -191,6 +192,27 @@ export interface TargetStopOptions {
   readonly timeoutMs?: number;
 }
 
+/**
+ * A device address fit for logs: a URL (a DevTools or WebDriver endpoint) loses its user info,
+ * query and fragment, which can carry credentials or tokens. Anything else (a serial, a UDID, a
+ * `host:port`) is logged as is.
+ * @internal
+ */
+export function redactAddress(address: string): string {
+  let url: URL;
+  try {
+    url = new URL(address);
+  } catch {
+    return address;
+  }
+  // `localhost:5555` parses as a scheme with an opaque path: no secrets there.
+  if (url.host === '') return address;
+  const userinfo = url.username !== '' || url.password !== '';
+  if (!userinfo && url.search === '' && url.hash === '') return address;
+  const query = url.search === '' ? '' : '?***';
+  return `${url.protocol}//${userinfo ? '***@' : ''}${url.host}${url.pathname}${query}`;
+}
+
 /** The port a {@link PortOption} names for this worker; `undefined` when unset. */
 function resolvePort(
   port: PortOption | undefined,
@@ -298,6 +320,8 @@ export class RunningTarget {
     const signal = ctx.signal;
     try {
       throwIfAborted(signal);
+      // Checked before anything starts: a typo must not cost a device lease first.
+      if (options.services?.address !== undefined) serviceHostname(options.services.address);
       await mkdir(ctx.artifactsDir, { recursive: true });
       const module = await loadDriverModule(config.driver, ctx.configDir, config.platform);
 
@@ -316,7 +340,7 @@ export class RunningTarget {
         );
         const held = lease;
         teardown.device.add('releasing the device', () => held.release());
-        ctx.log(`leased ${module.platform} device ${lease.address}`);
+        ctx.log(`leased ${module.platform} device ${redactAddress(lease.address)}`);
         throwIfAborted(signal);
       }
 

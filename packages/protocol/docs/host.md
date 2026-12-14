@@ -16,7 +16,7 @@ if (session.has('tree.get')) {
 
 ## Behavior
 
-- **Binding:** loopback only by default, `127.0.0.1` and `::1` on the same port, so `localhost` works whichever family the device resolves; `url` is then `ws://localhost:<port>`. `host` binds one interface instead (for apps on another machine; `url` names it, `localhost` for `0.0.0.0`). Plain HTTP requests get 426.
+- **Binding:** loopback only by default, `127.0.0.1` and `::1` on the same port, so `localhost` works whichever family the device resolves; `url` is then `ws://localhost:<port>`. `host` binds one interface instead (for apps on another machine; `url` names it, `localhost` for `0.0.0.0`). `listenUrlHost(host)` gives that URL host, for other servers that bind the same way. Plain HTTP requests get 426.
 - **Tokens:** one per launch, 128 bit, expire after 10 minutes unused. One session at a time: after the app closes its session (a reload), the same launch may connect again with the token. `session.close()` or `revokeToken(token)` ends the launch: the token is refused from then on, and `revokeToken` also rejects pending waits with `sdk.unknown-token`.
 - **`waitForSession`:** resolves with the launch's open session, or on the next handshake (also after a reload). On timeout it fails with `sdk.session-timeout` and explains rejections seen meanwhile (wrong token, protocol mismatch), so "the app never connected" and "the app was refused" read differently.
 - **`session.has(method)`:** true when the SDK announced the method's domain and its protocol minor is recent enough. Check it before relying on an SDK feature; fall back to black-box behavior otherwise.

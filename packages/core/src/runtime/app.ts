@@ -66,15 +66,50 @@ interface DeepLinkPlan {
 }
 
 /**
- * `url` with its host replaced by `address` (a host name or an IP address, IPv6 with or without
- * brackets); `url` itself without an address. Keeps the URL's form: no trailing slash is added.
+ * The URL host form of `services.address`: a host name or an IP address, IPv6 with or without
+ * brackets. Anything else (a port, a scheme, a path) throws `INVALID_SERVICE_ADDRESS`, so a typo
+ * never silently hands the app `localhost`.
+ * @internal
+ */
+export function serviceHostname(address: string): string {
+  const host = address.includes(':') && !address.startsWith('[') ? `[${address}]` : address;
+  let url: URL | undefined;
+  // `URL` drops what follows a host (`/path`, `?q`, `@user`) instead of failing: refuse it here.
+  if (host !== '' && !/[\s/\\?#@]/.test(host)) {
+    try {
+      url = new URL(`http://${host}`);
+    } catch {
+      url = undefined;
+    }
+  }
+  if (url === undefined || url.port !== '') {
+    throw new ToetsError(
+      'INVALID_SERVICE_ADDRESS',
+      `\`services.address\` is ${JSON.stringify(address)}, which is no host name or IP address.`,
+      {
+        hint: "Give only the host the app reaches this machine at, without scheme or port, e.g. `services: { address: '192.168.1.20' }`. Fixed ports go in `sdk.port` and `mock.port`.",
+        docs: packageDocsLink('test', 'config'),
+      },
+    );
+  }
+  return url.hostname;
+}
+
+/**
+ * `url` with its host replaced by `address` (see {@link serviceHostname}); `url` itself without
+ * an address. Keeps the URL's form: a path, query or fragment stays, and no slash is added.
  * @internal
  */
 export function atAddress(url: string, address: string | undefined): string {
   if (!address) return url;
   const out = new URL(url);
-  out.hostname = address.includes(':') && !address.startsWith('[') ? `[${address}]` : address;
-  return url.endsWith('/') || out.pathname !== '/' ? out.href : out.href.slice(0, -1);
+  out.hostname = serviceHostname(address);
+  const href = out.href;
+  // `URL` adds `/` to a URL without a path (`ws://localhost:9323?x` → `ws://…:9323/?x`).
+  const hadPath = /^[a-z][a-z\d+.-]*:\/\/[^/?#]*\//i.test(url);
+  if (hadPath || out.pathname !== '/') return href;
+  const slash = href.indexOf('/', out.protocol.length + 2);
+  return href.slice(0, slash) + href.slice(slash + 1);
 }
 
 const SDK_DOMAIN_OF: Partial<Record<Capability, string>> = Object.fromEntries(
@@ -127,7 +162,8 @@ export class AppRuntime implements RuntimeContext {
     });
     this.mock = opts.mock;
     this.sdkHost = opts.sdkHost;
-    this.serviceAddress = opts.serviceAddress;
+    this.serviceAddress =
+      opts.serviceAddress === undefined ? undefined : serviceHostname(opts.serviceAddress);
     this.timeouts = { ...DEFAULT_TIMEOUTS, ...opts.timeouts };
     this.idle = { ...DEFAULT_IDLE, ...opts.idle };
     this.remote = { ...DEFAULT_REMOTE, ...opts.remote };

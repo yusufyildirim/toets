@@ -53,7 +53,7 @@ export default defineConfig({
 The SDK host and the mock server listen on the test machine's loopback and reach the app as `localhost` in the launch payload. That works for a local browser, the tvOS simulator and Android emulators (drivers set up `adb reverse`), but a browser or TV on another machine can not reach your loopback: the SDK never connects (`SDK_NOT_CONNECTED`) and mocked requests fail. Black-box tests (no `sdk`, no `mock`) need nothing here.
 
 - **`services.listen`**: the interface both listen on, e.g. your LAN address, or `0.0.0.0` for every interface. The mock server forwards what it does not mock to any origin, so expose it only on a network you trust.
-- **`services.address`**: the host name or IP the app uses to reach them, put into `sdkUrl` and `mockUrl`. Default: the `listen` address (`localhost` for `0.0.0.0`).
+- **`services.address`**: the host name or IP the app uses to reach them, put into `sdkUrl` and `mockUrl`. Only the host: a scheme or port fails the run at start (`INVALID_SERVICE_ADDRESS`); ports go in `sdk.port` and `mock.port`. Default: the `listen` address (`localhost` for `0.0.0.0`).
 - **Fixed ports**: `sdk: { port }` and `mock: { port }` take a number or a function of the worker slot, for tunnels and port forwards set up ahead of the run.
 - **The app opts in**: the SDK connects only to loopback hosts unless the app passes `allowRemoteHost: true` ([web SDK](../../sdk/docs/web.md)).
 

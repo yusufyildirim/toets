@@ -19,7 +19,8 @@ import {
   selectDeviceProvider,
   type TargetContext,
 } from '../src/runner/index.js';
-import { atAddress } from '../src/runtime/app.js';
+import { redactAddress } from '../src/runner/target.js';
+import { atAddress, serviceHostname } from '../src/runtime/app.js';
 import { FakeMockServer, FakeSdkHost } from '../src/testing/index.js';
 import { created } from './runner-fixtures/fake-driver.js';
 
@@ -397,6 +398,77 @@ describe('atAddress', () => {
     expect(atAddress('http://localhost:9400', 'tv.example')).toBe('http://tv.example:9400');
     expect(atAddress('http://localhost:9400/', 'fe80::1')).toBe('http://[fe80::1]:9400/');
     expect(atAddress('http://localhost:9400/api', '[::1]')).toBe('http://[::1]:9400/api');
+  });
+
+  it('keeps a query and a fragment, and strips only a slash it added', () => {
+    expect(atAddress('ws://localhost:9323?x=1', '10.0.0.1')).toBe('ws://10.0.0.1:9323?x=1');
+    expect(atAddress('ws://localhost:9323#ab', '10.0.0.1')).toBe('ws://10.0.0.1:9323#ab');
+    expect(atAddress('ws://localhost:9323/?x=1', '10.0.0.1')).toBe('ws://10.0.0.1:9323/?x=1');
+  });
+
+  it('refuses an address that is no host instead of keeping localhost', () => {
+    for (const bad of [
+      '192.168.1.20:9400',
+      'http://192.168.1.20',
+      'tv.local/app',
+      '[::1]:9400',
+      '',
+    ]) {
+      expect(() => atAddress('ws://localhost:9323', bad || ' ')).toThrow(
+        expect.objectContaining({ code: 'INVALID_SERVICE_ADDRESS' }),
+      );
+      expect(() => serviceHostname(bad)).toThrow(
+        expect.objectContaining({ code: 'INVALID_SERVICE_ADDRESS' }),
+      );
+    }
+  });
+
+  it('fails the target before it leases a device or starts a driver', async () => {
+    delete created.driver;
+    const error = await toetsError(
+      RunningTarget.start(
+        {
+          driver: './fake-driver.ts',
+          options: { services: { address: '192.168.1.20:9400' } },
+        },
+        ctx(),
+      ),
+    );
+    expect(error.code).toBe('INVALID_SERVICE_ADDRESS');
+    expect(error.hint).toContain('sdk.port');
+    expect(created.driver).toBeUndefined();
+  });
+});
+
+describe('redactAddress', () => {
+  it('drops user info, query and fragment of a URL address', () => {
+    expect(redactAddress('ws://user:pw@tv-1:9222/devtools/page/1?token=s3cret#x')).toBe(
+      'ws://***@tv-1:9222/devtools/page/1?***',
+    );
+    expect(redactAddress('https://browsers.example/cdp?token=s3cret')).toBe(
+      'https://browsers.example/cdp?***',
+    );
+    expect(redactAddress('http://tv-1:9222')).toBe('http://tv-1:9222');
+  });
+
+  it('logs serials, UDIDs and host:port as they are', () => {
+    for (const address of ['emulator-5554', 'localhost:5555', '192.168.1.20:5555', 'UDID-1']) {
+      expect(redactAddress(address)).toBe(address);
+    }
+  });
+
+  it('is what the runner logs for a leased device', async () => {
+    const lines: string[] = [];
+    const target = await RunningTarget.start(
+      {
+        driver: './fake-driver.ts',
+        devices: { mode: 'external', addresses: ['ws://tv-1:9222/devtools/page/1?token=s3cret'] },
+      },
+      ctx({ log: (m) => lines.push(m) }),
+    );
+    await target.stop(() => {});
+    expect(lines).toContain('leased web device ws://tv-1:9222/devtools/page/1?***');
+    expect(lines.join('\n')).not.toContain('s3cret');
   });
 });
 

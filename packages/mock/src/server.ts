@@ -6,6 +6,7 @@ import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import type { ToetsError, MockServerConfig } from '@toets/core';
 import { ORIGINAL_ORIGIN_HEADER } from '@toets/protocol';
+import { listenUrlHost } from '@toets/protocol/host';
 import { getResponse, isPassthroughResponse, type RequestHandler } from 'msw';
 import { BodyCapture } from './body.js';
 import {
@@ -259,7 +260,7 @@ class MockServerImpl implements MockServer {
       }
       this.servers = [server];
       this.port = (server.address() as { port: number }).port;
-      this.url = `http://${urlHost(host)}:${this.port}`;
+      this.url = `http://${listenUrlHost(host)}:${this.port}`;
       return;
     }
     const attempts = port === 0 ? 5 : 1;
@@ -671,12 +672,6 @@ function assertHandlers(handlers: readonly unknown[]): RequestHandler[] {
  */
 export function mockServerFactory(settings: MockServerConfig): Promise<MockServer> {
   return createMockServer({ ...settings, handlers: assertHandlers(settings.handlers ?? []) });
-}
-
-/** A listen address as a URL host: `localhost` for loopback and wildcards, IPv6 in brackets. */
-function urlHost(host: string): string {
-  if (['127.0.0.1', '::1', '0.0.0.0', '::', 'localhost'].includes(host)) return 'localhost';
-  return host.includes(':') ? `[${host}]` : host;
 }
 
 /** Path and query of the request target (handles absolute-form targets too). */

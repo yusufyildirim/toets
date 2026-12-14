@@ -7,7 +7,12 @@ import {
   RpcErrorCode,
   type ProtocolNode,
 } from '../src/index.js';
-import { createSdkHost, type SdkHost, type SdkHostEvent } from '../src/server/index.js';
+import {
+  createSdkHost,
+  listenUrlHost,
+  type SdkHost,
+  type SdkHostEvent,
+} from '../src/server/index.js';
 import { connectFakeApp, sleep } from './helpers.js';
 
 const node: ProtocolNode = {
@@ -335,5 +340,17 @@ describe('SdkHost', () => {
       code: 'sdk.listen-failed',
     });
     void WebSocket;
+  });
+});
+
+describe('listenUrlHost', () => {
+  it('names loopback and wildcard binds localhost and brackets IPv6', () => {
+    expect(['127.0.0.1', '::1', '0.0.0.0', '::', 'localhost'].map(listenUrlHost)).toEqual(
+      Array(5).fill('localhost'),
+    );
+    expect(listenUrlHost('192.168.1.20')).toBe('192.168.1.20');
+    expect(listenUrlHost('fe80::1')).toBe('[fe80::1]');
+    expect(listenUrlHost('[fe80::1]')).toBe('[fe80::1]');
+    expect(listenUrlHost('tv.example')).toBe('tv.example');
   });
 });
