@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { ES5_ENTRIES, checkEs5 } from './check-es5.ts';
+import { ES5_ENTRIES, checkEs5, checkEs5Script, pageScripts } from './check-es5.ts';
 
 const packagesDir = join(import.meta.dirname, '../../packages');
 
@@ -43,6 +43,13 @@ describe('ES5 syntax check', () => {
     ['optional chaining', 'var v = a?.b;'],
   ])('rejects %s', (_, code) => {
     expect(checkEs5(code).error).toMatch(/\(\d+:\d+\)/);
+  });
+
+  it('accepts the in-page agent script', async () => {
+    const scripts = await pageScripts();
+    expect(Object.keys(scripts)).toEqual(['@toets/core/web AGENT_SCRIPT']);
+    for (const code of Object.values(scripts)) expect(checkEs5Script(code)).toBeUndefined();
+    expect(checkEs5Script('(() => 1)()')).toMatch(/\(1:\d+\)/);
   });
 });
 

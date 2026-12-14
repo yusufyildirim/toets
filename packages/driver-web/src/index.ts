@@ -11,8 +11,14 @@ import { createWebDriver } from './driver.js';
 import type { WebDriverOptions } from './options.js';
 
 export { WebDriver, createWebDriver, type WebDriverContext } from './driver.js';
-export { DEFAULT_KEY_MAP, type ResolvedKeyMap, type WebKeyMap, type WebKeySpec } from './keys.js';
-export { launchUrl } from './launch.js';
+export {
+  DEFAULT_KEY_MAP,
+  WEB_KEY_PRESETS,
+  launchUrl,
+  type ResolvedKeyMap,
+  type WebKeyMap,
+  type WebKeySpec,
+} from '@toets/core/web';
 export {
   DEFAULT_VIEWPORT,
   type LaunchTransport,

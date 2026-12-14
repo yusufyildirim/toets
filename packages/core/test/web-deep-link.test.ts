@@ -1,6 +1,6 @@
-import { ToetsError } from '@toets/core';
+import { ToetsError } from '../src/index.js';
 import { describe, expect, it } from 'vitest';
-import { defaultWebDeepLink, translateWebDeepLink } from '../src/launch.js';
+import { defaultWebDeepLink, translateWebDeepLink } from '../src/web/launch.js';
 
 const appUrl = new URL('http://localhost:8091/app/?lang=en');
 

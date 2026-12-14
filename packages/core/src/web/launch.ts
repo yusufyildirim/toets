@@ -1,9 +1,5 @@
-import {
-  ToetsError,
-  packageDocsLink,
-  type DeepLinkMapper,
-  type TranslatedDeepLink,
-} from '@toets/core';
+import { ToetsError, packageDocsLink } from '../errors.js';
+import type { DeepLinkMapper, TranslatedDeepLink } from '../driver.js';
 import { LAUNCH_PARAM, encodeLaunchPayloadParam, type LaunchPayload } from '@toets/protocol';
 
 /**

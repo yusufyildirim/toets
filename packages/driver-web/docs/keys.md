@@ -23,20 +23,26 @@ Remote keys become real keyboard events: trusted `keydown`/`keyup` (and `keypres
 
 HOME and MENU are unmapped because TV operating systems keep them for themselves; web apps never receive them.
 
+## Presets
+
+Builds for a TV runtime read that runtime's key codes. `WEB_KEY_PRESETS` has them, as overrides of the default map:
+
+| Preset  | Differs from the default                                                            |
+| ------- | ----------------------------------------------------------------------------------- |
+| `tizen` | BACK `XF86Back` 10009, PLAY_PAUSE 10252, NEXT 10233, PREVIOUS 10232 (Samsung Tizen) |
+| `webos` | BACK `GoBack` 461 (LG webOS)                                                        |
+
 ## Overrides
 
-Map what your app listens to. A spec replaces the default; `null` removes the key and, with it, the capability (tests requiring it are skipped):
+Map what your app listens to. A spec replaces the default; `null` removes the key and, with it, the capability (tests requiring it are skipped). Spread a preset to start from it:
 
 ```ts
+import { WEB_KEY_PRESETS } from '@toets/driver-web';
 import { platforms } from '@toets/test';
 
-// A Tizen build that reads keyCodes:
+// A Tizen build that reads keyCodes and has no channel keys:
 platforms.web({
-  keys: {
-    BACK: { key: 'XF86Back', keyCode: 10009 },
-    PLAY_PAUSE: { key: 'MediaPlayPause', keyCode: 10252 },
-    CHANNEL_UP: null,
-  },
+  keys: { ...WEB_KEY_PRESETS.tizen, CHANNEL_UP: null, CHANNEL_DOWN: null },
 });
 ```
 

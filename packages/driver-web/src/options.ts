@@ -6,7 +6,7 @@ import type {
   LaunchOptions,
   Page,
 } from 'playwright-core';
-import { resolveKeyMap, type ResolvedKeyMap, type WebKeyMap } from './keys.js';
+import { resolveKeyMap, type ResolvedKeyMap, type WebKeyMap } from '@toets/core/web';
 
 /** How the launch payload reaches the app. */
 export type LaunchTransport = 'query' | 'initScript';
@@ -195,7 +195,10 @@ export function resolveOptions(
   return {
     url,
     testIdAttribute: optionalString(merged, 'testIdAttribute') ?? 'data-testid',
-    keys: resolveKeyMap(merged.keys as WebKeyMap | undefined),
+    keys: resolveKeyMap(
+      merged.keys as WebKeyMap | undefined,
+      packageDocsLink('driver-web', 'keys'),
+    ),
     launchTransport: oneOf(merged, 'launchTransport', ['query', 'initScript'], 'query'),
     waitUntil: oneOf(merged, 'waitUntil', ['commit', 'domcontentloaded', 'load'], 'load'),
     deepLink: merged.deepLink as DeepLinkMapper<string> | undefined,

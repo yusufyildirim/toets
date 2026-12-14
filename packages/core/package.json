@@ -50,6 +50,12 @@
       "types": "./dist/runner/index.d.ts",
       "default": "./dist/runner/index.js"
     },
+    "./web": {
+      "@toets/source": "./src/web/index.ts",
+      "typedoc": "./src/web/index.ts",
+      "types": "./dist/web/index.d.ts",
+      "default": "./dist/web/index.js"
+    },
     "./testing": {
       "@toets/source": "./src/testing/index.ts",
       "typedoc": "./src/testing/index.ts",
@@ -64,7 +70,8 @@
   "scripts": {
     "build": "tsdown",
     "test": "vitest run --passWithNoTests",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "agent": "node scripts/web-agent.ts"
   },
   "engines": {
     "node": ">=24"
