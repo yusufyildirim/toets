@@ -18,6 +18,8 @@ export const ES5_ENTRIES = [
   'packages/sdk/dist/index.js',
   'packages/sdk/dist/web/index.js',
   'packages/sdk/dist/noop.js',
+  'packages/sdk-react-native/dist/index.js',
+  'packages/sdk-react-native/dist/noop.js',
   'packages/protocol/dist/index.js',
 ];
 

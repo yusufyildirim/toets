@@ -1,5 +1,20 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { checkEs5 } from './check-es5.ts';
+import { ES5_ENTRIES, checkEs5 } from './check-es5.ts';
+
+const packagesDir = join(import.meta.dirname, '../../packages');
+
+/** The built files of a package's `exports` (its `default` conditions). */
+function exportedFiles(name: string): string[] {
+  const pkg = JSON.parse(readFileSync(join(packagesDir, name, 'package.json'), 'utf8')) as {
+    exports: Record<string, string | { default?: string }>;
+  };
+  return Object.values(pkg.exports)
+    .map((target) => (typeof target === 'string' ? target : target.default))
+    .filter((file): file is string => file?.endsWith('.js') === true)
+    .map((file) => `packages/${name}/${file.replace(/^\.\//, '')}`);
+}
 
 describe('ES5 syntax check', () => {
   it('accepts ES5 with module syntax and collects relative imports', () => {
@@ -28,5 +43,11 @@ describe('ES5 syntax check', () => {
     ['optional chaining', 'var v = a?.b;'],
   ])('rejects %s', (_, code) => {
     expect(checkEs5(code).error).toMatch(/\(\d+:\d+\)/);
+  });
+});
+
+describe('ES5 entries', () => {
+  it.each(['sdk', 'sdk-react-native'])('cover every entry @toets/%s ships into apps', (name) => {
+    expect(ES5_ENTRIES).toEqual(expect.arrayContaining(exportedFiles(name)));
   });
 });
