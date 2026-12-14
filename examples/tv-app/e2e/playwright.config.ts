@@ -1,6 +1,7 @@
 import type { LegacyCdpDriverOptions } from '@toets/driver-legacy-cdp';
 import { defineConfig, platforms, type DeviceSelection } from '@toets/test';
 
+import { cdpEndpoints } from '../scripts/cdp-browser.js';
 import { keyboards } from './keyboards.js';
 
 /**
@@ -50,8 +51,9 @@ const fireTv = platforms.androidTV({
 // TV browsers autoplay; desktop Chromium blocks playback that no user gesture started.
 const web = { use: { launchOptions: { args: ['--autoplay-policy=no-user-gesture-required'] } } };
 // Browsers driven over the DevTools Protocol come from a device provider, one per worker.
-const cdpDevices: DeviceSelection = process.env.TOETS_CDP_ENDPOINTS
-  ? { mode: 'external', addresses: process.env.TOETS_CDP_ENDPOINTS.split(',') }
+const cdpAddresses = cdpEndpoints(process.env.TOETS_CDP_ENDPOINTS);
+const cdpDevices: DeviceSelection = cdpAddresses
+  ? { mode: 'external', addresses: cdpAddresses }
   : {
       mode: 'command',
       acquire: 'node scripts/cdp-browser.ts acquire',
