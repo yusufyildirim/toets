@@ -1,6 +1,6 @@
 {
   "name": "@toets/driver-legacy-cdp",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "toets driver for web TV apps in old or remote Chromium engines (Chrome 47 and later, Tizen, webOS), over the Chrome DevTools Protocol of one page.",
   "keywords": [
     "toets",
