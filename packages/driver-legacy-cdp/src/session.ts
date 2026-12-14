@@ -10,7 +10,7 @@
  * calls fail with `LEGACY_CDP_PAGE_CRASHED` until `launch` clears it. `close()` cancels a
  * (re)connect in flight and closes any connection it opens.
  */
-import { ToetsError, packageDocsLink, sleep } from '@toets/core';
+import { ToetsError, abortError, packageDocsLink, sleep, throwIfAborted } from '@toets/core';
 import {
   CdpClosedError,
   CdpCommandError,
@@ -183,12 +183,12 @@ export class PageSession {
         const connection = await this.#open(signal);
         if (signal.aborted) {
           connection.close();
-          throw signal.reason;
+          throw abortError(signal);
         }
         this.#connection = connection;
         return connection;
       } catch (error) {
-        if (signal.aborted) throw signal.reason;
+        if (signal.aborted) throw abortError(signal);
         last = error;
         // Wrong credentials or address do not fix themselves.
         if (error instanceof CdpConnectError && (error.status === 401 || error.status === 403))
@@ -219,11 +219,11 @@ export class PageSession {
     const { endpoint, headers } = this.#opts;
     const openOpts = { headers, timeoutMs: 10_000, signal };
     const url = await pageWebSocketUrl(endpoint, openOpts);
-    signal.throwIfAborted();
+    throwIfAborted(signal);
     const connection = await CdpConnection.open(url, openOpts);
     if (signal.aborted) {
       connection.close();
-      throw signal.reason;
+      throw abortError(signal);
     }
     this.#connects++;
     if (this.#connects > 1) this.#opts.log('legacy-cdp: reconnected to the page');
@@ -243,13 +243,13 @@ export class PageSession {
     signal.addEventListener('abort', onAbort, { once: true });
     try {
       const features = await detectFeatures(connection);
-      signal.throwIfAborted();
+      throwIfAborted(signal);
       this.#features = features;
       this.#opts.listen(connection, features);
       await enableDomains(connection, features);
-      signal.throwIfAborted();
+      throwIfAborted(signal);
       await this.#opts.onConnect(connection, features);
-      signal.throwIfAborted();
+      throwIfAborted(signal);
       return connection;
     } catch (error) {
       connection.close();

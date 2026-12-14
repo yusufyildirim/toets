@@ -412,6 +412,9 @@ describe('atAddress', () => {
       'http://192.168.1.20',
       'tv.local/app',
       '[::1]:9400',
+      '[::1]:80',
+      '[fe80::1]:80',
+      '[::1]:',
       '',
     ]) {
       expect(() => atAddress('ws://localhost:9323', bad || ' ')).toThrow(
