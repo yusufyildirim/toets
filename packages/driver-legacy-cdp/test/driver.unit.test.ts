@@ -541,6 +541,31 @@ describe('network emulation after a crash', () => {
     await driver.launch({ payload: { v: 1 } });
     expect(fake.calls('Network.emulateNetworkConditions')).toHaveLength(2);
   });
+
+  it('never takes the next launch offline when going offline failed', async () => {
+    const { fake, driver } = await setup('m108');
+    await driver.start();
+    fake.emit('Inspector.targetCrashed');
+    await sleep(20);
+    // Failed, so never recorded: nothing restores it between tests.
+    expect(await code(driver.emit('network-lost'))).toBe('LEGACY_CDP_PAGE_CRASHED');
+    await driver.launch({ payload: { v: 1 } });
+    const sent = fake.calls('Network.emulateNetworkConditions').map((r) => r.params.offline);
+    expect(sent.at(-1)).toBe(false);
+  });
+});
+
+describe('aborting a start', () => {
+  it('fails with RUN_STOPPED when the run is stopped', async () => {
+    const { fake, driver } = await setup('m108');
+    fake.handlers.set('Page.enable', () => 'hang');
+    const abort = new AbortController();
+    const started = driver.start({ signal: abort.signal }).catch((e: unknown) => e);
+    await sleep(40);
+    abort.abort();
+    expect(await started).toMatchObject({ code: 'RUN_STOPPED' });
+    await driver.stop();
+  });
 });
 
 describe('Chrome 47 navigation', () => {

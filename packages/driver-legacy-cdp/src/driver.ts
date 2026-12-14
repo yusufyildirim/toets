@@ -405,9 +405,15 @@ export class LegacyCdpDriver implements Driver {
   async emit(event: PlatformEvent): Promise<void> {
     switch (event) {
       case 'network-lost':
+        // Offline only once the browser is: a failed `network-lost` is never recorded, so
+        // nothing would restore it, and the next launch must not take the page offline.
+        await this.#applyNetwork(true);
+        this.#offline = true;
+        return;
       case 'network-restored':
-        this.#offline = event === 'network-lost';
-        await this.#applyNetwork();
+        // Online at once: a failed restore (a crashed page) is applied again by the next launch.
+        this.#offline = false;
+        await this.#applyNetwork(false);
         return;
       case 'suspend':
       case 'resume':
@@ -416,9 +422,8 @@ export class LegacyCdpDriver implements Driver {
     }
   }
 
-  /** Applies {@link #offline} and records what the browser has; unknown when it failed. */
-  async #applyNetwork(): Promise<void> {
-    const offline = this.#offline;
+  /** Applies `offline` (default {@link #offline}) and records what the browser has; unknown when it failed. */
+  async #applyNetwork(offline = this.#offline): Promise<void> {
     this.#offlineApplied = null;
     // Idempotent: setting the same conditions twice is setting them once.
     await this.#require().send('Network.emulateNetworkConditions', networkConditions(offline), {
