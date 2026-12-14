@@ -24,7 +24,7 @@ Each worker drives one browser page, like a device. Browsers come from the proje
 - **`command`**: your script leases a browser (from a device farm or a browser service), prints its endpoint as `address`, and releases it at the end. Headers it needs (a bearer token) go into `meta.headers`.
 - **`endpoint`** option: one fixed browser, without devices.
 
-An endpoint is either a page WebSocket URL (`ws://host:9222/devtools/page/<id>`) or an HTTP endpoint (`http://host:9222`), whose `/json/list` names the page.
+An endpoint is either a page WebSocket URL (`ws://host:9222/devtools/page/<id>`) or an HTTP endpoint (`http://host:9222`), whose `/json/list` names the page. The list is fetched below the endpoint's path and with its query (`https://host/b/7?token=t` lists `https://host/b/7/json/list?token=t`); behind `https:`, a `ws:` page URL on the same host is opened as `wss:`.
 
 ```ts
 // playwright.config.ts

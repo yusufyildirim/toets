@@ -95,6 +95,15 @@ const launchGlobal = (encoded: string): string =>
 
 const ENTER: WebKeySpec = { key: 'Enter', code: 'Enter', keyCode: 13, text: '\r' };
 
+/** In page: marks the current document, so a poll can tell it from the next one. */
+const STALE_MARK = 'window.__toetsStale = true';
+/** In page: what launch polling reads. */
+const DOCUMENT_STATE = '[location.href, document.readyState, window.__toetsStale === true]';
+/** The engine's own error page: `chrome-error://` (Chrome 60+), `data:...,chromewebdata` before. */
+const ENGINE_ERROR_PAGE = /^chrome-error:|^data:text\/html,chromewebdata/;
+/** How long releasing a key may take after its press failed. */
+const KEY_RELEASE_MS = 2000;
+
 interface EvaluateResult {
   readonly result?: { readonly value?: unknown; readonly description?: string };
   /** Chrome 47. */
@@ -131,11 +140,11 @@ export class LegacyCdpDriver implements Driver {
    * the editing commands `selectAll` and `delete`; `submit` presses Enter.
    */
   readonly text: DriverTextInput = {
-    isOpen: async () => (await this.#evaluate<string | null>(ACTIVE_FIELD)) !== null,
+    isOpen: async () => (await this.#read<string | null>(ACTIVE_FIELD)) !== null,
     replace: async (_field, text) => {
       await this.#requireField('replace');
-      await this.#evaluate("document.execCommand('selectAll')");
-      if (text === '') await this.#evaluate("document.execCommand('delete')");
+      await this.#act("document.execCommand('selectAll')");
+      if (text === '') await this.#act("document.execCommand('delete')");
       else await this.#type(text);
     },
     insert: async (text) => {
@@ -144,7 +153,7 @@ export class LegacyCdpDriver implements Driver {
     },
     deleteBackward: async (count) => {
       await this.#requireField('deleteBackward');
-      await this.#evaluate(
+      await this.#act(
         `(function(n){for(var i=0;i<n;i++)document.execCommand('delete')})(${count})`,
       );
     },
@@ -166,11 +175,19 @@ export class LegacyCdpDriver implements Driver {
   readonly #logs = new LogBuffer();
   readonly #origins = new Set<string>();
   #session: PageSession | null = null;
+  /** The session `start()` is connecting, so `stop()` can cancel it. */
+  #connecting: PageSession | null = null;
   #starting: Promise<void> | null = null;
   /** Init script source the next documents get (launch payload), registered on every connection. */
   #initScript: string | null = null;
   #initScriptAt: { connection: CdpConnection; remove: () => Promise<unknown> } | null = null;
+  /** Whether the page should be offline (`network-lost`). */
   #offline = false;
+  /**
+   * What the browser has applied: `false` on a new connection (emulation ends with the
+   * DevTools session), `null` when applying failed and the state is unknown.
+   */
+  #offlineApplied: boolean | null = false;
   #document: DocumentLoad | null = null;
   /** Newest log timestamp seen; entries a new connection replays up to it are dropped. */
   #lastLogAt = 0;
@@ -192,6 +209,7 @@ export class LegacyCdpDriver implements Driver {
 
   /** Closes the connection; the browser and its page stay as they are. Safe to call twice. */
   async stop(): Promise<void> {
+    this.#connecting?.close();
     await this.#starting?.catch(() => {});
     this.#session?.close();
     this.#session = null;
@@ -210,6 +228,8 @@ export class LegacyCdpDriver implements Driver {
       if (opts.clearData) await this.reset();
     } else if (opts.clearData) await this.reset();
     else await this.terminate();
+    // A crash can leave the emulation as it was (a failed `network-restored`): apply it again.
+    if (this.#offlineApplied !== this.#offline) await this.#applyNetwork();
 
     const deepLink = opts.deepLink ? (opts.deepLink.data as string) : undefined;
     const viaQuery = this.#opts.launchTransport === 'query' && deepLink === undefined;
@@ -223,14 +243,17 @@ export class LegacyCdpDriver implements Driver {
     const shown = deepLink ?? this.#opts.url.href;
     const deadline = Date.now() + this.#opts.launchTimeoutMs;
     await this.#navigate(target, shown, deadline);
-    if (!viaQuery && (await this.#evaluate<boolean>('!!window.__TOETS__')) !== true) {
+    if (!viaQuery && (await this.#read<boolean>('!!window.__TOETS__')) !== true) {
       // The connection changed while the page loaded, before the init script was registered on
-      // the new one: load the document once more, now with it.
+      // the new one: load the document once more, now with it. Before PlzNavigate (Chrome 47)
+      // the old document answers for a moment after `Page.reload`: mark it, and wait for a
+      // document without the mark.
       this.#log('legacy-cdp: the launch payload missed the document; reloading once');
+      await this.#evaluate(STALE_MARK, 'idempotent');
       this.#document = { url: target };
       await session.send('Page.reload', {});
       await this.#waitForDocument(target, shown, deadline);
-      if ((await this.#evaluate<boolean>('!!window.__TOETS__')) !== true) {
+      if ((await this.#read<boolean>('!!window.__TOETS__')) !== true) {
         throw new ToetsError('WEB_LAUNCH_FAILED', `The launch payload did not reach ${shown}.`, {
           hint: 'The init script did not run in the app document. Use `launchTransport: "query"` on this engine.',
           docs: packageDocsLink('driver-legacy-cdp', 'options'),
@@ -244,7 +267,7 @@ export class LegacyCdpDriver implements Driver {
   async terminate(): Promise<void> {
     let href: string | null = null;
     try {
-      href = await this.#evaluate<string>('location.href');
+      href = await this.#read<string>('location.href');
     } catch (error) {
       // A page that can not run scripts (crashed, between documents) navigates all the same.
       if (error instanceof ToetsError && error.code !== 'LEGACY_CDP_EVALUATE_FAILED') throw error;
@@ -257,7 +280,9 @@ export class LegacyCdpDriver implements Driver {
   async #unload(): Promise<void> {
     await this.#require().send('Page.navigate', { url: 'about:blank' });
     const deadline = Date.now() + 10_000;
-    while ((await this.#evaluate<string>('location.href').catch(() => null)) !== 'about:blank') {
+    // Between documents a read can fail (`LEGACY_CDP_EVALUATE_FAILED`); anything else is real.
+    const href = () => this.#read<string>('location.href').catch(unlessEvaluateFailed);
+    while ((await href()) !== 'about:blank') {
       if (Date.now() > deadline) {
         throw new ToetsError(
           'WEB_LAUNCH_FAILED',
@@ -282,8 +307,10 @@ export class LegacyCdpDriver implements Driver {
     const session = this.#require();
     const clearsOrigins = session.features.domains.has('Storage');
     if (!clearsOrigins) {
+      // Clearing twice is clearing once.
       await this.#evaluate(
         'try{localStorage.clear()}catch(e){}try{sessionStorage.clear()}catch(e){}',
+        'idempotent',
       ).catch(() => {});
     }
     await this.terminate();
@@ -376,20 +403,28 @@ export class LegacyCdpDriver implements Driver {
    *   and `freeze`, then back with `resume` and `visibilitychange`, like the web driver.
    */
   async emit(event: PlatformEvent): Promise<void> {
-    const session = this.#require();
     switch (event) {
       case 'network-lost':
       case 'network-restored':
         this.#offline = event === 'network-lost';
-        await session.send('Network.emulateNetworkConditions', networkConditions(this.#offline), {
-          idempotent: true,
-        });
+        await this.#applyNetwork();
         return;
       case 'suspend':
       case 'resume':
-        await this.#evaluate(lifecycle(event === 'suspend' ? 'hidden' : 'visible'));
+        await this.#act(lifecycle(event === 'suspend' ? 'hidden' : 'visible'));
         return;
     }
+  }
+
+  /** Applies {@link #offline} and records what the browser has; unknown when it failed. */
+  async #applyNetwork(): Promise<void> {
+    const offline = this.#offline;
+    this.#offlineApplied = null;
+    // Idempotent: setting the same conditions twice is setting them once.
+    await this.#require().send('Network.emulateNetworkConditions', networkConditions(offline), {
+      idempotent: true,
+    });
+    this.#offlineApplied = offline;
   }
 
   /** The page's DevTools connection, for `app.platformOnly('web', (page) => ...)`. */
@@ -406,7 +441,15 @@ export class LegacyCdpDriver implements Driver {
       listen: (connection, features) => this.#listen(connection, features),
       onConnect: (connection) => this.#onConnect(connection),
     });
-    await session.connect(signal);
+    this.#connecting = session;
+    try {
+      await session.connect(signal);
+    } catch (error) {
+      session.close();
+      throw error;
+    } finally {
+      this.#connecting = null;
+    }
     this.#session = session;
   }
 
@@ -424,8 +467,12 @@ export class LegacyCdpDriver implements Driver {
     });
     this.#initScriptAt = null;
     if (this.#initScript !== null) await this.#registerInitScript(connection, this.#initScript);
+    // Emulation ends with the DevTools session: a new connection starts online.
+    this.#offlineApplied = false;
     if (this.#offline) {
+      this.#offlineApplied = null;
       await connection.send('Network.emulateNetworkConditions', networkConditions(true), 10_000);
+      this.#offlineApplied = true;
     }
   }
 
@@ -459,9 +506,14 @@ export class LegacyCdpDriver implements Driver {
         const message = (p.message ?? {}) as {
           level?: unknown;
           text?: unknown;
+          parameters?: unknown;
           timestamp?: unknown;
         };
-        push(levelOf(message.level), String(message.text ?? ''), message.timestamp);
+        // A console call carries its arguments; `text` is only the first.
+        const args = Array.isArray(message.parameters) ? (message.parameters as unknown[]) : [];
+        const text =
+          args.length > 0 ? args.map(remoteObjectText).join(' ') : String(message.text ?? '');
+        push(levelOf(message.level), text, message.timestamp);
       });
     }
     connection.on('Page.frameNavigated', (p) => {
@@ -494,7 +546,7 @@ export class LegacyCdpDriver implements Driver {
     const registered = this.#initScriptAt;
     this.#initScript = source;
     this.#initScriptAt = null;
-    if (registered && !registered.connection.closed) await registered.remove().catch(() => {});
+    if (registered?.connection.open) await registered.remove().catch(() => {});
     if (source === null) return;
     // On the current connection now; `#onConnect` registers it on later ones.
     const connection = await this.#require().connection();
@@ -546,21 +598,38 @@ export class LegacyCdpDriver implements Driver {
     await this.#waitForDocument(target, shown, deadline);
   }
 
-  /** Polls until the document at `target` reaches `waitUntil`; fails on HTTP and network errors. */
+  /**
+   * Polls until the document at `target` reaches `waitUntil`; fails on HTTP and network errors.
+   * A document marked stale ({@link STALE_MARK}) is the one before a reload. Reads that fail
+   * while documents replace each other (redirects) are retried until the deadline.
+   */
   async #waitForDocument(target: string, shown: string, deadline: number): Promise<void> {
     const ready = this.#opts.waitUntil === 'load' ? ['complete'] : ['interactive', 'complete'];
+    let at = 'no document yet';
     for (;;) {
       const doc = this.#document;
       if (doc?.failed) throw launchFailed(`Could not load the app at ${shown}: ${doc.failed}`);
-      const state = await this.#evaluate<[string, string]>('[location.href, document.readyState]');
-      const [href, readyState] = state;
-      if (href.startsWith('chrome-error:')) {
-        throw launchFailed(`Could not load the app at ${shown}: the engine shows its error page.`);
+      let state: [string, string, boolean] | null = null;
+      try {
+        state = await this.#read<[string, string, boolean]>(DOCUMENT_STATE);
+      } catch (error) {
+        if (!(error instanceof ToetsError && error.code === 'LEGACY_CDP_EVALUATE_FAILED'))
+          throw error;
+        at = `reading it failed: ${error.message}`;
       }
-      if (href !== 'about:blank' && ready.includes(readyState)) break;
+      if (state !== null) {
+        const [href, readyState, stale] = state;
+        if (ENGINE_ERROR_PAGE.test(href)) {
+          throw launchFailed(
+            `Could not load the app at ${shown}: the engine shows its error page.`,
+          );
+        }
+        if (href !== 'about:blank' && !stale && ready.includes(readyState)) break;
+        at = `at ${href}, ${readyState}${stale ? ', the previous document' : ''}`;
+      }
       if (Date.now() > deadline) {
         throw launchFailed(
-          `The app at ${shown} did not reach \`${this.#opts.waitUntil}\` in ${this.#opts.launchTimeoutMs} ms (at ${href}, ${readyState}).`,
+          `The app at ${shown} did not reach \`${this.#opts.waitUntil}\` in ${this.#opts.launchTimeoutMs} ms (${at}).`,
         );
       }
       await delay(POLL_MS);
@@ -581,10 +650,20 @@ export class LegacyCdpDriver implements Driver {
     }
   }
 
+  /**
+   * One key press, all on one connection: a press never continues on another. When it fails
+   * after the key went down, the key is released on that connection if it is still open, and the
+   * original error is thrown.
+   */
   async #pressSpec(spec: WebKeySpec, holdMs: number): Promise<void> {
     const session = this.#require();
     const events = keyEvents(spec);
-    const send = (event: Record<string, unknown>) => session.send('Input.dispatchKeyEvent', event);
+    const connection = await session.connection();
+    const send = (event: Record<string, unknown>, timeoutMs?: number) =>
+      session.send('Input.dispatchKeyEvent', event, {
+        on: connection,
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      });
     await send(events.down(false));
     try {
       if (events.char) await send(events.char(false));
@@ -598,9 +677,12 @@ export class LegacyCdpDriver implements Driver {
         }
         await delayUntil(startedAt + holdMs);
       }
-    } finally {
-      await send(events.up);
+    } catch (error) {
+      // Best effort: never reconnect for it, never wait long, never hide why the press failed.
+      if (session.usable(connection)) await send(events.up, KEY_RELEASE_MS).catch(() => {});
+      throw error;
     }
+    await send(events.up);
   }
 
   /** Types text as `char` events, one per character. */
@@ -612,7 +694,7 @@ export class LegacyCdpDriver implements Driver {
   }
 
   async #requireField(action: string): Promise<void> {
-    if ((await this.#evaluate<string | null>(ACTIVE_FIELD)) !== null) return;
+    if ((await this.#read<string | null>(ACTIVE_FIELD)) !== null) return;
     throw new ToetsError(
       'WEB_NO_TEXT_FIELD',
       `Text ${action}: no text field holds focus in the page.`,
@@ -627,10 +709,10 @@ export class LegacyCdpDriver implements Driver {
   async #agent<R extends AgentRequest>(req: R): Promise<AgentResponses[R['op']]> {
     const expression = agentExpression(req);
     for (let attempt = 0; attempt < 3; attempt++) {
-      const json = await this.#evaluate<string | null>(expression);
+      const json = await this.#read<string | null>(expression);
       if (typeof json === 'string') return JSON.parse(json) as AgentResponses[R['op']];
-      // A new document: install the agent, then ask again.
-      await this.#evaluate(`${AGENT_SCRIPT}\n0`);
+      // A new document: install the agent, then ask again. Installing twice installs once.
+      await this.#evaluate(`${AGENT_SCRIPT}\n0`, 'idempotent');
     }
     throw new ToetsError(
       'LEGACY_CDP_EVALUATE_FAILED',
@@ -642,23 +724,39 @@ export class LegacyCdpDriver implements Driver {
     );
   }
 
-  /** Evaluates an expression synchronously in the page (no `awaitPromise`) and returns its value. */
-  async #evaluate<T = unknown>(expression: string): Promise<T> {
+  /** Reads page state: {@link #evaluate} of an expression that changes nothing. */
+  #read<T = unknown>(expression: string): Promise<T> {
+    return this.#evaluate<T>(expression, 'idempotent');
+  }
+
+  /** Changes the page (editing commands, lifecycle events): {@link #evaluate}, sent once. */
+  async #act(expression: string): Promise<void> {
+    await this.#evaluate(expression, 'once');
+  }
+
+  /**
+   * Evaluates an expression synchronously in the page (no `awaitPromise`) and returns its value.
+   * `delivery` has no default, so every call says whether running it twice is harmless:
+   * `idempotent` is sent again after a dropped connection or a replaced document; `once` fails
+   * instead (`LEGACY_CDP_CONNECTION_LOST`, `LEGACY_CDP_EVALUATE_FAILED`), as it may have run.
+   */
+  async #evaluate<T = unknown>(expression: string, delivery: 'idempotent' | 'once'): Promise<T> {
     const session = this.#require();
+    const idempotent = delivery === 'idempotent';
     for (let attempt = 0; ; attempt++) {
       let result: EvaluateResult;
       try {
         result = await session.send<EvaluateResult>(
           'Runtime.evaluate',
           { expression, returnByValue: true },
-          { idempotent: true },
+          { idempotent },
         );
       } catch (error) {
         // The document was replaced mid-read: the new document is the current state, read it.
-        if (attempt === 0 && error instanceof CdpCommandError && isContextLost(error.message))
-          continue;
+        const lost = error instanceof CdpCommandError && isContextLost(error.message);
+        if (idempotent && attempt === 0 && lost) continue;
         if (error instanceof ToetsError) throw error;
-        throw evaluateFailed(firstLine(error), error);
+        throw evaluateFailed(delivery, firstLine(error), error);
       }
       if (result.wasThrown === true || result.exceptionDetails !== undefined) {
         const description =
@@ -666,7 +764,7 @@ export class LegacyCdpDriver implements Driver {
           result.exceptionDetails?.text ??
           result.result?.description ??
           'an exception';
-        throw evaluateFailed(firstLine(description));
+        throw evaluateFailed(delivery, firstLine(description));
       }
       return result.result?.value as T;
     }
@@ -684,8 +782,8 @@ export class LegacyCdpDriver implements Driver {
 
 /**
  * Creates a legacy CDP driver directly (scripts, tools, tests). The toets runner uses the
- * package's default export instead. `options` win over `ctx.app`; the endpoint and headers
- * default to `ctx.device`'s address and `meta.headers`.
+ * package's default export instead. `options` win over `ctx.app`; the endpoint defaults to
+ * `ctx.device`'s address, and its `meta.headers` are merged over `headers` (the lease wins).
  */
 export function createLegacyCdpDriver(
   options: LegacyCdpDriverOptions,
@@ -762,6 +860,12 @@ function originOf(url: string): string | null {
   }
 }
 
+/** For `.catch`: `null` for `LEGACY_CDP_EVALUATE_FAILED`, rethrows anything else. */
+function unlessEvaluateFailed(error: unknown): null {
+  if (error instanceof ToetsError && error.code === 'LEGACY_CDP_EVALUATE_FAILED') return null;
+  throw error;
+}
+
 function isContextLost(message: string): boolean {
   return /context was destroyed|Cannot find (default )?(execution )?context/i.test(message);
 }
@@ -774,8 +878,13 @@ function launchFailed(message: string, cause?: unknown): ToetsError {
   });
 }
 
-function evaluateFailed(message: string, cause?: unknown): ToetsError {
-  return new ToetsError('LEGACY_CDP_EVALUATE_FAILED', `Reading the page failed: ${message}`, {
+function evaluateFailed(
+  delivery: 'idempotent' | 'once',
+  message: string,
+  cause?: unknown,
+): ToetsError {
+  const what = delivery === 'once' ? 'Changing the page' : 'Reading the page';
+  return new ToetsError('LEGACY_CDP_EVALUATE_FAILED', `${what} failed: ${message}`, {
     hint: 'The page may have navigated or crashed; check the app logs.',
     docs: SETUP_DOCS,
     ...(cause === undefined ? {} : { cause }),

@@ -1,8 +1,10 @@
-import { Key, ToetsError } from '@toets/core';
+import { Key, ToetsError, type ElementSnapshot } from '@toets/core';
 import { WEB_KEY_PRESETS } from '@toets/core/web';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createLegacyCdpDriver, type LegacyCdpDriver } from '../src/index.js';
-import { FakeCdp, type Engine } from './fake-cdp.js';
+import { CdpConnection, pageWebSocketUrl } from '../src/cdp.js';
+import { resolveOptions } from '../src/options.js';
+import { FakeCdp, M47_COMMIT_MS, type Engine } from './fake-cdp.js';
 
 let fake: FakeCdp | undefined;
 let driver: LegacyCdpDriver | undefined;
@@ -380,5 +382,269 @@ describe('reset and platform events', () => {
       [1, true],
       [2, true],
     ]);
+  });
+});
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const evaluations = (fake: FakeCdp, part: string) =>
+  fake.calls('Runtime.evaluate').filter((r) => String(r.params.expression).includes(part));
+
+describe('actions are never sent twice', () => {
+  it('fails deleteBackward whose connection drops instead of deleting again', async () => {
+    const { fake, driver } = await setup('m47');
+    await driver.start();
+    fake.page.field = 'input';
+    let dropped = false;
+    fake.handlers.set('Runtime.evaluate', (params) => {
+      if (dropped || !String(params.expression).includes("execCommand('delete')")) return undefined;
+      dropped = true;
+      return 'close';
+    });
+    expect(await code(driver.text.deleteBackward(2, null))).toBe('LEGACY_CDP_CONNECTION_LOST');
+    expect(evaluations(fake, "execCommand('delete')")).toHaveLength(1);
+    expect(fake.connections).toBe(1);
+  });
+
+  it('fails replace and suspend whose connection drops, once each', async () => {
+    const { fake, driver } = await setup('m108');
+    await driver.start();
+    fake.page.field = 'input';
+    fake.handlers.set('Runtime.evaluate', (params) =>
+      /execCommand|visibilityState/.test(String(params.expression)) ? 'close' : undefined,
+    );
+    expect(await code(driver.text.replace({ ref: 'n.1' } as ElementSnapshot, ''))).toBe(
+      'LEGACY_CDP_CONNECTION_LOST',
+    );
+    expect(evaluations(fake, "execCommand('selectAll')")).toHaveLength(1);
+    expect(await code(driver.emit('suspend'))).toBe('LEGACY_CDP_CONNECTION_LOST');
+    expect(evaluations(fake, 'visibilityState')).toHaveLength(1);
+  });
+
+  it('does not run an action again in a new document', async () => {
+    const { fake, driver } = await setup('m108');
+    await driver.start();
+    let lost = false;
+    fake.handlers.set('Runtime.evaluate', (params) => {
+      if (lost || !String(params.expression).includes('visibilityState')) return undefined;
+      lost = true;
+      return { error: { code: -32000, message: 'Execution context was destroyed.' } };
+    });
+    expect(await code(driver.emit('resume'))).toBe('LEGACY_CDP_EVALUATE_FAILED');
+    expect(evaluations(fake, 'visibilityState')).toHaveLength(1);
+  });
+
+  it('sends an action that never left on the new connection', async () => {
+    const { fake, driver } = await setup('m108');
+    await driver.start();
+    fake.drop();
+    await sleep(20);
+    await driver.press(Key.RIGHT);
+    expect(fake.calls('Input.dispatchKeyEvent').map((r) => [r.params.type, r.connection])).toEqual([
+      ['rawKeyDown', 2],
+      ['keyUp', 2],
+    ]);
+  });
+});
+
+describe('a press that fails', () => {
+  it('sends no keyUp on another connection when char drops', async () => {
+    const { fake, driver } = await setup('m47');
+    await driver.start();
+    fake.handlers.set('Input.dispatchKeyEvent', (params) =>
+      params.type === 'char' ? 'close' : undefined,
+    );
+    expect(await code(driver.press(Key.SELECT))).toBe('LEGACY_CDP_CONNECTION_LOST');
+    await sleep(50);
+    expect(fake.connections).toBe(1);
+    expect(fake.calls('Input.dispatchKeyEvent').map((r) => r.params.type)).toEqual([
+      'rawKeyDown',
+      'char',
+    ]);
+  });
+
+  it('releases the key on the same connection and keeps the original error', async () => {
+    const { fake, driver } = await setup('m47');
+    await driver.start();
+    fake.handlers.set('Input.dispatchKeyEvent', (params) =>
+      params.type === 'char'
+        ? { error: { code: -32602, message: 'Invalid parameters' } }
+        : undefined,
+    );
+    const error = await driver.press(Key.SELECT).catch((e: unknown) => e);
+    expect(String(error)).toMatch(/Invalid parameters/);
+    expect(fake.calls('Input.dispatchKeyEvent').map((r) => [r.params.type, r.connection])).toEqual([
+      ['rawKeyDown', 1],
+      ['char', 1],
+      ['keyUp', 1],
+    ]);
+  });
+});
+
+describe('stopping', () => {
+  it('cancels a reconnect in flight and leaves no socket open', async () => {
+    const { fake, driver } = await setup('m108');
+    await driver.start();
+    fake.handlers.set('Page.enable', async (_params, { connection }) => {
+      if (connection > 1) await sleep(100);
+      return undefined;
+    });
+    fake.drop();
+    const read = driver.focused().catch((e: unknown) => e);
+    await sleep(40);
+    await driver.stop();
+    expect(await read).toMatchObject({ code: 'LEGACY_CDP_NOT_STARTED' });
+    await sleep(200);
+    expect(fake.connections).toBe(2);
+    expect(fake.openSockets).toBe(0);
+    expect(fake.calls('Runtime.enable').map((r) => r.connection)).toEqual([1]);
+  });
+
+  it('stops a start in progress at once', async () => {
+    const { fake, driver } = await setup('m108');
+    fake.handlers.set('Page.enable', () => 'hang');
+    const started = driver.start().catch((e: unknown) => e);
+    await sleep(40);
+    const at = Date.now();
+    await driver.stop();
+    expect(Date.now() - at).toBeLessThan(1000);
+    expect(await started).toMatchObject({ code: 'LEGACY_CDP_NOT_STARTED' });
+    await sleep(50);
+    expect(fake.openSockets).toBe(0);
+  });
+
+  it('does not open a socket for an aborted signal', async () => {
+    const { fake } = await setup('m108');
+    const error = await CdpConnection.open(fake.wsUrl, {
+      timeoutMs: 1000,
+      signal: AbortSignal.abort(),
+    }).catch((e: unknown) => e);
+    expect(String(error)).toMatch(/aborted/);
+    await sleep(50);
+    expect(fake.connections).toBe(0);
+  });
+});
+
+describe('network emulation after a crash', () => {
+  it('goes back online at the next launch when restoring failed', async () => {
+    const { fake, driver } = await setup('m108');
+    await driver.start();
+    await driver.emit('network-lost');
+    fake.emit('Inspector.targetCrashed');
+    await sleep(20);
+    expect(await code(driver.emit('network-restored'))).toBe('LEGACY_CDP_PAGE_CRASHED');
+    await driver.launch({ payload: { v: 1 } });
+    expect(fake.calls('Network.emulateNetworkConditions').map((r) => r.params.offline)).toEqual([
+      true,
+      false,
+    ]);
+    // Online already: the next launch sends nothing.
+    await driver.launch({ payload: { v: 1 } });
+    expect(fake.calls('Network.emulateNetworkConditions')).toHaveLength(2);
+  });
+});
+
+describe('Chrome 47 navigation', () => {
+  it.each(['m47', 'm108'] as const)('fails at once on the error page of %s', async (engine) => {
+    const { fake, driver } = await setup(engine);
+    await driver.start();
+    fake.page.fails = true;
+    const at = Date.now();
+    const error = await driver.launch({ payload: { v: 1 } }).catch((e: unknown) => e);
+    expect(error).toMatchObject({ code: 'WEB_LAUNCH_FAILED' });
+    expect(String(error)).toMatch(/error page/);
+    expect(Date.now() - at).toBeLessThan(2000);
+  });
+
+  it('waits for the reloaded document, not the one still answering', async () => {
+    const { fake, driver } = await setup('m47', { initScript: true });
+    fake.dropOnFirstNavigation = true;
+    await driver.start();
+    await driver.launch({ payload: { v: 1 } });
+    expect(fake.calls('Page.reload')).toHaveLength(1);
+    expect(fake.page).toMatchObject({ payload: true, stale: false });
+    // The old document answers longer than one poll.
+    expect(M47_COMMIT_MS).toBeGreaterThan(50);
+  });
+
+  it('keeps polling while redirects replace the document', async () => {
+    const { fake, driver } = await setup('m108');
+    await driver.start();
+    let lost = 0;
+    fake.handlers.set('Runtime.evaluate', (params) => {
+      if (!String(params.expression).includes('readyState') || lost >= 4) return undefined;
+      lost++;
+      return { error: { code: -32000, message: 'Cannot find context with specified id' } };
+    });
+    await driver.launch({ payload: { v: 1 } });
+    expect(lost).toBe(4);
+  });
+
+  it('fails unloading a crashed page at once', async () => {
+    const { fake, driver } = await setup('m108');
+    await driver.start();
+    await driver.launch({ payload: { v: 1 } });
+    fake.handlers.set('Runtime.evaluate', () =>
+      fake.page.href === 'about:blank'
+        ? (setTimeout(() => fake.emit('Inspector.targetCrashed'), 5), 'hang')
+        : undefined,
+    );
+    const at = Date.now();
+    expect(await code(driver.terminate())).toBe('LEGACY_CDP_PAGE_CRASHED');
+    expect(Date.now() - at).toBeLessThan(2000);
+  });
+});
+
+describe('Chrome 47 console', () => {
+  it('formats every argument of a console call', async () => {
+    const { fake, driver } = await setup('m47');
+    await driver.start();
+    fake.emit('Console.messageAdded', {
+      message: {
+        source: 'console-api',
+        level: 'log',
+        text: 'count',
+        parameters: [
+          { type: 'string', value: 'count' },
+          { type: 'number', value: 2 },
+          { type: 'object', description: 'Object' },
+        ],
+        timestamp: 1_700_000_000,
+      },
+    });
+    await driver.focused();
+    expect((await driver.drainLogs()).map((l) => l.message)).toEqual(['count 2 Object']);
+  });
+});
+
+describe('endpoints', () => {
+  it('keeps the query and path of an HTTP endpoint', async () => {
+    const { fake } = await setup('m108');
+    const url = await pageWebSocketUrl(`${fake.httpUrl}/browsers/7?token=abc`, { timeoutMs: 1000 });
+    expect(url).toBe(fake.wsUrl);
+    expect(fake.listRequests).toEqual(['/browsers/7/json/list?token=abc']);
+  });
+});
+
+describe('options', () => {
+  const device = (headers: unknown) => ({ address: 'ws://tv:9222', meta: { headers } });
+
+  it('rejects headers that are no object of strings', () => {
+    for (const headers of [['Authorization', 'x'], 'x', { a: 1 }]) {
+      expect(() =>
+        resolveOptions({ url: 'http://tv.local/', headers } as never, {}, device(undefined)),
+      ).toThrow(expect.objectContaining({ code: 'WEB_INVALID_CONFIG' }));
+    }
+    expect(() => resolveOptions({ url: 'http://tv.local/' }, {}, device([]))).toThrow(
+      expect.objectContaining({ code: 'WEB_INVALID_CONFIG' }),
+    );
+  });
+
+  it("lets the leased device's headers win, whatever their case", () => {
+    const resolved = resolveOptions(
+      { url: 'http://tv.local/', headers: { authorization: 'Bearer config', 'X-Trace': '1' } },
+      {},
+      device({ Authorization: 'Bearer lease' }),
+    );
+    expect(resolved.headers).toEqual({ Authorization: 'Bearer lease', 'X-Trace': '1' });
   });
 });

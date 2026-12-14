@@ -23,7 +23,8 @@ export interface LegacyCdpDriverOptions {
   readonly endpoint?: string;
   /**
    * HTTP headers for the endpoint, e.g. `{ Authorization: `Bearer ${process.env.TOKEN}` }`.
-   * A leased device's `meta.headers` add to them. Never logged.
+   * A leased device's `meta.headers` are merged over them: for a header both set (in any case),
+   * the lease's value is sent. Never logged.
    */
   readonly headers?: Readonly<Record<string, string>>;
   /** Attribute holding test IDs. Default `data-testid`. */
@@ -101,6 +102,7 @@ function headersOf(value: unknown, where: string): Record<string, string> {
   const ok =
     typeof value === 'object' &&
     value !== null &&
+    !Array.isArray(value) &&
     Object.values(value).every((v) => typeof v === 'string');
   if (!ok) {
     throw invalid(
@@ -111,9 +113,20 @@ function headersOf(value: unknown, where: string): Record<string, string> {
   return { ...(value as Record<string, string>) };
 }
 
+/** `base` with `over` on top; header names compare without case, as in HTTP. */
+function mergeHeaders(
+  base: Record<string, string>,
+  over: Record<string, string>,
+): Record<string, string> {
+  const names = new Set(Object.keys(over).map((name) => name.toLowerCase()));
+  const kept = Object.entries(base).filter(([name]) => !names.has(name.toLowerCase()));
+  return { ...Object.fromEntries(kept), ...over };
+}
+
 /**
- * Merges the app config and platform options (platform wins), takes the endpoint and headers
- * from the leased device unless set, and validates the result. Throws `ToetsError`
+ * Merges the app config and platform options (platform wins), takes the endpoint from the leased
+ * device unless set, merges the device's `meta.headers` over `headers` (the lease wins), and
+ * validates the result. Throws `ToetsError`
  * (`WEB_INVALID_CONFIG`, `LEGACY_CDP_NO_ENDPOINT`) for anything missing or malformed.
  */
 export function resolveOptions(
@@ -173,10 +186,10 @@ export function resolveOptions(
   return {
     url,
     endpoint,
-    headers: {
-      ...headersOf(merged.headers, '`headers`'),
-      ...headersOf(device?.meta.headers, '`meta.headers` of the leased device'),
-    },
+    headers: mergeHeaders(
+      headersOf(merged.headers, '`headers`'),
+      headersOf(device?.meta.headers, '`meta.headers` of the leased device'),
+    ),
     testIdAttribute: optionalString(merged, 'testIdAttribute') ?? 'data-testid',
     keys: resolveKeyMap(
       merged.keys as WebKeyMap | undefined,

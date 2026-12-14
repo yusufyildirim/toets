@@ -88,15 +88,15 @@ Codes from the SDK host (`sdk.*`) surface as `ToetsError` with the same code.
 
 ## @toets/driver-legacy-cdp
 
-| Code                         | Meaning                                                                                                  | Docs                                                                       |
-| ---------------------------- | -------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| `LEGACY_CDP_CONNECT_FAILED`  | The DevTools endpoint refused the connection, listed no page, or was unreachable for 15 s.               | [driver-legacy-cdp/connection](../../driver-legacy-cdp/docs/connection.md) |
-| `LEGACY_CDP_CONNECTION_LOST` | An action (key press, text, navigation) was in flight when the connection dropped; it is not sent again. | [driver-legacy-cdp/connection](../../driver-legacy-cdp/docs/connection.md) |
-| `LEGACY_CDP_EVALUATE_FAILED` | A script the driver evaluates in the page threw or returned nothing usable.                              | [driver-legacy-cdp/setup](../../driver-legacy-cdp/docs/setup.md)           |
-| `LEGACY_CDP_NO_ENDPOINT`     | No DevTools endpoint: no `endpoint` option and no leased device address.                                 | [driver-legacy-cdp/setup](../../driver-legacy-cdp/docs/setup.md)           |
-| `LEGACY_CDP_NOT_STARTED`     | A driver call before `start()` or after `stop()`.                                                        |                                                                            |
-| `LEGACY_CDP_PAGE_CRASHED`    | The page reported a crash; calls fail until the next launch.                                             | [driver-legacy-cdp/connection](../../driver-legacy-cdp/docs/connection.md) |
-| `LEGACY_CDP_TIMEOUT`         | The page did not answer a DevTools command in time.                                                      | [driver-legacy-cdp/connection](../../driver-legacy-cdp/docs/connection.md) |
+| Code                         | Meaning                                                                                                                                    | Docs                                                                       |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------- |
+| `LEGACY_CDP_CONNECT_FAILED`  | The DevTools endpoint refused the connection, listed no page, or was unreachable for 15 s.                                                 | [driver-legacy-cdp/connection](../../driver-legacy-cdp/docs/connection.md) |
+| `LEGACY_CDP_CONNECTION_LOST` | An action (key press, text, editing command, lifecycle event, navigation) was in flight when the connection dropped; it is not sent again. | [driver-legacy-cdp/connection](../../driver-legacy-cdp/docs/connection.md) |
+| `LEGACY_CDP_EVALUATE_FAILED` | A script the driver evaluates in the page threw or returned nothing usable.                                                                | [driver-legacy-cdp/setup](../../driver-legacy-cdp/docs/setup.md)           |
+| `LEGACY_CDP_NO_ENDPOINT`     | No DevTools endpoint: no `endpoint` option and no leased device address.                                                                   | [driver-legacy-cdp/setup](../../driver-legacy-cdp/docs/setup.md)           |
+| `LEGACY_CDP_NOT_STARTED`     | A driver call before `start()` or after `stop()`, or one `stop()` cancelled.                                                               | [driver-legacy-cdp/connection](../../driver-legacy-cdp/docs/connection.md) |
+| `LEGACY_CDP_PAGE_CRASHED`    | The page reported a crash; calls fail until the next launch.                                                                               | [driver-legacy-cdp/connection](../../driver-legacy-cdp/docs/connection.md) |
+| `LEGACY_CDP_TIMEOUT`         | The page did not answer a DevTools command in time.                                                                                        | [driver-legacy-cdp/connection](../../driver-legacy-cdp/docs/connection.md) |
 
 ## @toets/driver-android-tv
 

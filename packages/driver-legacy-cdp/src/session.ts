@@ -3,10 +3,12 @@
  * time, reopened on demand. Each (re)connect enables the domains the driver listens to and runs
  * the driver's `onConnect` (init scripts), so a new connection looks like the old one.
  *
- * Delivery rules: a read (idempotent) whose connection drops is sent once more on the next
- * connection; anything else (a key press, a navigation) fails with `LEGACY_CDP_CONNECTION_LOST`,
- * because whether the page got it is unknown. Once the page reports a crash
- * (`Inspector.targetCrashed`), calls fail with `LEGACY_CDP_PAGE_CRASHED` until `launch` clears it.
+ * Delivery rules: a command that never left (the socket was already closing) is sent on the next
+ * connection. A read (idempotent) whose connection drops after it was sent is sent once more;
+ * anything else (a key press, a navigation) fails with `LEGACY_CDP_CONNECTION_LOST`, because
+ * whether the page got it is unknown. Once the page reports a crash (`Inspector.targetCrashed`),
+ * calls fail with `LEGACY_CDP_PAGE_CRASHED` until `launch` clears it. `close()` cancels a
+ * (re)connect in flight and closes any connection it opens.
  */
 import { ToetsError, packageDocsLink, sleep } from '@toets/core';
 import {
@@ -46,8 +48,16 @@ export interface PageSessionOptions {
 export interface SendOptions {
   /** Safe to send twice: a read. Sent again once when the connection drops. Default false. */
   readonly idempotent?: boolean;
+  /**
+   * Send on this connection only, never reconnecting: the rest of an action that started there
+   * (the `keyUp` of a key press). Fails with `LEGACY_CDP_CONNECTION_LOST` once it closed.
+   */
+  readonly on?: CdpConnection;
   readonly timeoutMs?: number;
 }
+
+/** How often a command that never left is tried on a new connection. */
+const UNSENT_ATTEMPTS = 3;
 
 const CONNECTION_DOCS = packageDocsLink('driver-legacy-cdp', 'connection');
 
@@ -59,6 +69,8 @@ export class PageSession {
   #features: EngineFeatures = { domains: new Set(), runtimeLogs: false };
   #crashed = false;
   #stopped = false;
+  /** Aborted by {@link close}: cancels a (re)connect in flight. */
+  readonly #stop = new AbortController();
   #connects = 0;
 
   constructor(opts: PageSessionOptions) {
@@ -86,6 +98,11 @@ export class PageSession {
     return this.#ready();
   }
 
+  /** Whether `connection` is the session's open connection, and the page has not crashed. */
+  usable(connection: CdpConnection): boolean {
+    return !this.#stopped && !this.#crashed && this.#connection === connection && connection.open;
+  }
+
   /**
    * Forgets a crash (`launch`), keeping the connection: navigating the crashed page starts a
    * new renderer. Returns whether the page had crashed.
@@ -103,17 +120,25 @@ export class PageSession {
     opts: SendOptions = {},
   ): Promise<T> {
     const timeoutMs = opts.timeoutMs ?? this.#opts.commandTimeoutMs ?? 30_000;
-    for (let attempt = 0; ; attempt++) {
+    let resent = false;
+    for (let attempt = 1; ; attempt++) {
       if (this.#crashed) throw this.#crashError(method);
-      const connection = await this.#ready();
+      if (this.#stopped) throw stoppedError();
+      const connection = opts.on ?? (await this.#ready());
       try {
         return await connection.send<T>(method, params, timeoutMs);
       } catch (error) {
         if (error instanceof CrashedSignal || this.#crashed) throw this.#crashError(method);
         if (error instanceof CdpClosedError) {
-          if (opts.idempotent && attempt === 0) continue;
-          if (opts.idempotent) throw this.#lostError(method, error, 'read');
-          throw this.#lostError(method, error, 'action');
+          if (this.#stopped) throw stoppedError();
+          const retry =
+            opts.on === undefined &&
+            (error.sent ? opts.idempotent === true && !resent : attempt < UNSENT_ATTEMPTS);
+          if (retry) {
+            resent ||= error.sent;
+            continue;
+          }
+          throw this.#lostError(method, error, opts.idempotent ? 'read' : 'action');
         }
         if (error instanceof CdpTimeoutError) {
           throw new ToetsError(
@@ -131,26 +156,24 @@ export class PageSession {
     }
   }
 
-  /** Closes the connection for good. */
+  /** Closes the connection for good, and cancels a (re)connect in flight. */
   close(): void {
     this.#stopped = true;
+    this.#stop.abort(stoppedError());
     this.#connection?.close();
     this.#connection = null;
   }
 
   async #ready(signal?: AbortSignal): Promise<CdpConnection> {
-    if (this.#stopped) {
-      throw new ToetsError('LEGACY_CDP_NOT_STARTED', 'The legacy CDP driver is stopped.', {
-        hint: 'Call `start()` first (the toets runner does this once per worker).',
-      });
-    }
+    if (this.#stopped) throw stoppedError();
     const current = this.#connection;
-    if (current && !current.closed) return current;
-    this.#connecting ??= this.#reconnect(signal).finally(() => (this.#connecting = null));
+    if (current?.open) return current;
+    const cancel = signal ? AbortSignal.any([this.#stop.signal, signal]) : this.#stop.signal;
+    this.#connecting ??= this.#reconnect(cancel).finally(() => (this.#connecting = null));
     return this.#connecting;
   }
 
-  async #reconnect(signal?: AbortSignal): Promise<CdpConnection> {
+  async #reconnect(signal: AbortSignal): Promise<CdpConnection> {
     const budget = this.#opts.reconnectMs ?? 15_000;
     const deadline = Date.now() + budget;
     let delay = 250;
@@ -158,10 +181,14 @@ export class PageSession {
     for (;;) {
       try {
         const connection = await this.#open(signal);
+        if (signal.aborted) {
+          connection.close();
+          throw signal.reason;
+        }
         this.#connection = connection;
         return connection;
       } catch (error) {
-        if (signal?.aborted) throw signal.reason;
+        if (signal.aborted) throw signal.reason;
         last = error;
         // Wrong credentials or address do not fix themselves.
         if (error instanceof CdpConnectError && (error.status === 401 || error.status === 403))
@@ -187,11 +214,17 @@ export class PageSession {
     );
   }
 
-  async #open(signal?: AbortSignal): Promise<CdpConnection> {
+  /** Opens and sets up a connection; one opened after `signal` aborted is closed again. */
+  async #open(signal: AbortSignal): Promise<CdpConnection> {
     const { endpoint, headers } = this.#opts;
-    const openOpts = { headers, timeoutMs: 10_000, ...(signal ? { signal } : {}) };
+    const openOpts = { headers, timeoutMs: 10_000, signal };
     const url = await pageWebSocketUrl(endpoint, openOpts);
+    signal.throwIfAborted();
     const connection = await CdpConnection.open(url, openOpts);
+    if (signal.aborted) {
+      connection.close();
+      throw signal.reason;
+    }
     this.#connects++;
     if (this.#connects > 1) this.#opts.log('legacy-cdp: reconnected to the page');
     connection.onClose((code, reason) => {
@@ -205,16 +238,24 @@ export class PageSession {
       this.#opts.log('legacy-cdp: the page crashed');
       connection.failPending(() => new CrashedSignal());
     });
+    // Stopping fails the commands in flight at once instead of after their timeout.
+    const onAbort = (): void => connection.close();
+    signal.addEventListener('abort', onAbort, { once: true });
     try {
       const features = await detectFeatures(connection);
+      signal.throwIfAborted();
       this.#features = features;
       this.#opts.listen(connection, features);
       await enableDomains(connection, features);
+      signal.throwIfAborted();
       await this.#opts.onConnect(connection, features);
+      signal.throwIfAborted();
       return connection;
     } catch (error) {
       connection.close();
       throw error;
+    } finally {
+      signal.removeEventListener('abort', onAbort);
     }
   }
 
@@ -226,8 +267,9 @@ export class PageSession {
   }
 
   #lostError(method: string, error: CdpClosedError, kind: 'read' | 'action'): ToetsError {
-    const message =
-      kind === 'action'
+    const message = !error.sent
+      ? `The DevTools connection closed before ${method} was sent.`
+      : kind === 'action'
         ? `The DevTools connection closed during ${method}: whether the page got it is unknown, so toets does not send it again.`
         : `The DevTools connection closed twice during ${method}.`;
     return new ToetsError('LEGACY_CDP_CONNECTION_LOST', message, {
@@ -242,6 +284,13 @@ export class PageSession {
 
 /** Rejection of commands in flight when the page crashes. */
 class CrashedSignal extends Error {}
+
+function stoppedError(): ToetsError {
+  return new ToetsError('LEGACY_CDP_NOT_STARTED', 'The legacy CDP driver is stopped.', {
+    hint: 'Call `start()` first (the toets runner does this once per worker).',
+    docs: CONNECTION_DOCS,
+  });
+}
 
 async function detectFeatures(connection: CdpConnection): Promise<EngineFeatures> {
   let domains = new Set<string>();

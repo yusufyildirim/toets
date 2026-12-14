@@ -17,12 +17,16 @@ export class CdpCommandError extends Error {
   }
 }
 
-/** The connection closed before a command was answered: whether it was delivered is unknown. */
+/**
+ * The connection closed before a command was answered. With `sent`, whether the page got it is
+ * unknown; without, it never left this process and is safe to send on another connection.
+ */
 export class CdpClosedError extends Error {
   constructor(
     readonly method: string,
     readonly closeCode: number,
     readonly reason: string,
+    readonly sent = true,
   ) {
     super(`${method}: the DevTools connection closed (${closeCode}${reason ? ` ${reason}` : ''})`);
     this.name = 'CdpClosedError';
@@ -86,8 +90,9 @@ export class CdpConnection {
     ws.on('error', () => {});
   }
 
-  /** Opens a WebSocket to a page's `webSocketDebuggerUrl`. */
+  /** Opens a WebSocket to a page's `webSocketDebuggerUrl`. An aborted `signal` opens nothing. */
   static open(url: string, opts: CdpOpenOptions): Promise<CdpConnection> {
+    if (opts.signal?.aborted) return Promise.reject(new CdpConnectError('aborted'));
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(url, {
         headers: { ...opts.headers },
@@ -127,19 +132,28 @@ export class CdpConnection {
     });
   }
 
+  /** Whether commands can be sent: the socket is open, not closing or closed. */
+  get open(): boolean {
+    return this.#closed === null && this.#ws.readyState === WebSocket.OPEN;
+  }
+
   /** Whether the connection closed, with its close code and reason. */
   get closed(): { readonly code: number; readonly reason: string } | null {
     return this.#closed;
   }
 
-  /** Sends a command and resolves with its result. */
+  /**
+   * Sends a command and resolves with its result. A socket that is not open rejects at once
+   * with a {@link CdpClosedError} that was not `sent`.
+   */
   send<T = Record<string, unknown>>(
     method: string,
     params: Record<string, unknown> = {},
     timeoutMs = 30_000,
   ): Promise<T> {
-    if (this.#closed) {
-      return Promise.reject(new CdpClosedError(method, this.#closed.code, this.#closed.reason));
+    if (!this.open) {
+      const { code, reason } = this.#closed ?? { code: 1006, reason: 'closing' };
+      return Promise.reject(new CdpClosedError(method, code, reason, false));
     }
     const id = this.#nextId++;
     return new Promise<T>((resolve, reject) => {
@@ -153,7 +167,12 @@ export class CdpConnection {
         reject,
         timer,
       });
-      this.#ws.send(JSON.stringify({ id, method, params }));
+      this.#ws.send(JSON.stringify({ id, method, params }), (error) => {
+        // The write failed (the socket broke while sending): the page may have got part of it.
+        if (!error || !this.#pending.delete(id)) return;
+        clearTimeout(timer);
+        reject(new CdpClosedError(method, 1006, error.message));
+      });
     });
   }
 
@@ -242,11 +261,16 @@ interface ListedTarget {
 
 /**
  * The page WebSocket URL of an endpoint: a `ws(s)://` URL as is, or for an `http(s)://`
- * endpoint the first page its `/json/list` lists.
+ * endpoint the first page its `/json/list` lists. The list is fetched below the endpoint's path,
+ * with its query (`https://host/b/7?token=t` lists `https://host/b/7/json/list?token=t`). A page
+ * URL on the same host as an `https:` endpoint is upgraded to `wss:`: a TLS proxy in front of
+ * the browser passes on the browser's own `ws:` URLs.
  */
 export async function pageWebSocketUrl(endpoint: string, opts: CdpOpenOptions): Promise<string> {
   if (/^wss?:/i.test(endpoint)) return endpoint;
-  const list = new URL('json/list', endpoint.endsWith('/') ? endpoint : `${endpoint}/`);
+  const list = new URL(endpoint);
+  list.pathname = `${list.pathname.replace(/\/$/, '')}/json/list`;
+  list.hash = '';
   const signals = [AbortSignal.timeout(opts.timeoutMs), ...(opts.signal ? [opts.signal] : [])];
   let res: Response;
   try {
@@ -276,5 +300,14 @@ export async function pageWebSocketUrl(endpoint: string, opts: CdpOpenOptions): 
       'it lists no page to attach to (a page another DevTools client holds is not listed)',
     );
   }
-  return page.webSocketDebuggerUrl as string;
+  const url = page.webSocketDebuggerUrl as string;
+  if (list.protocol !== 'https:' || !/^ws:/i.test(url)) return url;
+  try {
+    const ws = new URL(url);
+    if (ws.hostname !== list.hostname) return url;
+    ws.protocol = 'wss:';
+    return ws.href;
+  } catch {
+    return url;
+  }
 }

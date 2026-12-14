@@ -3,6 +3,10 @@
  * answers like Chrome 47 (`m47`) or a modern engine (`m108`) and simulates just enough of a
  * page (location, ready state, the launch payload, the in-page agent) for the driver's
  * protocol paths. Tests script drops, crashes and events on top.
+ *
+ * Like Chrome 47 (before PlzNavigate), `m47` keeps the old document answering for a moment after
+ * `Page.navigate` and `Page.reload` are answered, and shows its error page at
+ * `data:text/html,chromewebdata` (newer engines: `chrome-error://chromewebdata/`).
  */
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -43,7 +47,14 @@ export interface FakePage {
   field: 'input' | 'editable' | null;
   /** Agent answers by op. */
   agent: Record<string, unknown>;
+  /** The next document load fails: the engine shows its error page. */
+  fails: boolean;
+  /** The driver's stale-document mark (`window.__toetsStale`) is set in the current document. */
+  stale: boolean;
 }
+
+/** How long `m47` keeps the old document after a navigation or reload is answered. */
+export const M47_COMMIT_MS = 60;
 
 export class FakeCdp {
   readonly received: Received[] = [];
@@ -55,6 +66,8 @@ export class FakeCdp {
     agentInstalled: false,
     status: 200,
     field: null,
+    fails: false,
+    stale: false,
     agent: {
       focused: null,
       query: [],
@@ -66,6 +79,8 @@ export class FakeCdp {
   /** Like a gateway opening a fresh tab: the first navigation away from a blank page drops the socket (4100). */
   dropOnFirstNavigation = false;
   connections = 0;
+  /** Request URLs (path and query) `/json/list` was fetched at. */
+  readonly listRequests: string[] = [];
   readonly #http: Server;
   readonly #wss: WebSocketServer;
   #socket: WebSocket | null = null;
@@ -90,7 +105,9 @@ export class FakeCdp {
         res.writeHead(401).end();
         return;
       }
-      if (req.url === '/json/list') {
+      const path = (req.url ?? '').split('?')[0] ?? '';
+      if (path.endsWith('/json/list')) {
+        fake.listRequests.push(req.url ?? '');
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(
           JSON.stringify([
@@ -119,6 +136,11 @@ export class FakeCdp {
 
   get wsUrl(): string {
     return `ws://127.0.0.1:${(this.#http.address() as AddressInfo).port}/devtools/page/PAGE`;
+  }
+
+  /** Client sockets still open, to see what the driver leaves behind. */
+  get openSockets(): number {
+    return [...this.#wss.clients].filter((ws) => ws.readyState === ws.OPEN).length;
   }
 
   /** Commands received, by method. */
@@ -206,6 +228,8 @@ export class FakeCdp {
       case 'Page.reload':
         this.#load(this.page.href, ws);
         return {};
+      case 'Network.emulateNetworkConditions':
+        return {};
       case 'Page.captureScreenshot':
         return { data: Buffer.from('png').toString('base64') };
       case 'Runtime.evaluate':
@@ -224,8 +248,9 @@ export class FakeCdp {
     } else if (expression.startsWith('(function(){function')) {
       page.agentInstalled = true;
     } else if (expression === 'location.href') value = page.href;
-    else if (expression === '[location.href, document.readyState]')
-      value = [page.href, page.readyState];
+    else if (expression === '[location.href, document.readyState, window.__toetsStale === true]')
+      value = [page.href, page.readyState, page.stale];
+    else if (expression === 'window.__toetsStale = true') page.stale = true;
     else if (expression === '!!window.__TOETS__') value = page.payload;
     else if (expression.includes("t=['text'")) value = page.field;
     const result = value === undefined ? { type: 'undefined' } : { type: typeof value, value };
@@ -245,15 +270,37 @@ export class FakeCdp {
   }
 
   #load(url: string, ws: WebSocket): void {
+    // Chrome 47 commits the new document once its response arrived; until then the old one
+    // answers. The init scripts registered when the load starts are the ones it runs.
+    const payload = this.#scripts > 0 || url.includes('__toets=');
+    if (this.engine === 'm47') setTimeout(() => this.#commit(url, payload, ws), M47_COMMIT_MS);
+    else this.#commit(url, payload, ws);
+  }
+
+  #commit(target: string, scripted: boolean, ws: WebSocket): void {
     const page = this.page;
+    const failed = page.fails && target !== 'about:blank';
+    page.fails = false;
+    const url = failed
+      ? this.engine === 'm47'
+        ? 'data:text/html,chromewebdata'
+        : 'chrome-error://chromewebdata/'
+      : target;
     page.href = url;
     page.agentInstalled = false;
-    page.payload = this.#scripts > 0 || url.includes('__toets=');
+    page.stale = false;
+    page.payload = !failed && scripted;
     page.readyState = 'loading';
     const send = (method: string, params: Record<string, unknown>) => {
       if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ method, params }));
     };
-    if (url !== 'about:blank') {
+    if (failed) {
+      send('Network.requestWillBeSent', {
+        requestId: 'R1',
+        request: { url: target },
+        type: 'Document',
+      });
+    } else if (url !== 'about:blank') {
       send('Network.requestWillBeSent', { requestId: 'R1', request: { url }, type: 'Document' });
       send('Network.responseReceived', {
         requestId: 'R1',
