@@ -54,6 +54,8 @@ describe('connecting', () => {
       'Network.enable',
       'Inspector.enable',
       'Console.enable',
+      // Not on Chrome 47: tried, and the error ignored.
+      'Page.bringToFront',
     ]);
   });
 
@@ -122,6 +124,14 @@ describe('reads', () => {
     // Domains are enabled again on the new connection.
     expect(fake.calls('Page.enable').map((r) => r.connection)).toEqual([1, 2]);
     expect(logs).toContain('legacy-cdp: reconnected to the page');
+  });
+
+  it('gives the page window focus on every connection', async () => {
+    const { fake, driver } = await setup('m108');
+    await driver.start();
+    fake.drop();
+    await driver.focused();
+    expect(fake.calls('Page.bringToFront').map((r) => r.connection)).toEqual([1, 2]);
   });
 });
 

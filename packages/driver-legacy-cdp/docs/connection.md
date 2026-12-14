@@ -4,7 +4,7 @@ order: 4
 
 # Connection, reconnects and crashes
 
-The driver holds one DevTools WebSocket to the page and opens a new one whenever it dropped: a remote browser restarts its debugging connection, a gateway moves the page to a fresh tab (close code 4100), the network hiccups. Every new connection enables the same domains again, registers the launch payload's init script again and restores network emulation, so it looks like the old one. The in-page agent lives in the document and is installed again only when a new document lacks it.
+The driver holds one DevTools WebSocket to the page and opens a new one whenever it dropped: a remote browser restarts its debugging connection, a gateway moves the page to a fresh tab (close code 4100), the network hiccups. Every new connection enables the same domains again, registers the launch payload's init script again and restores network emulation, so it looks like the old one. Each connection also brings the page's window to the front (Chrome 58 and later): a TV browser's page always has window focus, a page in a headless or background browser does not, and apps that wait for focus events never settle without it. The in-page agent lives in the document and is installed again only when a new document lacks it.
 
 ## What is sent again, and what never is
 

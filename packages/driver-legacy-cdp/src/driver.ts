@@ -410,8 +410,18 @@ export class LegacyCdpDriver implements Driver {
     this.#session = session;
   }
 
-  /** Restores per-connection state on a new connection: the init script, network emulation. */
+  /**
+   * Sets up a new connection: window focus, and the per-connection state to restore (the init
+   * script, network emulation).
+   */
   async #onConnect(connection: CdpConnection): Promise<void> {
+    // A TV browser's page always has window focus; a page in a headless or background browser
+    // does not, and apps waiting for focus events never settle. `bringToFront` focuses its window
+    // (focus emulation would too, but breaks navigations right after a renderer crash). Engines
+    // without it (before Chrome 58) are TV engines or windows that have focus anyway.
+    await connection.send('Page.bringToFront', {}, 10_000).catch((error: unknown) => {
+      if (!(error instanceof CdpCommandError)) throw error;
+    });
     this.#initScriptAt = null;
     if (this.#initScript !== null) await this.#registerInitScript(connection, this.#initScript);
     if (this.#offline) {

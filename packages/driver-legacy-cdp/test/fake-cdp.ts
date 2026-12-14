@@ -192,6 +192,8 @@ export class FakeCdp {
         if (this.engine === 'm47') return unknown;
         this.#scripts++;
         return { identifier: String(this.#scripts) };
+      case 'Page.bringToFront':
+        return this.engine === 'm47' ? unknown : {};
       case 'Page.addScriptToEvaluateOnLoad':
         this.#scripts++;
         return { identifier: String(this.#scripts) };

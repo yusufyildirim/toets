@@ -1,0 +1,16 @@
+import WebSocket from 'ws';
+const list = await (await fetch(`${process.argv[2]}/json/list`)).json() as { type: string; webSocketDebuggerUrl: string }[];
+const ws = new WebSocket(list.find((t) => t.type === 'page')!.webSocketDebuggerUrl);
+await new Promise((r) => ws.once('open', r));
+let id = 0;
+const send = (method: string, params = {}) => new Promise<any>((res) => { const i = ++id; const h = (d: any) => { const m = JSON.parse(String(d)); if (m.id === i) { ws.off('message', h); res(m); } }; ws.on('message', h); ws.send(JSON.stringify({ id: i, method, params })); });
+const ev = async () => (await send('Runtime.evaluate', { expression: 'document.hasFocus()', returnByValue: true })).result.result.value;
+await send('Page.navigate', { url: 'http://localhost:8091/api/catalog' });
+await new Promise((r) => setTimeout(r, 300));
+console.log('before', await ev());
+console.log(JSON.stringify(await send('Page.bringToFront')));
+console.log('after bringToFront', await ev());
+await send('Page.navigate', { url: 'http://localhost:8091/api/catalog?y' });
+await new Promise((r) => setTimeout(r, 300));
+console.log('after navigation', await ev());
+ws.close();
