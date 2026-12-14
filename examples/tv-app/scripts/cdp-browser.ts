@@ -10,7 +10,7 @@
  * endpoint it got, with the headers it needs in `meta.headers`.
  */
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -85,9 +85,30 @@ export async function launchBrowser(executable: string, profile: string): Promis
   return { endpoint: http, pid: browser.pid ?? 0 };
 }
 
+/**
+ * Playwright's Chromium, or its headless shell when only that is installed (as in CI, with
+ * `playwright install --only-shell`): both speak the DevTools Protocol the driver needs.
+ */
+export function chromiumExecutable(full = chromium.executablePath()): string {
+  if (existsSync(full)) return full;
+  // `<cache>/chromium-<rev>/...` (deeper on macOS, inside the app) sits next to
+  // `<cache>/chromium_headless_shell-<rev>/<platform dir>/chrome-headless-shell`.
+  const build = /^(.*[\\/])chromium-(\d+)(?=[\\/])/.exec(full);
+  const shell = build ? `${build[1]}chromium_headless_shell-${build[2]}` : undefined;
+  if (shell !== undefined && existsSync(shell)) {
+    for (const dir of readdirSync(shell)) {
+      for (const name of ['chrome-headless-shell', 'chrome-headless-shell.exe']) {
+        const binary = join(shell, dir, name);
+        if (existsSync(binary)) return binary;
+      }
+    }
+  }
+  return full;
+}
+
 async function acquire(): Promise<void> {
   const profile = mkdtempSync(join(tmpdir(), 'toets-cdp-'));
-  const { endpoint, pid } = await launchBrowser(chromium.executablePath(), profile);
+  const { endpoint, pid } = await launchBrowser(chromiumExecutable(), profile);
   process.stdout.write(
     `${JSON.stringify({ address: endpoint, id: String(pid), meta: { profile } })}\n`,
   );
