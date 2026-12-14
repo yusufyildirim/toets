@@ -282,7 +282,8 @@ async function attachNetwork(runtime: AppRuntime, testInfo: TestInfo): Promise<v
 const MIRROR_FAILURE_MAX_MS = 10_000;
 
 /**
- * The test's mirror page, when Playwright records a trace of a native test (see `mirror.ts`).
+ * The test's mirror page, when Playwright records a trace of a test whose app is not in a
+ * Playwright page (devices, browsers driven over CDP; see `mirror.ts`).
  * Chromium that can not start leaves the trace without one and adds a `warning`. A test that
  * continues a serial group starts on the screen the previous test left, so that is shown at
  * once; any other test starts with a black page until its first action (`launch`).
@@ -299,9 +300,9 @@ async function openMirror(
     readonly warn: (message: string) => void;
   },
 ): Promise<Mirror | undefined> {
-  const platform = runtime.driver.platform;
-  // Web traces record the app's own page.
-  if (platform === 'web') return undefined;
+  const { platform, ownsPlaywrightPage } = runtime.driver;
+  // Traces of a Playwright page record that page itself.
+  if (ownsPlaywrightPage) return undefined;
   if (!traceRecords(opts.trace, opts.testInfo) || inspectorActive()) return undefined;
   try {
     const replay = new MirrorReplay(traceRecordsNetwork(opts.trace), opts.warn);
@@ -493,11 +494,10 @@ export const test = base.extend<ToetsTestFixtures, ToetsWorkerFixtures>({
         setMirror(testInfo, undefined);
         await mirror?.close(mirrorCloseBudget(testInfo));
         const failurePng = failed ? await attachFailure(runtime, testInfo, warn) : null;
-        // Playwright's `screenshot`, from the device: web keeps Playwright's own.
-        const shotMode =
-          driver.platform === 'web'
-            ? 'off'
-            : deviceScreenshotMode(worker.config.screenshot, screenshot);
+        // Playwright's `screenshot`, from the device: a Playwright page keeps Playwright's own.
+        const shotMode = driver.ownsPlaywrightPage
+          ? 'off'
+          : deviceScreenshotMode(worker.config.screenshot, screenshot);
         if (shouldCapture(shotMode, testInfo)) {
           await attachDeviceScreenshot(runtime, testInfo, failurePng, failed, warn);
         }

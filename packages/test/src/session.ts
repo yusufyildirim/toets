@@ -10,11 +10,17 @@ import type { FullConfig } from '@playwright/test';
 import { startDeviceSession } from '@toets/core/runner';
 import type { ToetsProjectConfig } from './config.js';
 
-/** Whether any project runs on a device platform (web needs no device session). */
-function hasDeviceProjects(config: FullConfig): boolean {
+/**
+ * Whether any project may lease `managed` devices, the only ones a session keeps warm: device
+ * platforms unless they select other devices, and any project selecting `managed` ones.
+ */
+function usesManagedDevices(config: FullConfig): boolean {
   return config.projects.some((project) => {
     const toets = (project.use as { toets?: ToetsProjectConfig } | undefined)?.toets;
-    return toets !== undefined && toets.platform !== 'web';
+    if (toets === undefined) return false;
+    const devices = toets.devices;
+    if (devices === undefined) return toets.platform !== 'web';
+    return devices === 'managed' || devices.mode === 'managed';
   });
 }
 
@@ -26,7 +32,7 @@ function hasDeviceProjects(config: FullConfig): boolean {
 export default async function toetsSession(
   config: FullConfig,
 ): Promise<(() => Promise<void>) | undefined> {
-  if (!hasDeviceProjects(config) || process.env.TOETS_SESSION) return undefined;
+  if (!usesManagedDevices(config) || process.env.TOETS_SESSION) return undefined;
   const log = (message: string) => {
     if (process.env.TOETS_DEBUG) process.stderr.write(`[toets] ${message}\n`);
   };

@@ -82,6 +82,8 @@ const BASE_CAPABILITIES: readonly Capability[] = [
 export class WebDriver implements Driver {
   readonly platform = 'web' as const;
   readonly capabilities: ReadonlySet<Capability>;
+  /** The app page is Playwright's: Playwright's traces and screenshots record it. */
+  readonly ownsPlaywrightPage = true;
   /**
    * System text entry the way IMEs and TV remote apps enter text: CDP `Input.insertText`
    * (`beforeinput`/`input` events, no key events), deletion with the editing command `delete`.

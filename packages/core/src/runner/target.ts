@@ -20,6 +20,33 @@ import { loadDriverModule } from './load.js';
 export type MockServerFactory = (opts: MockServerConfig) => Promise<MockServerLike>;
 
 /**
+ * A port to listen on: a number (`0`: a free port), or a function of the worker's slot for
+ * setups that forward known ports to the test host, e.g. `({ parallelIndex }) => 9400 + parallelIndex`.
+ */
+export type PortOption = number | ((worker: { readonly parallelIndex: number }) => number);
+
+/**
+ * Where apps reach the test host's services, the SDK host and the mock server. Both listen on
+ * loopback by default and are handed to the app as `localhost`, which the host's own browser,
+ * the tvOS simulator and Android emulators (through `adb reverse`) reach. A browser or device on
+ * another machine can not: listen on an interface it can reach and hand it that address.
+ */
+export interface ServicesConfig {
+  /**
+   * Interface the SDK host and the mock server listen on, e.g. `192.168.1.20`, or `0.0.0.0`
+   * for every interface. Default: loopback only. The mock server forwards what it does not mock:
+   * expose it only on a network you trust.
+   */
+  readonly listen?: string;
+  /**
+   * Host name or IP address the app reaches them at, put into `sdkUrl` and `mockUrl` of the
+   * launch payload, e.g. `192.168.1.20` or a tunnel's host name. Default: the address they listen
+   * on (`localhost` for loopback and `0.0.0.0`).
+   */
+  readonly address?: string;
+}
+
+/**
  * Runtime options every runner understands: the `toets` options of the test config, which the
  * MCP server reads too.
  */
@@ -32,9 +59,10 @@ export interface RuntimeConfig {
   readonly sdk?:
     | boolean
     | {
-        readonly port?: number;
+        /** Port of the SDK host. Default: a free port. */
+        readonly port?: PortOption;
         /** Custom host factory; default `createSdkHost` from `@toets/protocol/host`. */
-        readonly createHost?: (opts: { port?: number }) => Promise<SdkHost>;
+        readonly createHost?: (opts: { port?: number; host?: string }) => Promise<SdkHost>;
       };
   /**
    * Host-side network mocking with `@toets/mock` (`network.mock`): `true`, or the server
@@ -42,10 +70,17 @@ export interface RuntimeConfig {
    */
   readonly mock?:
     | boolean
-    | (MockServerConfig & {
+    | (Omit<MockServerConfig, 'port' | 'host'> & {
+        /** Port of the mock server. Default: a free port. */
+        readonly port?: PortOption;
         /** Custom server factory; default `createMockServer` from `@toets/mock`. */
         readonly createServer?: MockServerFactory;
       });
+  /**
+   * Where apps reach the SDK host and the mock server. Only remote targets (a browser or device
+   * on another machine) need it. Default: loopback, handed to the app as `localhost`.
+   */
+  readonly services?: ServicesConfig;
   /**
    * App-level key overrides: how a semantic key is performed when the app maps it to another
    * gesture, e.g. `{ FAST_FORWARD: { as: Key.RIGHT, holdMs: 800 } }`. Flagged in reports.
@@ -82,6 +117,7 @@ export function mergeRuntimeConfig<T extends RuntimeConfig>(base: T, over: T): T
     ...over,
     ...(sdk === undefined ? {} : { sdk }),
     ...(mock === undefined ? {} : { mock }),
+    services: { ...base.services, ...over.services },
     keyOverrides: { ...base.keyOverrides, ...over.keyOverrides },
     timeouts: { ...base.timeouts, ...over.timeouts },
     idle: { ...base.idle, ...over.idle },
@@ -155,13 +191,48 @@ export interface TargetStopOptions {
   readonly timeoutMs?: number;
 }
 
+/** The port a {@link PortOption} names for this worker; `undefined` when unset. */
+function resolvePort(
+  port: PortOption | undefined,
+  service: string,
+  parallelIndex: number,
+): number | undefined {
+  const value = typeof port === 'function' ? port({ parallelIndex }) : port;
+  if (value === undefined) return undefined;
+  if (!Number.isInteger(value) || value < 0 || value > 65535) {
+    throw new ToetsError(
+      'INVALID_PORT',
+      `The ${service} port is ${String(value)}, which is no port number.`,
+      {
+        hint: 'Use an integer from 0 (a free port) to 65535, or a function of `parallelIndex` returning one.',
+        docs: packageDocsLink('test', 'config'),
+      },
+    );
+  }
+  return value;
+}
+
+/** Where a service listens: its port and the `services.listen` interface. */
+interface ListenAt {
+  readonly host: string | undefined;
+  readonly parallelIndex: number;
+}
+
 async function startSdkHost(
   sdk: RuntimeConfig['sdk'],
+  at: ListenAt,
   log: (m: string) => void,
 ): Promise<SdkHost | undefined> {
   if (!sdk) return undefined;
-  const port = typeof sdk === 'object' ? sdk.port : undefined;
-  const opts = port === undefined ? {} : { port };
+  const port = resolvePort(
+    typeof sdk === 'object' ? sdk.port : undefined,
+    'SDK host',
+    at.parallelIndex,
+  );
+  const opts = {
+    ...(port === undefined ? {} : { port }),
+    ...(at.host === undefined ? {} : { host: at.host }),
+  };
   if (typeof sdk === 'object' && sdk.createHost) return sdk.createHost(opts);
   return createSdkHost({
     ...opts,
@@ -175,12 +246,16 @@ async function startSdkHost(
 
 async function startMockServer(
   mock: RuntimeConfig['mock'],
+  at: ListenAt,
   fallback: MockServerFactory | undefined,
 ): Promise<MockServerLike | undefined> {
   if (!mock) return undefined;
-  const { createServer, ...settings } = typeof mock === 'object' ? mock : {};
+  const { createServer, port, ...settings } = typeof mock === 'object' ? mock : {};
+  const resolved = resolvePort(port, 'mock server', at.parallelIndex);
   const opts: MockServerConfig = Object.fromEntries(
-    Object.entries(settings).filter(([, value]) => value !== undefined),
+    Object.entries({ ...settings, port: resolved, host: at.host }).filter(
+      ([, value]) => value !== undefined,
+    ),
   );
   const create = createServer ?? fallback;
   if (!create) {
@@ -261,10 +336,14 @@ export class RunningTarget {
       await driver.start(signal ? { signal } : undefined);
       throwIfAborted(signal);
 
-      const mock = await startMockServer(options.mock, ctx.createMockServer);
+      const listenAt: ListenAt = {
+        host: options.services?.listen,
+        parallelIndex: ctx.parallelIndex,
+      };
+      const mock = await startMockServer(options.mock, listenAt, ctx.createMockServer);
       if (mock) teardown.session.add('closing the mock server', () => mock.close());
       throwIfAborted(signal);
-      const sdkHost = await startSdkHost(options.sdk, ctx.log);
+      const sdkHost = await startSdkHost(options.sdk, listenAt, ctx.log);
       if (sdkHost) teardown.session.add('closing the SDK host', () => sdkHost.close());
       throwIfAborted(signal);
 
@@ -272,6 +351,7 @@ export class RunningTarget {
         driver,
         sdkHost,
         mock,
+        serviceAddress: options.services?.address,
         keyOverrides: options.keyOverrides,
         timeouts: options.timeouts,
         idle: options.idle,

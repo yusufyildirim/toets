@@ -84,6 +84,12 @@ export interface AppRuntimeOptions {
   readonly sdkHost?: SdkHost | undefined;
   /** Enables network mocking: the launch payload points the app at this server. */
   readonly mock?: MockServerLike | undefined;
+  /**
+   * Host name or IP address the app reaches the SDK host and the mock server at: it replaces the
+   * host of their URLs in the launch payload (the runtime option `services.address`). Default:
+   * their own URLs (`localhost`).
+   */
+  readonly serviceAddress?: string | undefined;
   readonly keyOverrides?: KeyOverrides | undefined;
   readonly timeouts?: Partial<Timeouts> | undefined;
   readonly idle?: Partial<IdleOptions> | undefined;

@@ -65,6 +65,18 @@ interface DeepLinkPlan {
   readonly error?: unknown;
 }
 
+/**
+ * `url` with its host replaced by `address` (a host name or an IP address, IPv6 with or without
+ * brackets); `url` itself without an address. Keeps the URL's form: no trailing slash is added.
+ * @internal
+ */
+export function atAddress(url: string, address: string | undefined): string {
+  if (!address) return url;
+  const out = new URL(url);
+  out.hostname = address.includes(':') && !address.startsWith('[') ? `[${address}]` : address;
+  return url.endsWith('/') || out.pathname !== '/' ? out.href : out.href.slice(0, -1);
+}
+
 const SDK_DOMAIN_OF: Partial<Record<Capability, string>> = Object.fromEntries(
   Object.entries(DOMAIN_CAPABILITIES).flatMap(([domain, caps]) => caps.map((c) => [c, domain])),
 );
@@ -80,6 +92,8 @@ export class AppRuntime implements RuntimeContext {
   readonly target: Target;
   readonly mock: MockServerLike | undefined;
   readonly sdkHost: SdkHost | undefined;
+  /** See {@link AppRuntimeOptions.serviceAddress}. */
+  readonly serviceAddress: string | undefined;
   readonly timeouts: Timeouts;
   readonly idle: IdleOptions;
   readonly remote: RemoteOptions;
@@ -113,6 +127,7 @@ export class AppRuntime implements RuntimeContext {
     });
     this.mock = opts.mock;
     this.sdkHost = opts.sdkHost;
+    this.serviceAddress = opts.serviceAddress;
     this.timeouts = { ...DEFAULT_TIMEOUTS, ...opts.timeouts };
     this.idle = { ...DEFAULT_IDLE, ...opts.idle };
     this.remote = { ...DEFAULT_REMOTE, ...opts.remote };
@@ -316,8 +331,10 @@ export class AppRuntime implements RuntimeContext {
       const token = this.sdkHost?.issueToken();
       const payload: LaunchPayload = {
         v: 1,
-        ...(this.sdkHost && token ? { sdkUrl: this.sdkHost.url, token } : {}),
-        ...(this.mock ? { mockUrl: this.mock.url } : {}),
+        ...(this.sdkHost && token
+          ? { sdkUrl: atAddress(this.sdkHost.url, this.serviceAddress), token }
+          : {}),
+        ...(this.mock ? { mockUrl: atAddress(this.mock.url, this.serviceAddress) } : {}),
         ...(opts.state !== undefined ? { state: opts.state } : {}),
         ...(opts.flags !== undefined ? { flags: opts.flags } : {}),
       };
@@ -407,9 +424,9 @@ export class AppRuntime implements RuntimeContext {
         : '';
       throw new ToetsError(
         'SDK_NOT_CONNECTED',
-        `The app did not connect to the toets SDK host at ${host.url} within ${timeoutMs}ms.`,
+        `The app did not connect to the toets SDK host at ${atAddress(host.url, this.serviceAddress)} within ${timeoutMs}ms.`,
         {
-          hint: `Check that the app includes the toets SDK and starts it at launch, that it reads the launch payload (__toets), and that the device can reach the host (drivers set up adb reverse on Android). For black-box runs, disable toets.sdk.${fromLink}`,
+          hint: `Check that the app includes the toets SDK and starts it at launch, that it reads the launch payload (__toets), and that the device can reach the host (drivers set up adb reverse on Android; a remote browser or device needs \`toets.services\`). For black-box runs, disable toets.sdk.${fromLink}`,
           docs: packageDocsLink('core', 'sdk'),
           cause,
         },

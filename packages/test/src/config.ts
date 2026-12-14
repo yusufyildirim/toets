@@ -13,6 +13,7 @@ import {
   mergeRuntimeConfig,
   type DeviceSelection,
   type MockServerFactory,
+  type PortOption,
   type RuntimeConfig,
 } from '@toets/core/runner';
 import type { RequestHandler } from '@toets/mock';
@@ -45,7 +46,12 @@ export interface ToetsOptions extends Omit<RuntimeConfig, 'timeouts' | 'mock'> {
 }
 
 /** Settings of the per-worker mock server (`toets.mock`). */
-export interface ToetsMockOptions extends Omit<MockServerConfig, 'handlers'> {
+export interface ToetsMockOptions extends Omit<MockServerConfig, 'handlers' | 'port' | 'host'> {
+  /**
+   * Port of the mock server. Default: a free port. A function of the worker slot gives each
+   * worker its own known port, e.g. `({ parallelIndex }) => 9500 + parallelIndex`.
+   */
+  readonly port?: PortOption;
   /**
    * Baseline MSW handlers, active in every test, e.g.
    * `[http.get('https://api.example.com/config', ...)]`. Handlers a test adds with
@@ -102,7 +108,9 @@ export interface ToetsProjectConfig {
    * Playwright's `screenshot` option on a device project, which toets takes from the device:
    * `defineConfig` moves it here and turns Playwright's own off there (as `{ mode: 'off' }`, so a
    * plain `'off'` from a file's `test.use` still means off), so Playwright never captures the
-   * mirror page (see `./screenshot.ts`). Unset on web, which keeps Playwright's.
+   * mirror page (see `./screenshot.ts`). Unset on web, which keeps Playwright's: a Playwright page
+   * is captured by Playwright, and the app fixture puts the driver's screen into Playwright's
+   * capture of the mirror page for a browser driven over CDP (`Driver.ownsPlaywrightPage` unset).
    */
   readonly screenshot?: PlaywrightWorkerOptions['screenshot'];
 }

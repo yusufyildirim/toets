@@ -19,6 +19,7 @@ import {
   selectDeviceProvider,
   type TargetContext,
 } from '../src/runner/index.js';
+import { atAddress } from '../src/runtime/app.js';
 import { FakeMockServer, FakeSdkHost } from '../src/testing/index.js';
 import { created } from './runner-fixtures/fake-driver.js';
 
@@ -171,9 +172,17 @@ describe('mergeRuntimeConfig', () => {
       mock: true,
       timeouts: { actionMs: 1, sdkConnectMs: 2 },
       keyOverrides: { PLAY: { as: 'PLAY_PAUSE' }, PAUSE: { as: 'PLAY_PAUSE' } },
+      services: {},
       idle: {},
       remote: {},
     });
+  });
+
+  it('merges services key by key', () => {
+    expect(
+      mergeRuntimeConfig({ services: { listen: '0.0.0.0' } }, { services: { address: 'h' } })
+        .services,
+    ).toEqual({ listen: '0.0.0.0', address: 'h' });
   });
 });
 
@@ -248,6 +257,57 @@ describe('RunningTarget', () => {
     );
     await target.stop(() => {});
     expect(seen).toEqual([{ handlers: ['baseline'], onUnhandledRequest: 'reject' }]);
+  });
+
+  it('listens where `services` says, on per-worker ports, and hands the app its address', async () => {
+    const seen: unknown[] = [];
+    const target = await RunningTarget.start(
+      {
+        driver: './fake-driver.ts',
+        options: {
+          services: { listen: '0.0.0.0', address: '192.168.1.20' },
+          mock: { port: ({ parallelIndex }) => 9500 + parallelIndex },
+          sdk: {
+            port: ({ parallelIndex }) => 9400 + parallelIndex,
+            createHost: async (opts) => {
+              seen.push(opts);
+              return new FakeSdkHost(created.driver!);
+            },
+          },
+        },
+      },
+      ctx({
+        parallelIndex: 2,
+        createMockServer: async (opts) => {
+          seen.push(opts);
+          return new FakeMockServer();
+        },
+      }),
+    );
+    try {
+      expect(seen).toEqual([
+        { port: 9502, host: '0.0.0.0' },
+        { port: 9402, host: '0.0.0.0' },
+      ]);
+      await target.runtime.app.launch();
+      expect(created.driver?.launches[0]?.payload).toMatchObject({
+        sdkUrl: 'ws://192.168.1.20:9323',
+        mockUrl: 'http://192.168.1.20:9400',
+      });
+    } finally {
+      await target.stop(() => {});
+    }
+  });
+
+  it('rejects a port that is no port number', async () => {
+    const error = await toetsError(
+      RunningTarget.start(
+        { driver: './fake-driver.ts', options: { sdk: { port: () => 70_000 } } },
+        ctx(),
+      ),
+    );
+    expect(error.code).toBe('INVALID_PORT');
+    expect(created.driver?.stopped).toBe(true);
   });
 
   it('starts driver, mock and SDK host, and stops them', async () => {
@@ -327,6 +387,16 @@ describe('RunningTarget', () => {
     ).rejects.toThrow('port in use');
     expect(created.driver?.stopped).toBe(true);
     expect(mock?.closed).toBe(true);
+  });
+});
+
+describe('atAddress', () => {
+  it('replaces the host and keeps the form of the URL', () => {
+    expect(atAddress('ws://localhost:9323', undefined)).toBe('ws://localhost:9323');
+    expect(atAddress('ws://localhost:9323', '10.0.0.2')).toBe('ws://10.0.0.2:9323');
+    expect(atAddress('http://localhost:9400', 'tv.example')).toBe('http://tv.example:9400');
+    expect(atAddress('http://localhost:9400/', 'fe80::1')).toBe('http://[fe80::1]:9400/');
+    expect(atAddress('http://localhost:9400/api', '[::1]')).toBe('http://[::1]:9400/api');
   });
 });
 

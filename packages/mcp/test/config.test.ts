@@ -28,6 +28,20 @@ describe('config', () => {
     ).toThrow(/targets\.tv\.toets: Unrecognized key: "steps"/);
   });
 
+  it('accepts where the app reaches the SDK host and the mock server', () => {
+    const toets = {
+      sdk: { port: ({ parallelIndex }: { parallelIndex: number }) => 9400 + parallelIndex },
+      mock: { port: 9500 },
+      services: { listen: '0.0.0.0', address: '192.168.1.20' },
+    };
+    expect(validateMcpConfig({ targets: { web: { driver: 'x', toets } } }).targets.web?.toets).toBe(
+      toets,
+    );
+    expect(() =>
+      validateMcpConfig({ targets: { web: { driver: 'x', toets: { services: { at: 'x' } } } } }),
+    ).toThrow(/targets\.web\.toets\.services: Unrecognized key: "at"/);
+  });
+
   it('loads a JSON config and lazily imports its driver module by path', async () => {
     const loaded = await loadMcpConfig('json-config/toets.mcp.config.json', fixtures);
     expect(loaded).toMatchObject({ kind: 'mcp', config: { expectTimeoutMs: 1000 } });

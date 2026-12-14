@@ -7,7 +7,7 @@ The SDK is optional (black-box tests work without it) and is an accelerator: ric
 ## Transport
 
 - JSON-RPC 2.0 over one WebSocket. One JSON message per text frame. No batches.
-- The **app connects to the host**. The host listens on loopback; URLs always use `localhost` (Android drivers `adb reverse` the port, the tvOS simulator and web share the host network).
+- The **app connects to the host**. The host listens on loopback by default and URLs use `localhost` (Android drivers `adb reverse` the port, the tvOS simulator and a local browser share the host network). Remote targets get a host listening on a reachable interface and its address (`toets.services`).
 - The first frame MUST be the `toets.hello` request. After a successful handshake the host sends requests to the app, the app answers and sends notifications. The app never sends requests after the hello.
 - Heartbeat: the host sends WebSocket pings; an app that misses two pongs is closed with code 4003. SDKs MUST let the WebSocket implementation answer pings (all browsers, React Native, OkHttp and URLSession do).
 - Coordinates are logical pixels (CSS px, dp, pt) in the app's root coordinate space, origin top-left. `viewport.pixelRatio` maps them to physical pixels (screenshots).

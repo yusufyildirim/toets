@@ -54,6 +54,8 @@ const MEANINGS: Readonly<Record<string, string>> = {
   INVALID_ARGUMENT:
     'An API received an invalid argument, such as a value that is not a toets Locator or a negative count.',
   INVALID_SUBJECT: 'A matcher received a subject it does not support.',
+  INVALID_PORT:
+    'A port in `sdk.port` or `mock.port`, or the value its function returned, is no integer from 0 to 65535.',
   KEY_UNSUPPORTED: "The platform's remote has no such key, or cannot hold keys.",
   STRICT_MODE_VIOLATION: 'A locator matched several elements where exactly one is needed.',
   ELEMENT_NOT_FOUND: 'A locator matched no element within the timeout.',

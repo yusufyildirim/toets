@@ -574,6 +574,31 @@ describe('native traces: the mirror page', () => {
   );
 
   it(
+    'records a web app outside Playwright pages (a browser driven over CDP) the same way',
+    { timeout: 150_000 },
+    () => {
+      // The fake web driver owns no Playwright page, like a driver of a remote browser.
+      const run = playwright('trace-web', ['--project=web', '--trace=on', '-g', 'opens details']);
+      expect(run.status, run.output).toBe(0);
+      const { zip } = traced(run);
+      expect(snapshotsIn(zip)).toEqual([
+        'launch',
+        'Expect "toBeFocused"',
+        "pressUntilFocused RIGHT getByTestId('card_2')",
+        'Expect "toHaveFocusWithin"',
+        'Expect "toHaveCount"',
+        'press SELECT',
+        'Expect "toHaveText"',
+        'Expect "not toBeVisible"',
+        'Expect "toMatchTextSnapshot"',
+        'press BACK',
+        'Expect "toBeVisible"',
+      ]);
+      expect(framesShown(zip)).toEqual([1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4]);
+    },
+  );
+
+  it(
     "replays the app's console and network at the right place in the timeline",
     { timeout: 150_000 },
     () => {

@@ -15,6 +15,11 @@ export interface MockServerConfig {
   /** Port to listen on. Default: a free port. */
   readonly port?: number;
   /**
+   * Interface to listen on, from the runtime option `services.listen`. Default: loopback only
+   * (`127.0.0.1` and `::1`).
+   */
+  readonly host?: string;
+  /**
    * Baseline handlers, active in every test. Handlers a test adds with `app.network.use()` are
    * removed after it; these stay.
    */
