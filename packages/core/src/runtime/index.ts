@@ -38,7 +38,7 @@ export {
   type Timeouts,
 } from './options.js';
 export type { IdleCheck, IdleOutcome, RetryResult } from './retry.js';
-export { pngSize, screenshotPng, screenshotScale } from './screenshot.js';
+export { cropPng, pngSize, screenshotPng, screenshotScale } from './screenshot.js';
 export {
   DOMAIN_CAPABILITIES,
   SDK_CAPABILITIES,

@@ -25,6 +25,7 @@
     "@playwright/test": "^1.65.1",
     "@toets/core": "workspace:^",
     "@toets/driver-android-tv": "workspace:^",
+    "@toets/driver-legacy-cdp": "workspace:^",
     "@toets/driver-tvos": "workspace:^",
     "@toets/driver-web": "workspace:^",
     "@toets/eslint-plugin": "workspace:^",

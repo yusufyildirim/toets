@@ -11,6 +11,7 @@ Each package documents itself in its own `docs/` folder. The same pages ship ins
 | [`@toets/test`](./test.md)                           | Main entry: `test`, `expect`, `Key`, `defineConfig`, `platforms`     |
 | [`@toets/core`](./core.md)                           | Platform-neutral core: locators, matchers, focus, keys, capabilities |
 | [`@toets/driver-web`](./driver-web.md)               | Web driver (Chromium through Playwright)                             |
+| [`@toets/driver-legacy-cdp`](./driver-legacy-cdp.md) | Web driver for old or remote Chromium engines (Chrome 47+) over CDP  |
 | [`@toets/driver-android-tv`](./driver-android-tv.md) | Android TV driver (Appium UiAutomator2) and emulator management      |
 | [`@toets/driver-tvos`](./driver-tvos.md)             | tvOS driver (Appium XCUITest) and simulator management               |
 | [`@toets/mock`](./mock.md)                           | Host-side mock server with MSW handlers                              |

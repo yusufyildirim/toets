@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>toets legacy CDP fixture</title>
+    <style>
+      body {
+        margin: 0;
+        font-family: sans-serif;
+      }
+      .row {
+        display: flex;
+        gap: 20px;
+        padding: 20px;
+      }
+      .card {
+        width: 200px;
+        height: 100px;
+        background: #ccc;
+      }
+      .card:focus {
+        outline: 4px solid #06f;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="row" data-testid="row">
+      <div class="card" tabindex="-1" data-testid="card-0">Zero</div>
+      <div class="card" tabindex="-1" data-testid="card-1">One</div>
+      <div class="card" tabindex="-1" data-testid="card-2">Two</div>
+    </div>
+    <input data-testid="search" placeholder="Search" />
+    <div data-testid="payload"></div>
+    <div data-testid="keys"></div>
+    <div data-testid="online"></div>
+    <div data-testid="visits"></div>
+    <script>
+      // ES5 on purpose: the same page runs on old engines.
+      var params = /[?&]__toets=([^&#]*)/.exec(location.search);
+      document.querySelector('[data-testid="payload"]').textContent = params
+        ? 'query'
+        : window.__TOETS__
+          ? 'global'
+          : 'none';
+      var visits = Number(localStorage.getItem('visits') || '0') + 1;
+      localStorage.setItem('visits', String(visits));
+      document.querySelector('[data-testid="visits"]').textContent = 'visits ' + visits;
+      function showOnline() {
+        document.querySelector('[data-testid="online"]').textContent = navigator.onLine
+          ? 'online'
+          : 'offline';
+      }
+      window.addEventListener('online', showOnline);
+      window.addEventListener('offline', showOnline);
+      showOnline();
+      var cards = document.querySelectorAll('.card');
+      cards[0].focus();
+      var seen = [];
+      document.addEventListener('keydown', function (e) {
+        seen.push(e.keyCode);
+        document.querySelector('[data-testid="keys"]').textContent = seen.join(',');
+        var i = Array.prototype.indexOf.call(cards, document.activeElement);
+        if (e.keyCode === 39 && i >= 0 && i < cards.length - 1) cards[i + 1].focus();
+        if (e.keyCode === 37 && i > 0) cards[i - 1].focus();
+        if (e.keyCode === 40) document.querySelector('[data-testid="search"]').focus();
+      });
+      console.log('fixture ready', visits);
+    </script>
+  </body>
+</html>
