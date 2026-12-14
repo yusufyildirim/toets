@@ -5,7 +5,7 @@ The docs site, `llms.txt` generation, the agent skills checks and the code examp
 ```sh
 pnpm docs:dev     # local site with hot reload
 pnpm docs:build   # static site + llms.txt + llms-full.txt in docs/.vitepress/dist
-pnpm docs:check   # typecheck, unit tests, code examples, skills, error codes (part of `pnpm check`)
+pnpm docs:check   # typecheck, unit tests, code examples, skills, error codes, ES5 output (part of `pnpm check`)
 ```
 
 The site deploys to GitHub Pages after every release ([RELEASING.md](../RELEASING.md)), so it documents the published packages. `TOETS_DOCS_URL` (the public site URL, set by the deploy workflow) sets the site base and the absolute links in `llms.txt` and the sitemap; without it the build serves from `/` with root-relative links.
@@ -78,3 +78,7 @@ Make a test example `run` whenever the demo app can show it. The demo app implem
 ## Error codes
 
 `packages/core/docs/errors.md` is generated from the sources: every `ToetsError` code thrown in `packages/*/src` (test doubles in `src/testing/` excluded) and every declared `*ErrorCode` type, with its message or doc comment and its `docs` page. `check:errors` fails when the page is stale, a code has no meaning or a docs path points at no page. Regenerate with `pnpm --filter @toets/docs errors`; never edit the page by hand. Generic codes whose messages vary get their meaning from `MEANINGS` in `scripts/error-codes.ts`.
+
+## ES5 output
+
+Code that runs inside apps must parse on the oldest TV engines toets supports (Chrome 47 on Tizen 3). `check:es5` parses the built browser entries of `@toets/sdk` and `@toets/protocol`, and every module they import, as ES5 (`import` and `export` aside, which the app's bundler resolves); list new ones in `ES5_ENTRIES` in `scripts/check-es5.ts`. Run it after `pnpm build`. The builds lower their output with the `es5()` plugin in `tsdown.shared.ts`; for `@toets/protocol` only the chunks its main entry loads, so the Node-only host keeps modern syntax. Syntax is half of it: also avoid built-ins newer than ES2015 in that code, or guard them.

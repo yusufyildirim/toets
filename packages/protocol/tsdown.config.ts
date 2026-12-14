@@ -1,5 +1,5 @@
 import { defineConfig } from 'tsdown';
-import { allowedImports } from '../../tsdown.shared.ts';
+import { allowedImports, es5 } from '../../tsdown.shared.ts';
 
 export default defineConfig({
   // One build so all entries share chunks: `ProtocolError` and friends must be the same
@@ -11,8 +11,10 @@ export default defineConfig({
     'conformance/cli': 'src/conformance/cli.ts',
   },
   format: 'esm',
-  // The main entry is bundled into apps, including older TV engines and Hermes.
+  // The main entry is bundled into apps, including older TV engines (Chrome 47) and Hermes:
+  // its chunks are lowered to ES5 syntax. The host entries run on Node.
   target: 'es2015',
+  plugins: [es5(['index'])],
   platform: 'node',
   dts: true,
   deps: { onlyImport: allowedImports(import.meta.dirname) },

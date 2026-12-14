@@ -10,6 +10,9 @@ permissions:
     build: false
   esbuild:
     build: false
+  # Its install script only checks the native binary, which ships as an optional dependency.
+  '@swc/core':
+    build: false
   geckodriver:
     build: false
   # Agent skills shipped by dependencies stay unlinked; the repo ships its own in `skills/`.

@@ -5,12 +5,41 @@ import { fileURLToPath } from 'node:url';
 import { chromium, type Browser } from 'playwright-core';
 import { rolldown } from 'rolldown';
 
-/** Bundles a fixture app (TypeScript, workspace sources) into one browser script. */
-export async function bundleFixture(relative: string): Promise<string> {
+const SDK_WEB_SOURCE = fileURLToPath(new URL('../src/web/index.ts', import.meta.url));
+const SDK_WEB_BUILT = fileURLToPath(new URL('../dist/web/index.js', import.meta.url));
+const PROTOCOL_BUILT = fileURLToPath(new URL('../../protocol/dist/index.js', import.meta.url));
+
+/** Whether `pnpm build` produced the SDK and protocol bundles `bundleFixture(_, { built })` uses. */
+export function builtAvailable(): boolean {
+  return existsSync(SDK_WEB_BUILT) && existsSync(PROTOCOL_BUILT);
+}
+
+/**
+ * Bundles a fixture app (TypeScript) into one browser script. By default it uses workspace
+ * sources; `built` swaps in the published `dist/` of `@toets/sdk/web` and `@toets/protocol`,
+ * the ES5 code apps ship.
+ */
+export async function bundleFixture(
+  relative: string,
+  { built = false }: { built?: boolean } = {},
+): Promise<string> {
   const bundle = await rolldown({
     input: fileURLToPath(new URL(relative, import.meta.url)),
     platform: 'browser',
-    resolve: { conditionNames: ['@toets/source', 'import', 'default'] },
+    resolve: {
+      conditionNames: built ? ['import', 'default'] : ['@toets/source', 'import', 'default'],
+    },
+    plugins: built
+      ? [
+          {
+            name: 'built-sdk',
+            async resolveId(source, importer) {
+              const resolved = await this.resolve(source, importer, { skipSelf: true });
+              return resolved?.id === SDK_WEB_SOURCE ? SDK_WEB_BUILT : null;
+            },
+          },
+        ]
+      : [],
     transform: { target: 'es2015' },
     logLevel: 'silent',
   });

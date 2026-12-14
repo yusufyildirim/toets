@@ -3,7 +3,13 @@ import type { Browser, Page } from 'playwright-core';
 import { encodeLaunchPayloadParam, type ProtocolNode } from '@toets/protocol';
 import { createSdkHost, type SdkHost, type SdkSession } from '@toets/protocol/host';
 import { formatConformanceReport, runConformance } from '@toets/protocol/conformance';
-import { bundleFixture, chromiumAvailable, launchChromium, serveApp } from './chromium.js';
+import {
+  builtAvailable,
+  bundleFixture,
+  chromiumAvailable,
+  launchChromium,
+  serveApp,
+} from './chromium.js';
 
 let browser: Browser;
 let app: { url: string; close: () => Promise<void> };
@@ -22,27 +28,47 @@ afterAll(async () => {
   await app?.close();
 });
 
+async function conformance(url: string, name: string) {
+  let page: Page | undefined;
+  const report = await runConformance({
+    name,
+    fixture: true,
+    launch: async ({ encoded }) => {
+      page = await browser.newPage();
+      await page.goto(`${url}/?__toets=${encoded}`);
+    },
+    terminate: async () => {
+      await page?.close();
+      page = undefined;
+    },
+  });
+  const text = formatConformanceReport(report);
+  expect(report.passed, text).toBe(true);
+  expect(report.results.filter((r) => r.status === 'skip').map((r) => r.id)).toEqual([
+    'rpc.domain-unavailable',
+  ]);
+}
+
 describe.skipIf(!available)('web adapter in Chromium', () => {
   it('passes the protocol conformance suite', { timeout: 120_000 }, async () => {
-    let page: Page | undefined;
-    const report = await runConformance({
-      name: '@toets/sdk/web in Chromium',
-      fixture: true,
-      launch: async ({ encoded }) => {
-        page = await browser.newPage();
-        await page.goto(`${app.url}/?__toets=${encoded}`);
-      },
-      terminate: async () => {
-        await page?.close();
-        page = undefined;
-      },
-    });
-    const text = formatConformanceReport(report);
-    expect(report.passed, text).toBe(true);
-    expect(report.results.filter((r) => r.status === 'skip').map((r) => r.id)).toEqual([
-      'rpc.domain-unavailable',
-    ]);
+    await conformance(app.url, '@toets/sdk/web in Chromium');
   });
+
+  // What apps ship: `dist/`, lowered to ES5 for old engines (see tsdown.shared.ts `es5`).
+  it.skipIf(!builtAvailable())(
+    'passes it from the built ES5 bundles too',
+    { timeout: 120_000 },
+    async () => {
+      const built = await serveApp(
+        await bundleFixture('./fixtures/conformance-app.ts', { built: true }),
+      );
+      try {
+        await conformance(built.url, '@toets/sdk/web (dist) in Chromium');
+      } finally {
+        await built.close();
+      }
+    },
+  );
 
   describe('round trip', () => {
     let host: SdkHost;
