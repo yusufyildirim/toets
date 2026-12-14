@@ -14,7 +14,7 @@ Use `@toets/driver-web` when the app can run in a current Chromium that Playwrig
 npm i -D @toets/test @toets/driver-legacy-cdp
 ```
 
-No browser download: the browser is yours, with remote debugging on (`--remote-debugging-port=9222` for Chromium, the debug mode of a TV or emulator, or a remote browser service).
+No browser download: the browser is yours, with remote debugging on (`--remote-debugging-port=9222` for Chromium, the web inspector of a TV emulator, or a remote browser service).
 
 ## Where browsers come from
 
