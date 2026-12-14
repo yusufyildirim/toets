@@ -75,7 +75,8 @@ export function serviceHostname(address: string): string {
   const host = address.includes(':') && !address.startsWith('[') ? `[${address}]` : address;
   let url: URL | undefined;
   // `URL` drops what follows a host (`/path`, `?q`, `@user`) instead of failing: refuse it here.
-  if (host !== '' && !/[\s/\\?#@]/.test(host)) {
+  // A bracketed IPv6 host ends at its bracket: `[::1]:80` would lose its default port silently.
+  if (host !== '' && !/[\s/\\?#@]/.test(host) && (!host.startsWith('[') || host.endsWith(']'))) {
     try {
       url = new URL(`http://${host}`);
     } catch {
