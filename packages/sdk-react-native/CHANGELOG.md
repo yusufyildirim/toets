@@ -1,5 +1,17 @@
 # @toets/sdk-react-native
 
+## 0.5.0
+
+### Patch Changes
+
+- 202a580: Package `homepage` points at the package's page on the docs site (https://yusufyildirim.github.io/toets/), and every README links to it.
+- 6a26314: The SDK, the React Native SDK (which react-native-web apps bundle) and the protocol's main entry ship ES5 syntax, so apps bundling them run on engines as old as Chrome 47 (Tizen 3) without transpiling `node_modules`. The protocol's Node-only entries keep modern syntax. On engines without `Node.isConnected` (Chrome 53 and older), `reportFocus()` now ignores detached elements instead of taking them as attached, and timer tracking no longer needs `Symbol.toPrimitive`.
+- Updated dependencies [202a580]
+- Updated dependencies [6a26314]
+- Updated dependencies [e6ec8e5]
+  - @toets/protocol@0.5.0
+  - @toets/sdk@0.5.0
+
 ## 0.4.0
 
 ### Patch Changes

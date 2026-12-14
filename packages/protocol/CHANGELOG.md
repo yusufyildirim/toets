@@ -1,5 +1,18 @@
 # @toets/protocol
 
+## 0.5.0
+
+### Minor Changes
+
+- e6ec8e5: Remote targets: `toets.services` sets where the SDK host and the mock server listen (`listen`) and the address the app reaches them at (`address`, put into `sdkUrl` and `mockUrl`). `sdk.port` and `mock.port` also take a function of the worker slot (`({ parallelIndex }) => 9400 + parallelIndex`) for port forwards set up ahead of a run. `createMockServer` takes a `host`. `services.address` must be a host name or IP address (`INVALID_SERVICE_ADDRESS` otherwise), and `@toets/protocol/host` exports `listenUrlHost`, the URL host of a listen address. The run log shows a URL device address without its user info and query.
+  
+  `Driver.ownsPlaywrightPage`: `@toets/driver-web` sets it, and `@toets/test` keeps Playwright's own traces and screenshots for it. Any other driver, including a web driver of a browser Playwright does not own, gets mirror page traces and the end-of-test screenshot from the driver. The device session now starts only when a project may lease `managed` devices.
+
+### Patch Changes
+
+- 202a580: Package `homepage` points at the package's page on the docs site (https://yusufyildirim.github.io/toets/), and every README links to it.
+- 6a26314: The SDK, the React Native SDK (which react-native-web apps bundle) and the protocol's main entry ship ES5 syntax, so apps bundling them run on engines as old as Chrome 47 (Tizen 3) without transpiling `node_modules`. The protocol's Node-only entries keep modern syntax. On engines without `Node.isConnected` (Chrome 53 and older), `reportFocus()` now ignores detached elements instead of taking them as attached, and timer tracking no longer needs `Symbol.toPrimitive`.
+
 ## 0.4.0
 
 ### Minor Changes
